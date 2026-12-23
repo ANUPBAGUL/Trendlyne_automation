@@ -142,7 +142,9 @@ Persisted automatically to `data/checkpoints.db` keyed by `thread_id` (e.g., `sc
 | `data/journal.db` | Multi-horizon Research Journal (`journal_entries`, open Radar triggers) | Yes |
 | `data/examples.json` | 2–3 compact golden few-shot JSON examples | Yes |
 | `data/playbook.json` | Distilled 1-line YoY-first regime rules | Yes |
-| `data/trendlyne_params_india.json` | 116 verbatim verified Trendlyne India parameters (`No` / `Basic Plan`) | Yes |
+| `data/trendlyne_params_india.json` | 116 curated verbatim Trendlyne India parameters (`No` / `Basic Plan`) | Yes |
+| `data/trendlyne_params_india_full.json` | 1,373 eligible `No` + `Basic Plan` params (799 backtestable) | Yes |
+| `data/research_library.json` | 8 evidence-backed equity frameworks (NSE factor indices, IIM-A, PEAD, etc.) | Yes |
 | `data/screener_specs/*.json` | Saved `SmartScreenerSpec` JSON specs for presets & Scout drafts | Yes |
 | `data/curiosity_backlog.json` | Platform Scout hypothesis lifecycle tracker (`proposed` / `staged` / `promoted` / `retired`) | Yes |
 | `data/scout_memos/*.json` | Structured weekly Platform Scout archive | Yes |

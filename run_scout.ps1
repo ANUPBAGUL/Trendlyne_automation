@@ -8,6 +8,7 @@
 param(
     [switch]$Offline,
     [int]$StageTop = 1,
+    [switch]$Dynamic,
     [switch]$RegisterWeeklyTask,
     [string]$TaskName = "TrendlynePlatformScout",
     [string]$WeeklyTime = "10:00"
@@ -42,6 +43,7 @@ if ($RegisterWeeklyTask) {
 
 $ScoutArgs = @("platform_scout.py", "--stage-top", "$StageTop")
 if ($Offline) { $ScoutArgs += "--offline" }
+if ($Dynamic) { $ScoutArgs += "--dynamic" }
 
 & $PythonExe @ScoutArgs
 exit $LASTEXITCODE

@@ -53,7 +53,7 @@ A **₹0**, local-first multi-agent system on **Windows 10/11** that autonomousl
 
 **Workspace**: `d:\Projects\trendlyne_automation_researcher` (git initialized; initial commit `a5f710d`; all paths resolve from `BASE_DIR`).
 
-- **Implemented & Verified (`58/58 pytest` passing)**:
+- **Implemented & Verified (`61/61 pytest` passing)**:
   - **Core v1–v3 Pipeline**: `config.py`, `sprint1.py`, `tools.py`, `graph.py`, `journal_review.py`, `run_scan.ps1`, `open_chrome.bat`, `pytest.ini`.
   - **Deterministic Core (`tl_tools/core/`)**: `cache.py` (SQLite TTL cache), `rules.py` (market regime w/ Upstox NIFTY DMA, YoY-first seasonality, BFSI track, `rank_candidates`, `scan_diff`, `check_red_flags`, `classify_quality_and_timing`), `verifier.py` (zero-token hallucination guard + hard caps), `journal.py` (`data/journal.db`), `memory.py` (`examples.json`, `playbook.json`).
   - **Approved Read-Only Tools (`tl_tools/approved/`)**:
@@ -61,12 +61,12 @@ A **₹0**, local-first multi-agent system on **Windows 10/11** that autonomousl
     - `upstox_data.py` — live-verified read-only Upstox V3 daily candles, DMA/RSI/MACD/RS, Radar triggers.
     - `nse_announcements.py` — live-verified finalist-only BSE/NSE corporate announcements & concall/risk alerts (`6h` TTL cache).
   - **Catalog-Validated Screener Factory & Staged Tools**:
-    - `data/trendlyne_params_india.json` (**116/116** params verified verbatim against `All parameter - India`, tier col G, backtest col H).
+    - `data/trendlyne_params_india.json` (**116** curated core) + `data/trendlyne_params_india_full.json` (**1,373** eligible `No`+`Basic Plan` params, **799** backtestable).
+    - `data/research_library.json` (**8** cited frameworks: NIFTY200 Quality 30, NIFTY200 Momentum 30, NIFTY Alpha Low-Vol 30, NIFTY500 Value 50, PEAD, Piotroski/Sloan/Altman, Promoter Alignment, Stage-2 Swing).
     - `screener_builder.py` (`--preset all`, `--max-tier "Basic Plan"`) + `tool_promoter.py` (AST audit + `py_compile` + `pytest` + human `y/n`).
-    - 4 preset screeners (`lt_compounders`, `lt_bfsi_quality`, `swing_breakouts`, `smart_money_accumulation`) live-previewed on Trendlyne (**18–25+ results each**).
+    - 4 core presets (`lt_compounders`, `lt_bfsi_quality`, `swing_breakouts`, `smart_money_accumulation`) live-previewed on Trendlyne (**18–25+ results each**).
   - **Offline Curiosity & Audit Loop**:
-    - `platform_scout.py` + `run_scout.ps1` (`-RegisterWeeklyTask`) audits `journal.db`, `exports/`, `cache.db`, `playbook.json`, and unused catalog categories; maintains `data/curiosity_backlog.json`; auto-stages validated drafts to `tl_tools/staging/` (`pe_pbv_buy_zone_quality` staged & passed).
-    - All **5 curiosity hypotheses** live-previewed on Trendlyne (**11–25+ results each**).
+    - `platform_scout.py` (`--dynamic`, `--stage-top N`, `--offline`) + `run_scout.ps1` (`-Dynamic`, `-RegisterWeeklyTask`) audits `journal.db`, `exports/`, `cache.db`, `playbook.json`, and full catalog coverage with **pre-computed Python percentages**, ranks frameworks by regime/track/outcomes, generates **novel research-backed screeners** dynamically (null-trap guarded), and auto-stages validated drafts to `tl_tools/staging/` (e.g., `pe_pbv_buy_zone_quality`, `cashflow_margin_expanders`, `risk_adjusted_momentum_pro` — all passed & live-previewed `1–25` results).
 - **Remaining Manual / Next Steps**:
   1. Create the 4 target watchlists in Trendlyne (`AI_Research_Shortlist`, `AI_LongTerm_Core`, `AI_Swing_Setups`, `AI_Research_Radar`), then re-run `python tools.py --add-watchlist --ticker INFY` to confirm end-to-end add. *(Live check confirmed `.dropdown-menu.wldd` detection cleanly returns `FAILED_MODAL_TARGET_NOT_FOUND` until those watchlists exist.)*
   2. Save your chosen Trendlyne screeners (**set `Page Size: 50`** before exporting CSVs) and paste their URLs into `config.SCREENERS`.

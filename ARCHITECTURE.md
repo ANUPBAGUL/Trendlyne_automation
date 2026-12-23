@@ -96,7 +96,7 @@ trendlyne_automation_researcher/
 ├── tool_promoter.py            # AST security audit + py_compile + pytest + human y/n promoter
 ├── journal_review.py           # 0-token multi-horizon (30/90/180/365d) excess return reviewer vs NIFTY 50
 ├── pytest.ini                  # testpaths=tests + --import-mode=importlib (isolates staging/ tests)
-├── tests/                      # 58 offline unit & integration tests passing
+├── tests/                      # 61 offline unit & integration tests passing
 │   ├── test_offline.py
 │   ├── test_v2_core.py
 │   ├── test_v2_stage2.py

@@ -26,6 +26,7 @@ from tool_promoter import STAGING_DIR, validate_staged_tool
 
 SPECS_DIR = config.DATA_DIR / "screener_specs"
 PARAM_CATALOG_PATH = config.DATA_DIR / "trendlyne_params_india.json"
+FULL_PARAM_CATALOG_PATH = config.DATA_DIR / "trendlyne_params_india_full.json"
 CREATE_SCREENER_URL = "https://trendlyne.com/fundamentals/screener/create-screener/1/"
 BUILTIN_DISPLAY_COLUMNS = frozenset({"Stock", "Stock Name"})
 

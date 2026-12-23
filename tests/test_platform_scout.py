@@ -7,12 +7,15 @@ from pathlib import Path
 
 from platform_scout import (
     CURIOSITY_HYPOTHESES,
+    _NULL_TRAP_RE,
     audit_reports,
     audit_unused_factor_categories,
+    load_research_library,
+    rank_research_frameworks,
     run_scout,
     select_fresh_hypotheses,
 )
-from screener_builder import validate_spec_params
+from screener_builder import FULL_PARAM_CATALOG_PATH, load_param_catalog, validate_spec_params
 from tl_tools.core.journal import ResearchJournal
 
 
@@ -113,3 +116,63 @@ def test_run_scout_offline_writes_memo_and_stages_valid_draft_without_promoting(
         save_memo=False,
     )
     assert staged_name not in res2["fresh_hypotheses"]
+
+
+def test_research_library_params_all_exist_in_full_basic_catalog():
+    fws = load_research_library()
+    assert len(fws) >= 6
+    full_cat = load_param_catalog(max_tier="Basic Plan", catalog_path=FULL_PARAM_CATALOG_PATH)
+    assert len(full_cat) >= 1000
+    for fw in fws:
+        for p in fw.get("candidate_params", []):
+            assert p in full_cat, f"Framework '{fw['id']}' has unverified param: {p!r}"
+
+
+def test_rank_research_frameworks_uses_regime_track_balance_and_outcomes(tmp_path: Path):
+    fws = [
+        {"id": "mom", "track": "swing", "best_regimes": ["RISK_ON"], "backtest_priority": True},
+        {"id": "qual", "track": "long_term", "best_regimes": ["RISK_OFF", "NEUTRAL"], "backtest_priority": True},
+    ]
+    ranked_off = rank_research_frameworks(fws, regime="RISK_OFF", journal={"tracks": {"long_term": 5, "swing": 5}}, backlog={})
+    assert ranked_off[0]["id"] == "qual"
+
+    reviews_file = tmp_path / "journal_reviews.json"
+    reviews_file.write_text(json.dumps({"by_track": {"swing": {"avg_excess_pct": 12.0}, "long_term": {"avg_excess_pct": -5.0}}}), encoding="utf-8")
+    ranked_on = rank_research_frameworks(
+        fws,
+        regime="RISK_ON",
+        journal={"tracks": {"long_term": 5, "swing": 1}},
+        backlog={},
+        reviews_path=reviews_file,
+    )
+    assert ranked_on[0]["id"] == "mom"
+
+
+def test_null_trap_regex_and_precomputed_metrics_pct(tmp_path: Path):
+    assert _NULL_TRAP_RE.search("( GSM stage = 0 ) AND ( Market Capitalization > 500 )")
+    assert _NULL_TRAP_RE.search("( ASM Long term stage == 0 )")
+    assert not _NULL_TRAP_RE.search("( Market Capitalization > 500 )")
+
+    j_db = tmp_path / "journal.db"
+    j = ResearchJournal(db_path=j_db)
+    j.log_entries("t1", [
+        {"ticker": "A", "track": "long_term", "action": "TRACK_WAIT_FOR_ENTRY", "entry_timing": "FALLING_KNIFE", "user_decision": "pending"},
+        {"ticker": "B", "track": "swing", "action": "PRIORITY_WATCHLIST", "entry_timing": "READY", "user_decision": "approved"},
+    ])
+    res = run_scout(
+        offline=True,
+        stage_top=0,
+        exports_dir=tmp_path / "exports",
+        memos_dir=tmp_path / "memos",
+        journal_db=j_db,
+        cache_db=tmp_path / "missing_cache.db",
+        specs_dir=tmp_path / "specs",
+        staging_dir=tmp_path / "staging",
+        approved_dir=tmp_path / "approved",
+        backlog_path=tmp_path / "backlog.json",
+        save_memo=False,
+    )
+    mpct = res["audit"]["metrics_pct"]
+    assert mpct["falling_knife_pct"] == 50.0
+    assert mpct["pending_decisions_pct"] == 50.0
+    assert res["audit"]["coverage"]["full_catalog_size"] >= 1000

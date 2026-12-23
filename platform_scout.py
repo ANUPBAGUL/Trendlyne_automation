@@ -34,6 +34,8 @@ from pydantic import BaseModel, Field
 
 import config
 from screener_builder import (
+    FULL_PARAM_CATALOG_PATH,
+    PARAM_CATALOG_PATH,
     SPECS_DIR,
     SmartScreenerSpec,
     build_staged_screener_bundle,
@@ -44,8 +46,12 @@ from tool_promoter import APPROVED_DIR, STAGING_DIR, validate_staged_tool
 
 SCOUT_MEMOS_DIR = config.DATA_DIR / "scout_memos"
 BACKLOG_PATH = config.DATA_DIR / "curiosity_backlog.json"
+RESEARCH_LIBRARY_PATH = config.DATA_DIR / "research_library.json"
 DEFAULT_CACHE_DB = config.DATA_DIR / "cache.db"
 DEFAULT_JOURNAL_DB = config.DATA_DIR / "journal.db"
+DEFAULT_REVIEWS_PATH = config.DATA_DIR / "journal_reviews.json"
+
+_NULL_TRAP_RE = re.compile(r"\b(?:GSM\s+stage|ASM\s+Long\s+term\s+stage|ASM\s+Short\s+term\s+stage)\s*(?:==|=)\s*0\b", re.I)
 
 
 class ToolGapIdea(BaseModel):
@@ -433,6 +439,168 @@ def _check_playbook_hygiene(playbook_path: Path | None = None) -> list[str]:
     return notes
 
 
+def _active_catalog_path(full: bool = False) -> Path:
+    if full and FULL_PARAM_CATALOG_PATH.is_file():
+        return FULL_PARAM_CATALOG_PATH
+    return PARAM_CATALOG_PATH
+
+
+def load_research_library(path: Path | None = None) -> list[dict[str, Any]]:
+    fp = path or RESEARCH_LIBRARY_PATH
+    if not fp.is_file():
+        return []
+    try:
+        raw = json.loads(fp.read_text(encoding="utf-8"))
+        fws = raw.get("frameworks", []) if isinstance(raw, dict) else []
+        return [f for f in fws if isinstance(f, dict) and f.get("id")]
+    except Exception:
+        return []
+
+
+def _pct(num: int | float, den: int | float) -> float:
+    return round((float(num) / float(den)) * 100.0, 1) if den else 0.0
+
+
+def _detect_latest_regime(exports_dir: Path | None = None) -> str:
+    d = exports_dir or config.EXPORTS_DIR
+    if not d.is_dir():
+        return "NEUTRAL"
+    files = sorted(d.glob("report_*.md"), reverse=True)[:3]
+    for fp in files:
+        txt = fp.read_text(encoding="utf-8", errors="ignore")
+        m = re.search(r"Market Regime:\s*\*\*(RISK_ON|RISK_OFF|NEUTRAL)\*\*|Market Regime:\s*(RISK_ON|RISK_OFF|NEUTRAL)", txt)
+        if m:
+            return m.group(1) or m.group(2)
+    return "NEUTRAL"
+
+
+def rank_research_frameworks(
+    frameworks: list[dict[str, Any]],
+    *,
+    regime: str = "NEUTRAL",
+    journal: dict[str, Any] | None = None,
+    backlog: dict[str, dict[str, Any]] | None = None,
+    reviews_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Prioritize evidence-backed frameworks by regime fit, track balance, outcomes, and freshness."""
+    j = journal or {}
+    tracks = j.get("tracks") or {}
+    lt_cnt = int(tracks.get("long_term", 0))
+    sw_cnt = int(tracks.get("swing", 0))
+    bl = backlog or {}
+
+    # Optional outcome tilt once journal_review.py populates data/journal_reviews.json
+    track_bonus: dict[str, float] = {}
+    rp = reviews_path or DEFAULT_REVIEWS_PATH
+    if rp.is_file():
+        try:
+            rev = json.loads(rp.read_text(encoding="utf-8"))
+            if isinstance(rev, dict):
+                for tr, stats in (rev.get("by_track") or {}).items():
+                    avg_ex = float(stats.get("avg_excess_pct", 0.0))
+                    track_bonus[tr] = max(-2.0, min(2.0, avg_ex / 5.0))
+        except Exception:
+            pass
+
+    used_fw_counts: Counter[str] = Counter(
+        str(meta.get("framework_id") or "") for meta in bl.values() if isinstance(meta, dict)
+    )
+    scored: list[tuple[float, dict[str, Any]]] = []
+    for fw in frameworks:
+        score = 0.0
+        if regime in (fw.get("best_regimes") or []):
+            score += 3.0
+        if fw.get("backtest_priority"):
+            score += 1.0
+        tr = str(fw.get("track") or "long_term")
+        if tr == "swing" and sw_cnt < lt_cnt:
+            score += 1.5
+        elif tr == "long_term" and lt_cnt < sw_cnt:
+            score += 1.5
+        score += track_bonus.get(tr, 0.0)
+        score -= 2.0 * used_fw_counts.get(str(fw.get("id", "")), 0)
+        scored.append((score, fw))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [x[1] for x in scored]
+
+
+def _propose_dynamic_spec_with_llm(
+    framework: dict[str, Any],
+    *,
+    regime: str,
+    taken_names: set[str],
+    max_tier: str = "Basic Plan",
+) -> SmartScreenerSpec | None:
+    """Design 1 novel, catalog-validated Trendlyne screener grounded in a research framework."""
+    api_key = os.getenv("GOOGLE_API_KEY", "").strip()
+    if not api_key:
+        return None
+    full_path = _active_catalog_path(full=True)
+    catalog = load_param_catalog(max_tier=max_tier, catalog_path=full_path)
+    allowed_subset = [p for p in (framework.get("candidate_params") or []) if p in catalog]
+    # Add a compact slice of core identity/DVM/market-cap columns
+    for base in (
+        "NSE code", "BSE code", "ISIN", "Sector", "Current Price", "Market Capitalization",
+        "Trendlyne Durability Score", "Trendlyne Valuation Score", "Trendlyne Momentum Score",
+        "ROE Annual %", "Revenue Growth Annual YoY %", "Net Profit Annual YoY Growth %",
+        "Revenue Growth Qtr YoY %", "Net Profit Qtr Growth YoY %",
+    ):
+        if base in catalog and base not in allowed_subset:
+            allowed_subset.append(base)
+    if not allowed_subset:
+        return None
+
+    try:
+        from langchain_core.messages import HumanMessage, SystemMessage
+        from langchain_google_genai import ChatGoogleGenerativeAI
+
+        llm = ChatGoogleGenerativeAI(model=config.MODELS["commander"], google_api_key=api_key)
+        chain = llm.with_structured_output(SmartScreenerSpec)
+        sys_msg = SystemMessage(
+            content=(
+                "Design ONE practical, research-backed Trendlyne custom screener for Indian NSE/BSE stocks.\n"
+                "CRITICAL DISTINCTION:\n"
+                "- trendlyne_query and required_columns: use ONLY exact parameter names verbatim from allowed_params "
+                "(example query: '( Trendlyne Momentum Score > 60 ) AND ( Relative returns vs Nifty500 month% > 0 ) AND ( Market Capitalization > 500 )').\n"
+                f"- recommended_filters: ONLY use Python filter keys from {list(config.FILTER_BOUNDS.keys())} "
+                "(NEVER put those snake_case keys inside trendlyne_query).\n"
+                "Use Trendlyne syntax: parenthesized clauses joined by uppercase AND/OR, single '=' for equality. "
+                "NEVER filter on 'GSM stage = 0' or 'ASM Long term stage = 0' (clean stocks are stored as NULL). "
+                "Always include Stock, NSE code, BSE code, ISIN, Sector, Market Capitalization in required_columns. "
+                f"Pick a fresh snake_case name NOT in {sorted(taken_names)}."
+            )
+        )
+        hum_msg = HumanMessage(
+            content=json.dumps({
+                "market_regime": regime,
+                "framework": {
+                    "id": framework.get("id"),
+                    "name": framework.get("name"),
+                    "track": framework.get("track"),
+                    "source_basis": framework.get("source_basis"),
+                    "why_it_works_in_india": framework.get("why_it_works_in_india"),
+                    "failure_modes": framework.get("failure_modes"),
+                    "bfsi_note": framework.get("bfsi_note"),
+                },
+                "allowed_params": allowed_subset,
+            }, ensure_ascii=False)
+        )
+        spec: SmartScreenerSpec = chain.invoke([sys_msg, hum_msg])
+        clean_name = re.sub(r"[^a-z0-9_]+", "_", (spec.name or "").strip().lower()).strip("_")[:40]
+        if not clean_name or clean_name in taken_names:
+            return None
+        if _NULL_TRAP_RE.search(spec.trendlyne_query or ""):
+            return None
+        spec.name = clean_name
+        check = validate_spec_params(spec, max_tier=max_tier, catalog_path=full_path)
+        if not check["valid"]:
+            return None
+        return spec
+    except Exception:
+        return None
+
+
 def _synthesize_with_llm(audit_bundle: dict[str, Any]) -> ScoutSynthesis | None:
     api_key = os.getenv("GOOGLE_API_KEY", "").strip()
     if not api_key:
@@ -446,7 +614,8 @@ def _synthesize_with_llm(audit_bundle: dict[str, Any]) -> ScoutSynthesis | None:
         sys_msg = SystemMessage(
             content=(
                 "You are an offline Platform Scout for an Indian equity research bot (long-term & swing). "
-                "Be brutally honest, concise, and cost-focused. Based strictly on the audit JSON, suggest "
+                "Be brutally honest, concise, and cost-focused. Cite pre-computed percentages verbatim from "
+                "audit.metrics_pct — NEVER calculate or invent percentages yourself. Suggest concrete "
                 "observations, high-ROI read-only tool gaps that cut tokens/pages, and 1-line playbook candidates. "
                 "Never suggest autonomous trading, order placement, scraping loops, or bypassing logins."
             )
@@ -461,6 +630,7 @@ def run_scout(
     *,
     offline: bool = False,
     stage_top: int = 0,
+    dynamic: bool = False,
     max_tier: str = "Basic Plan",
     exports_dir: Path | None = None,
     memos_dir: Path | None = None,
@@ -470,6 +640,8 @@ def run_scout(
     staging_dir: Path | None = None,
     approved_dir: Path | None = None,
     backlog_path: Path | None = None,
+    research_library_path: Path | None = None,
+    reviews_path: Path | None = None,
     save_memo: bool = True,
 ) -> dict[str, Any]:
     """Run the offline curiosity & efficiency scout and optionally stage draft screeners."""
@@ -477,8 +649,22 @@ def run_scout(
     reports = audit_reports(exports_dir)
     cache = audit_cache(cache_db)
     coverage = audit_unused_factor_categories(specs_dir=specs_dir, max_tier=max_tier)
+    full_path = _active_catalog_path(full=True)
+    full_catalog_size = len(load_param_catalog(max_tier=max_tier, catalog_path=full_path))
     playbook_notes = _check_playbook_hygiene()
     det_gaps = build_deterministic_tool_gaps(journal, reports, coverage)
+    latest_regime = _detect_latest_regime(exports_dir)
+
+    backlog = _load_backlog(backlog_path)
+    frameworks = load_research_library(research_library_path)
+    ranked_frameworks = rank_research_frameworks(
+        frameworks,
+        regime=latest_regime,
+        journal=journal,
+        backlog=backlog,
+        reviews_path=reviews_path,
+    )
+
     fresh = select_fresh_hypotheses(
         limit=max(3, stage_top),
         specs_dir=specs_dir,
@@ -488,11 +674,50 @@ def run_scout(
         max_tier=max_tier,
     )
 
+    # Pre-compute ALL exact percentages in pure Python so LLM never guesses math
+    rep_cnt = int(reports.get("count", 0))
+    j_total = int(journal.get("total", 0))
+    trunc_hits = sum(cnt for k, cnt in (reports.get("data_gaps") or {}).items() if "10 rows" in k)
+    fk_cnt = int((journal.get("timings") or {}).get("FALLING_KNIFE", 0))
+    pend_cnt = sum(cnt for k, cnt in (journal.get("decisions") or {}).items() if "pending" in k)
+    metrics_pct = {
+        "catalog_coverage_pct": _pct(coverage.get("used_param_count", 0), coverage.get("catalog_size", 0)),
+        "full_catalog_coverage_pct": _pct(coverage.get("used_param_count", 0), full_catalog_size),
+        "truncated_report_pct": _pct(min(trunc_hits, rep_cnt), rep_cnt),
+        "stale_new_zero_pct": _pct(reports.get("stale_new_zero", 0), rep_cnt),
+        "falling_knife_pct": _pct(fk_cnt, j_total),
+        "pending_decisions_pct": _pct(pend_cnt, j_total),
+    }
+
+    # Dynamic research-backed hypothesis generation (when --dynamic OR built-in bank is exhausted)
+    dynamic_specs: list[tuple[SmartScreenerSpec, dict[str, Any]]] = []
+    if not offline and ranked_frameworks and (dynamic or len(fresh) == 0):
+        taken: set[str] = set(backlog.keys())
+        for d in (staging_dir or STAGING_DIR, approved_dir or APPROVED_DIR):
+            if d.is_dir():
+                taken.update(p.name for p in d.iterdir() if p.is_dir() and not p.name.startswith("__"))
+        s_dir = specs_dir or SPECS_DIR
+        if s_dir.is_dir():
+            taken.update(p.stem for p in s_dir.glob("*.json"))
+        taken.update(s.name for s in fresh)
+
+        top_fw = ranked_frameworks[0]
+        dyn = _propose_dynamic_spec_with_llm(top_fw, regime=latest_regime, taken_names=taken, max_tier=max_tier)
+        if dyn is not None:
+            dynamic_specs.append((dyn, top_fw))
+            fresh.insert(0, dyn)
+
     audit_bundle = {
+        "latest_regime": latest_regime,
         "journal": journal,
         "reports": reports,
         "cache": cache,
-        "coverage": coverage,
+        "coverage": {**coverage, "full_catalog_size": full_catalog_size},
+        "metrics_pct": metrics_pct,
+        "top_research_frameworks": [
+            {"id": fw["id"], "name": fw["name"], "track": fw["track"], "source_basis": fw["source_basis"]}
+            for fw in ranked_frameworks[:3]
+        ],
         "fresh_hypotheses": [{"name": s.name, "track": s.track, "description": s.description} for s in fresh],
         "deterministic_tool_gaps": det_gaps,
         "playbook_notes": playbook_notes,
@@ -502,8 +727,8 @@ def run_scout(
 
     # Optionally stage up to `stage_top` validated draft screeners (NEVER auto-promotes)
     staged_results: list[dict[str, Any]] = []
-    backlog = _load_backlog(backlog_path)
     today_iso = datetime.now().isoformat(timespec="seconds")
+    fw_by_spec = {s.name: fw["id"] for s, fw in dynamic_specs}
 
     for spec in fresh:
         if spec.name not in backlog:
@@ -511,6 +736,7 @@ def run_scout(
                 "status": "proposed",
                 "track": spec.track,
                 "description": spec.description,
+                "framework_id": fw_by_spec.get(spec.name, "curated_bank"),
                 "first_seen": today_iso,
             }
 
@@ -523,6 +749,7 @@ def run_scout(
                 "passed": check["passed"],
                 "errors": check["errors"],
                 "staging_dir": bundle["staging_dir"],
+                "dynamic": bundle["name"] in fw_by_spec,
             })
             backlog[spec.name]["status"] = "staged" if check["passed"] else "stage_failed"
             backlog[spec.name]["updated_at"] = today_iso
@@ -563,6 +790,7 @@ def run_scout(
     return {
         "audit": audit_bundle,
         "llm_used": synthesis is not None,
+        "dynamic_generated": [s.name for s, _ in dynamic_specs],
         "fresh_hypotheses": [s.name for s in fresh],
         "staged": staged_results,
         "memo_path": memo_path,
@@ -580,20 +808,26 @@ def _render_memo_markdown(
     r = audit["reports"]
     c = audit["cache"]
     cov = audit["coverage"]
+    mpct = audit.get("metrics_pct") or {}
 
     lines = [
         f"# Platform Scout Memo ({ts})",
         "",
-        f"Mode: {'LLM-assisted (1 bounded call)' if synthesis else 'Deterministic (0 tokens)'}",
+        f"Mode: {'LLM-assisted (bounded calls)' if synthesis else 'Deterministic (0 tokens)'} | Latest Regime: `{audit.get('latest_regime', 'NEUTRAL')}`",
         "",
-        "## 1. System Health & Cost Audit",
+        "## 1. System Health & Cost Audit (Pre-Computed Python Math)",
         f"- **Journal Entries**: {j.get('total', 0)} | Tracks: `{j.get('tracks', {})}` | Open Radar: {j.get('open_radar_count', 0)}",
-        f"- **Decisions**: `{j.get('decisions', {})}` | Grades: `{j.get('grades', {})}` | Timings: `{j.get('timings', {})}`",
-        f"- **Reports Audited**: {r.get('count', 0)} | Avg Pages: `{r.get('avg_pages_used')}` | Stale `NEW=0` Runs: {r.get('stale_new_zero', 0)} | Verifier Flags: {r.get('verifier_flags', 0)}",
+        f"- **Decisions**: `{j.get('decisions', {})}` (`{mpct.get('pending_decisions_pct', 0)}%` pending) | Falling Knives: `{mpct.get('falling_knife_pct', 0)}%` | Grades: `{j.get('grades', {})}`",
+        f"- **Reports Audited**: {r.get('count', 0)} | Truncated (10-row): `{mpct.get('truncated_report_pct', 0)}%` | Stale `NEW=0`: {r.get('stale_new_zero', 0)} (`{mpct.get('stale_new_zero_pct', 0)}%`) | Verifier Flags: {r.get('verifier_flags', 0)}",
         f"- **Cache DB**: {c.get('total_keys', 0)} keys (`{c.get('size_kb', 0.0)} KB`) | Prefixes: `{c.get('prefixes', {})}`",
-        f"- **Catalog Coverage**: {cov.get('used_param_count', 0)}/{cov.get('catalog_size', 0)} Basic/Free Trendlyne params used across {len(cov.get('existing_specs', []))} specs",
+        f"- **Catalog Coverage**: {cov.get('used_param_count', 0)}/{cov.get('catalog_size', 0)} curated (`{mpct.get('catalog_coverage_pct', 0)}%`) | Full Eligible (`No`+`Basic Plan`): {cov.get('full_catalog_size', 0)} (`{mpct.get('full_catalog_coverage_pct', 0)}%`)",
         "",
     ]
+    if audit.get("top_research_frameworks"):
+        lines.append("### Top Evidence-Backed Frameworks for Current Regime")
+        for fw in audit["top_research_frameworks"]:
+            lines.append(f"- **`{fw['id']}`** (`{fw['track']}`): {fw['name']} — *{fw['source_basis']}*")
+        lines.append("")
     if r.get("data_gaps"):
         lines.append("### Recurring Data Gaps")
         for g, cnt in r["data_gaps"].items():
@@ -656,12 +890,20 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Offline Platform Scout (curiosity, gaps & tool ideas)")
     parser.add_argument("--offline", action="store_true", help="Deterministic 0-token audit only (skip LLM)")
     parser.add_argument("--stage-top", type=int, default=0, help="Stage up to N fresh validated screener drafts")
+    parser.add_argument("--dynamic", action="store_true", help="Synthesize 1 novel research-backed screener via LLM")
     parser.add_argument("--max-tier", default="Basic Plan", help="Max Trendlyne tier for param validation")
     args = parser.parse_args()
 
-    res = run_scout(offline=args.offline, stage_top=max(0, args.stage_top), max_tier=args.max_tier)
+    res = run_scout(
+        offline=args.offline,
+        stage_top=max(0, args.stage_top),
+        dynamic=args.dynamic,
+        max_tier=args.max_tier,
+    )
     print(f"[platform_scout] Memo saved: {res['memo_path']}")
     print(f"[platform_scout] LLM used:   {res['llm_used']}")
+    if res.get("dynamic_generated"):
+        print(f"[platform_scout] Dynamic research-backed: {res['dynamic_generated']}")
     print(f"[platform_scout] Fresh hypotheses: {res['fresh_hypotheses']}")
     for st in res["staged"]:
         print(f"[platform_scout] Staged '{st['name']}': {'PASSED' if st['passed'] else 'FAILED'}")
