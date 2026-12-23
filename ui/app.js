@@ -14,6 +14,7 @@ const state = {
 
 const VIEW_META = {
   story: ["Research Story", "Honest step-by-step conversation across nodes, critics, and zero-token guards"],
+  shortlist: ["Recommended Stocks", "All unique flagged picks grouped by Priority, Radar (Wait-for-Entry), and Alert Only"],
   dossier: ["Stock Dossier", "Unified view of cached DVM, Upstox technicals, BSE/NSE filings, Trendlyne tabs, and journal"],
   lab: ["Run Lab", "Launch dry-run or interactive scans with live SSE streaming and single-ticker sandboxes"],
   curiosity: ["Curiosity & Tool Lab", "Weekly Platform Scout audits, research frameworks, Superstar moves, and staged tools"],
@@ -104,6 +105,7 @@ function switchView(name) {
   clear(document.getElementById("topbar-actions"));
 
   if (name === "story") renderStoryView();
+  else if (name === "shortlist") renderShortlistView();
   else if (name === "dossier") renderDossierView(state.activeTicker);
   else if (name === "lab") renderLabView();
   else if (name === "curiosity") renderCuriosityView();
@@ -411,6 +413,90 @@ async function submitDecision(threadId, decision) {
   } catch (err) {
     toast(`Decision failed: ${err.message}`, "err");
   }
+}
+
+// ---------------------------------------------------------------------------
+// 1B. RECOMMENDED STOCKS VIEW (Deduplicated Shortlist)
+// ---------------------------------------------------------------------------
+const shortlistFilter = { track: "all", hideFalling: false };
+
+async function renderShortlistView() {
+  const host = document.getElementById("view-shortlist");
+  const actions = document.getElementById("topbar-actions");
+  clear(actions);
+  const trSel = el("select", {
+    onchange: (e) => { shortlistFilter.track = e.target.value; renderShortlistView(); },
+  }, ["all", "long_term", "swing"].map((v) =>
+    el("option", { value: v, text: v === "all" ? "Track: All" : v, selected: shortlistFilter.track === v ? "selected" : null })
+  ));
+  const fkChk = el("input", {
+    type: "checkbox",
+    checked: shortlistFilter.hideFalling ? "checked" : null,
+    onchange: (e) => { shortlistFilter.hideFalling = e.target.checked; renderShortlistView(); },
+  });
+  actions.appendChild(trSel);
+  actions.appendChild(el("label", { class: "row", style: "font-size:12.5px;color:var(--muted);" }, [fkChk, document.createTextNode("Hide Falling Knives")]));
+  actions.appendChild(el("button", { class: "ghost-btn", text: "Refresh", onclick: renderShortlistView }));
+
+  clear(host);
+  const data = await api("/api/shortlist");
+  const applyF = (arr) => (arr || []).filter((x) => {
+    if (shortlistFilter.track !== "all" && x.track !== shortlistFilter.track) return false;
+    if (shortlistFilter.hideFalling && x.entry_timing === "FALLING_KNIFE") return false;
+    return true;
+  });
+
+  const prio = applyF(data.buckets?.priority);
+  const radar = applyF(data.buckets?.radar);
+  const alert = applyF(data.buckets?.alert);
+
+  host.appendChild(el("div", { class: "grid-3" }, [
+    makeStat("Priority / Ready Now", String(prio.length), prio.length ? "Cleared all hard gates" : "0 ready — system refuses to force buys"),
+    makeStat("Radar (Wait For Entry)", String(radar.length), "AI_Research_Radar triggers"),
+    makeStat("Alert Only / Watch", String(alert.length), "Monitor for stabilization or catalyst"),
+  ]));
+
+  const renderGroup = (title, items, emptyText) => {
+    host.appendChild(el("h3", { style: "margin:20px 0 8px;font-size:14px;", text: `${title} (${items.length})` }));
+    if (!items.length) {
+      host.appendChild(el("div", { class: "card empty", text: emptyText }));
+      return;
+    }
+    const grid = el("div", { class: "section-grid" });
+    for (const s of items) {
+      grid.appendChild(el("div", { class: `card stack`, style: "gap:8px;" }, [
+        el("div", { class: "between" }, [
+          el("div", { class: "row" }, [
+            el("button", {
+              class: "ticker-link",
+              text: s.ticker,
+              onclick: () => { state.activeTicker = s.ticker; switchView("dossier"); },
+            }),
+            s.stock_name ? el("span", { class: "muted", style: "font-size:12px;", text: s.stock_name }) : null,
+          ]),
+          el("span", { class: "mono", style: "font-weight:700;", text: `${s.conviction_score ?? "?"}/10` }),
+        ]),
+        el("div", { class: "badges-row", style: "margin-top:0;" }, [
+          el("span", { class: `badge ${badgeClassForAction(s.action)}`, text: s.action }),
+          el("span", { class: "badge sky", text: s.track || "?" }),
+          el("span", { class: "badge", text: `${s.quality_grade || "?"}/${s.entry_timing || "?"}` }),
+          el("span", { class: "badge", text: s.user_decision || "pending" }),
+        ]),
+        el("div", { style: "font-size:12.5px;", text: s.thesis || "" }),
+        s.revisit_trigger
+          ? el("div", { class: "muted", style: "font-size:12px;", text: `Trigger: ${s.revisit_trigger}` })
+          : null,
+        s.biggest_risk
+          ? el("div", { class: "critic-reply", style: "margin-top:2px;padding:7px 10px;", text: `Critic Risk: ${s.biggest_risk}` })
+          : null,
+      ]));
+    }
+    host.appendChild(grid);
+  };
+
+  renderGroup("Priority / Actionable Watchlist", prio, "0 immediate Priority buys right now. Run a live scan on momentum_breakout or smart_money in Run Lab to check active uptrends.");
+  renderGroup("Radar — Wait For Entry", radar, "No Radar candidates match your filter.");
+  renderGroup("Alert Only — Watchlist Candidates", alert, "No Alert Only candidates match your filter.");
 }
 
 // ---------------------------------------------------------------------------

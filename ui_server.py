@@ -722,6 +722,53 @@ def api_journal(
     return {"entries": rows, "open_radar": open_radar, "reviews": reviews}
 
 
+@app.get("/api/shortlist")
+def api_shortlist():
+    """Return latest deduplicated recommended/flagged stocks grouped by action bucket."""
+    buckets: dict[str, list[dict[str, Any]]] = {
+        "priority": [],
+        "radar": [],
+        "alert": [],
+    }
+    if not JOURNAL_DB.is_file():
+        return {"buckets": buckets, "total_unique": 0}
+    try:
+        with sqlite3.connect(str(JOURNAL_DB)) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                """
+                SELECT * FROM journal_entries
+                WHERE action IN ('PRIORITY_WATCHLIST', 'ADD_TO_WATCHLIST', 'TRACK_WAIT_FOR_ENTRY', 'ALERT_ONLY', 'VERIFY_GAP')
+                ORDER BY id DESC
+                """
+            ).fetchall()
+    except Exception:
+        return {"buckets": buckets, "total_unique": 0}
+
+    seen: set[str] = set()
+    for r in rows:
+        d = dict(r)
+        t = str(d.get("ticker") or "").upper()
+        if not t or t in seen:
+            continue
+        seen.add(t)
+        act = str(d.get("action") or "")
+        if act in ("PRIORITY_WATCHLIST", "ADD_TO_WATCHLIST"):
+            buckets["priority"].append(d)
+        elif act in ("TRACK_WAIT_FOR_ENTRY", "VERIFY_GAP"):
+            buckets["radar"].append(d)
+        else:
+            buckets["alert"].append(d)
+
+    for k in buckets:
+        buckets[k].sort(key=lambda x: int(x.get("conviction_score") or 0), reverse=True)
+    return {
+        "buckets": buckets,
+        "total_unique": len(seen),
+        "counts": {k: len(v) for k, v in buckets.items()},
+    }
+
+
 @app.post("/api/runs/start")
 def api_start_run(req: StartRunRequest):
     if not _RUN_LOCK.acquire(blocking=False):

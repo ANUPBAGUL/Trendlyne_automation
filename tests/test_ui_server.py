@@ -68,6 +68,14 @@ def test_format_markdown_report_symbol_and_ui_filters():
         assert row["track"] == "swing"
         assert row["entry_timing"] == "FALLING_KNIFE"
 
+    sl = client.get("/api/shortlist")
+    assert sl.status_code == 200
+    body = sl.json()
+    assert set(body["buckets"].keys()) == {"priority", "radar", "alert"}
+    # No duplicate tickers across buckets
+    all_t = [x["ticker"] for k in ("priority", "radar", "alert") for x in body["buckets"][k]]
+    assert len(all_t) == len(set(all_t))
+
 
 def test_commander_respects_screener_override_lock(tmp_path):
     import sqlite3
