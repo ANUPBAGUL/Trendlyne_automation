@@ -39,6 +39,77 @@ SCREENERS: dict[str, str] = {
     "backup_value": "https://trendlyne.com/fundamentals/stock-screener/904161/ai-lt-bfsi-quality-banks/",
     "smart_money": "https://trendlyne.com/fundamentals/stock-screener/904154/ai-smart-money-accumulation/",
     "under_valued": "https://trendlyne.com/fundamentals/stock-screener/865818/under-valued-stocks/others/stocks-plus-indices/",
+    "rel_sector_compounders": "https://trendlyne.com/fundamentals/stock-screener/904263/ai-rel-sector-compounders/",
+    "rel_momentum_leaders": "https://trendlyne.com/fundamentals/stock-screener/904264/ai-rel-momentum-leaders/",
+    "self_pe_reset_compounders": "https://trendlyne.com/fundamentals/stock-screener/904265/ai-self-pe-reset-compounders/",
+    "ocf_compounders_5y": "https://trendlyne.com/fundamentals/stock-screener/904266/ai-ocf-compounders-5y/",
+}
+
+# Compact screener descriptions so the Orchestrator picks accurately by market regime & mood
+SCREENER_PROFILES: dict[str, dict[str, object]] = {
+    "quality_growth": {
+        "track": "long_term",
+        "regime_fit": ("NEUTRAL", "RISK_ON", "RISK_OFF"),
+        "breakout_risk": False,
+        "preset": "quality",
+        "summary": "High-ROE, low-debt compounders with Piotroski/Sloan/Altman checks",
+    },
+    "rel_sector_compounders": {
+        "track": "long_term",
+        "regime_fit": ("RISK_OFF", "NEUTRAL"),
+        "breakout_risk": False,
+        "preset": "long_term",
+        "summary": "Beats industry PAT/ROE/ROCE while cheaper than industry PE",
+    },
+    "self_pe_reset_compounders": {
+        "track": "long_term",
+        "regime_fit": ("RISK_OFF", "NEUTRAL"),
+        "breakout_risk": False,
+        "preset": "value",
+        "summary": "ROE/OCF compounders trading below own 3Y, 5Y & 10Y avg PE",
+    },
+    "ocf_compounders_5y": {
+        "track": "long_term",
+        "regime_fit": ("RISK_OFF", "NEUTRAL"),
+        "breakout_risk": False,
+        "preset": "long_term",
+        "summary": "5Y consecutive positive operating cash flow + 3Y growth + dividend",
+    },
+    "smart_money": {
+        "track": "long_term",
+        "regime_fit": ("NEUTRAL", "RISK_ON"),
+        "breakout_risk": False,
+        "preset": "quality",
+        "summary": "Rising MF/FII institutional accumulation with YoY earnings growth",
+    },
+    "backup_value": {
+        "track": "long_term",
+        "regime_fit": ("RISK_OFF", "NEUTRAL"),
+        "breakout_risk": False,
+        "preset": "value",
+        "summary": "PURE BFSI Banks/NBFCs quality screen (GNPA>0 & NNPA>0)",
+    },
+    "under_valued": {
+        "track": "long_term",
+        "regime_fit": ("RISK_OFF", "NEUTRAL"),
+        "breakout_risk": False,
+        "preset": "value",
+        "summary": "Generic undervalued screen (10 rows/page cap)",
+    },
+    "momentum_breakout": {
+        "track": "swing",
+        "regime_fit": ("RISK_ON",),
+        "breakout_risk": True,
+        "preset": "swing",
+        "summary": "High-momentum swing breakouts above 50/200 DMA w/ volume",
+    },
+    "rel_momentum_leaders": {
+        "track": "swing",
+        "regime_fit": ("RISK_ON", "NEUTRAL"),
+        "breakout_risk": True,
+        "preset": "swing",
+        "summary": "1M RS > +3% vs both industry & sector, rising momentum score",
+    },
 }
 
 # Target watchlist names (split actionable setups from wait-for-entry radar)

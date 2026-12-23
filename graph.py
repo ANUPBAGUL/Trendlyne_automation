@@ -312,6 +312,75 @@ def _build_groq_model(model_key: str = "analyst"):
     )
 
 
+def is_defensive_market(regime: dict[str, Any] | None, pulse: dict[str, Any] | None = None) -> bool:
+    """Return True when regime is RISK_OFF, India MMI is euphoric (>=75), or US CNN F&G < 25."""
+    stance = str((regime or {}).get("stance") or "NEUTRAL").upper()
+    if stance == "RISK_OFF":
+        return True
+    p = pulse or {}
+    mmi_val = (p.get("tickertape_mmi") or {}).get("value")
+    if isinstance(mmi_val, (int, float)) and float(mmi_val) >= 75.0:
+        return True
+    cnn_val = (p.get("cnn_fear_greed") or {}).get("score")
+    if isinstance(cnn_val, (int, float)) and float(cnn_val) < 25.0:
+        return True
+    return False
+
+
+def render_screener_profiles_menu(available: list[str]) -> str:
+    """Return compact 1-line-per-screener menu (~120 tokens) so Commander knows what each does."""
+    profiles = getattr(config, "SCREENER_PROFILES", {})
+    lines: list[str] = []
+    for key in available:
+        prof = profiles.get(key) or {}
+        fit = "/".join(prof.get("regime_fit") or ("NEUTRAL",))
+        track = prof.get("track") or "long_term"
+        summary = prof.get("summary") or "Saved Trendlyne screener"
+        risk_tag = " [BREAKOUT]" if prof.get("breakout_risk") else ""
+        lines.append(f"- {key} ({track}, fit={fit}{risk_tag}): {summary}")
+    return "\n".join(lines)
+
+
+def choose_default_screener_for_regime(
+    regime: dict[str, Any] | None,
+    available: list[str],
+    user_goal: str = "",
+    pulse: dict[str, Any] | None = None,
+) -> str:
+    """Deterministically pick the best screener for current regime, mood & goal."""
+    if not available:
+        return "quality_growth"
+    stance = str((regime or {}).get("stance") or "NEUTRAL").upper()
+    defensive = is_defensive_market(regime, pulse)
+    goal_low = (user_goal or "").lower()
+    mmi_val = ((pulse or {}).get("tickertape_mmi") or {}).get("value")
+    extreme_fear = isinstance(mmi_val, (int, float)) and float(mmi_val) <= 30.0
+
+    wants_swing = any(w in goal_low for w in ("swing", "breakout", "momentum", "rs "))
+    wants_smart = any(w in goal_low for w in ("smart money", "institutional", "mutual fund", "mf ", "fii", "delivery"))
+    wants_bank = any(w in goal_low for w in ("bank", "nbfc", "bfsi", "financial"))
+
+    if wants_bank and "backup_value" in available:
+        return "backup_value"
+    if defensive:
+        order = ["ocf_compounders_5y", "self_pe_reset_compounders", "rel_sector_compounders", "quality_growth", "backup_value"]
+    elif extreme_fear:
+        order = ["self_pe_reset_compounders", "rel_sector_compounders", "ocf_compounders_5y", "quality_growth"]
+    elif wants_swing and stance == "RISK_ON":
+        order = ["rel_momentum_leaders", "momentum_breakout", "smart_money", "quality_growth"]
+    elif wants_smart:
+        order = ["smart_money", "rel_sector_compounders", "quality_growth"]
+    elif stance == "RISK_ON":
+        order = ["rel_momentum_leaders", "rel_sector_compounders", "momentum_breakout", "quality_growth"]
+    else:
+        order = ["quality_growth", "rel_sector_compounders", "self_pe_reset_compounders", "ocf_compounders_5y", "smart_money"]
+
+    for key in order:
+        if key in available:
+            return key
+    return available[0]
+
+
 def choose_pass2_screener(
     primary_key: str,
     user_goal: str = "",
@@ -333,18 +402,24 @@ def choose_pass2_screener(
     wants_smart = any(w in goal_low for w in ("smart money", "institutional", "mutual fund", "mf ", "fii", "accumulation"))
     risk_off = (regime_stance or "NEUTRAL").upper() == "RISK_OFF"
 
-    if primary_key == "backup_value":
-        order = ["quality_growth", "smart_money", "momentum_breakout"]
-    elif primary_key == "momentum_breakout":
-        order = ["smart_money", "quality_growth", "backup_value"]
+    if risk_off:
+        order = ["ocf_compounders_5y", "self_pe_reset_compounders", "rel_sector_compounders", "quality_growth", "backup_value"]
+    elif primary_key == "backup_value":
+        order = ["rel_sector_compounders", "quality_growth", "ocf_compounders_5y", "smart_money"]
+    elif primary_key in ("momentum_breakout", "rel_momentum_leaders"):
+        order = ["rel_sector_compounders", "smart_money", "self_pe_reset_compounders", "quality_growth"]
     elif primary_key == "smart_money":
-        order = ["quality_growth", "backup_value"] if risk_off else ["momentum_breakout", "quality_growth", "backup_value"]
-    elif wants_swing and not risk_off:
-        order = ["momentum_breakout", "smart_money", "backup_value"]
+        order = (
+            ["rel_momentum_leaders", "momentum_breakout", "rel_sector_compounders", "quality_growth"]
+            if (regime_stance or "NEUTRAL").upper() == "RISK_ON"
+            else ["rel_sector_compounders", "self_pe_reset_compounders", "quality_growth"]
+        )
+    elif wants_swing:
+        order = ["rel_momentum_leaders", "momentum_breakout", "smart_money", "rel_sector_compounders"]
     elif wants_smart:
-        order = ["smart_money", "backup_value", "momentum_breakout"]
+        order = ["smart_money", "rel_sector_compounders", "self_pe_reset_compounders"]
     else:
-        order = ["backup_value", "smart_money", "momentum_breakout", "quality_growth"]
+        order = ["backup_value", "rel_sector_compounders", "self_pe_reset_compounders", "ocf_compounders_5y", "smart_money"]
 
     for key in order:
         if key in candidates:
@@ -776,20 +851,20 @@ def build_graph(
                 + ["[commander] ERROR: No configured screener URLs found in config.SCREENERS."],
             }
 
-        default_screener = "quality_growth" if "quality_growth" in available else available[0]
         base_filters = dict(config.FILTERS)
         regime = state.get("market_regime") or compute_market_regime(None)
+        pulse = state.get("market_pulse") or {}
         stance = str(regime.get("stance", "NEUTRAL"))
+        defensive = is_defensive_market(regime, pulse)
+        default_screener = choose_default_screener_for_regime(
+            regime, available, user_goal=str(state.get("user_goal") or ""), pulse=pulse
+        )
         playbook_rules = load_matching_playbook_rules(stance)
+        profiles = getattr(config, "SCREENER_PROFILES", {})
 
         override = str(state.get("screener_override") or "").strip()
         if override and override in available:
-            preset_map = {
-                "momentum_breakout": "swing",
-                "backup_value": "value",
-                "smart_money": "quality",
-            }
-            preset = preset_map.get(override, "quality")
+            preset = str((profiles.get(override) or {}).get("preset") or "quality")
             return {
                 "attempt": 1,
                 "selected_screener": override,
@@ -805,26 +880,31 @@ def build_graph(
 
         chain = commander_chain if commander_chain is not None else _get_commander_chain()
         if chain is None:
+            fallback_preset = str((profiles.get(default_screener) or {}).get("preset") or ("value" if defensive else "quality"))
             return {
                 "attempt": 1,
                 "selected_screener": default_screener,
-                "rank_preset": "value" if stance == "RISK_OFF" else "quality",
-                "plan_summary": f"Default {default_screener} scan under {stance} regime.",
+                "rank_preset": fallback_preset,
+                "plan_summary": f"Regime-selected {default_screener} scan under {stance} regime.",
                 "active_filters": base_filters,
                 "needs_retry": False,
                 "llm_fallback_used": False,
                 "auth_paused": False,
                 "execution_logs": list(state.get("execution_logs", []))
-                + [f"[commander] No GOOGLE_API_KEY; defaulting to '{default_screener}'."],
+                + [f"[commander] No GOOGLE_API_KEY; regime-selected '{default_screener}' (defensive={defensive})."],
             }
 
+        screener_menu = render_screener_profiles_menu(available)
         # Static prefix first for provider implicit prompt caching
         sys_msg = SystemMessage(
             content=(
                 "You are the Orchestrator planning a bounded Indian equity Trendlyne scan.\n"
                 "Available tools:\n"
                 f"{tool_menu}\n"
-                f"Pick one screener key from {available}, a rank_preset (quality|value|momentum), "
+                "Available screeners (match to today's regime, mood & goal):\n"
+                f"{screener_menu}\n"
+                "Avoid [BREAKOUT] screeners during RISK_OFF or extreme euphoria (MMI >= 75). "
+                f"Pick one screener key, a rank_preset (quality|value|momentum|long_term|swing), "
                 f"optional numeric filter overrides for {list(config.FILTERS.keys())}, and a 1-sentence plan_summary."
             )
         )
@@ -861,12 +941,19 @@ def build_graph(
         try:
             decision: CommanderDecision = invoke_with_backoff(chain, [sys_msg, human_msg])
             chosen = decision.selected_screener if decision.selected_screener in available else default_screener
+            guard_note = ""
+            if defensive and (profiles.get(chosen) or {}).get("breakout_risk"):
+                orig = chosen
+                chosen = default_screener
+                guard_note = f" [defensive guardrail overrode '{orig}' -> '{chosen}']"
             merged = _safe_merge_filters(base_filters, decision.filter_overrides)
             preset = getattr(decision, "rank_preset", "quality") or "quality"
+            if guard_note:
+                preset = str((profiles.get(chosen) or {}).get("preset") or "value")
             summary = getattr(decision, "plan_summary", "") or decision.reasoning or ""
             raw_prefs = getattr(decision, "preferred_plugins", None) or []
             preferred_plugins = [p for p in raw_prefs if p in valid_plugin_names]
-            log = f"[commander] Selected '{chosen}' (preset={preset}; {decision.reasoning or summary or 'ok'})"
+            log = f"[commander] Selected '{chosen}' (preset={preset}; {decision.reasoning or summary or 'ok'}){guard_note}"
             return {
                 "attempt": 1,
                 "selected_screener": chosen,
@@ -1489,7 +1576,7 @@ def build_graph(
             return END
         if state.get("llm_fallback_used"):
             return "executor"
-        if (state.get("market_regime") or {}).get("stance") == "RISK_OFF":
+        if is_defensive_market(state.get("market_regime"), state.get("market_pulse")):
             return "executor"
         pages_used = int(state.get("page_loads_used", 0))
         max_pages = int(state.get("max_page_loads") or config.LIMITS.get("max_page_loads", 18))
