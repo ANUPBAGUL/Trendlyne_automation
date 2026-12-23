@@ -34,7 +34,7 @@ TOOL_CATALOG: tuple[ToolSpec, ...] = (
 
 
 def discover_approved_menu_lines(approved_dir: Path | None = None) -> list[str]:
-    """Read optional 'Menu: - ...' lines strictly from tl_tools/approved/*/SPEC.md.
+    """Read 'Menu:' lines strictly from tl_tools/approved/*/SPEC.md (plus plugin fallback).
 
     NEVER reads from tl_tools/staging/.
     """
@@ -42,7 +42,9 @@ def discover_approved_menu_lines(approved_dir: Path | None = None) -> list[str]:
     if not base.is_dir():
         return []
     out: list[str] = []
+    seen_dirs: set[str] = set()
     for spec_path in sorted(base.glob("*/SPEC.md")):
+        seen_dirs.add(spec_path.parent.name)
         try:
             for ln in spec_path.read_text(encoding="utf-8", errors="ignore").splitlines():
                 if ln.strip().startswith("Menu:"):
@@ -52,6 +54,11 @@ def discover_approved_menu_lines(approved_dir: Path | None = None) -> list[str]:
                     break
         except Exception:
             continue
+    # Include any promoted plugin folder with tool.py even if SPEC.md lacks a Menu: line
+    for tool_py in sorted(base.glob("*/tool.py")):
+        name = tool_py.parent.name
+        if name not in seen_dirs and not name.startswith("__"):
+            out.append(f"- {name}(rows, top_n) [0pg]: Approved custom plugin")
     return out
 
 

@@ -223,7 +223,11 @@ def main() -> int:
             print("Promotion cancelled.")
             return 0
         out = promote_staged_tool(args.promote, run_pytest=False)
-        print(f"[PROMOTED] -> {out.get('destination')}" if out.get("promoted") else f"[ERROR] {out.get('reason')}")
+        if out.get("promoted"):
+            print(f"[PROMOTED] -> {out.get('destination')}")
+            print("[LIVE] Auto-discovered by tl_tools.loader — next scan will offer & run it (0 core edits needed).")
+        else:
+            print(f"[ERROR] {out.get('reason')}")
         return 0 if out.get("promoted") else 1
 
     parser.print_help()

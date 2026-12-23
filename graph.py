@@ -46,6 +46,10 @@ from tl_tools.core.rules import (
     scan_diff,
 )
 from tl_tools.core.verifier import verify_batch
+from tl_tools.loader import (
+    get_approved_plugin_names,
+    run_matching_approved_plugins,
+)
 from tl_tools.registry import render_tool_menu
 
 
@@ -62,6 +66,9 @@ class ResearchState(TypedDict, total=False):
     market_pulse: dict[str, Any]
     market_regime: dict[str, Any]
     market_events: dict[str, Any]
+    preferred_plugins: list[str]
+    approved_plugins_used: list[dict[str, Any]]
+    plugin_consensus: dict[str, list[str]]
     filtered_candidates: list[dict[str, Any]]
     scan_diff_summary: dict[str, Any]
     deep_snapshots: list[dict[str, Any]]
@@ -97,6 +104,10 @@ class CommanderDecision(BaseModel):
     plan_summary: str = Field(
         default="",
         description="One concise sentence explaining today's research plan (<=20 words)",
+    )
+    preferred_plugins: list[str] = Field(
+        default_factory=list,
+        description="Optional list of approved [0pg] custom plugin names to execute on candidates",
     )
     reasoning: str = Field(default="", description="Brief rationale for screener choice")
 
@@ -552,6 +563,22 @@ def format_markdown_report(state: ResearchState, execution_logs: list[str] | Non
             lines.append(f"- **{f['ticker']}**: {f['trigger']} — {', '.join(f.get('reasons', []))}")
         lines.append("")
 
+    plugins_used = state.get("approved_plugins_used") or []
+    if plugins_used:
+        lines.append("## Approved Tools Executed")
+        lines.append("")
+        for p in plugins_used:
+            tlist = ", ".join(p.get("top_tickers") or []) or "none"
+            lines.append(f"- **{p.get('tool', '?')}** (`{p.get('status', 'ok')}`): top={tlist}")
+        consensus = state.get("plugin_consensus") or {}
+        multi = {t: tools_list for t, tools_list in consensus.items() if len(tools_list) >= 2}
+        if multi:
+            lines.append(
+                "- **Multi-Tool Consensus**: "
+                + "; ".join(f"{t} ({len(tl)} tools: {', '.join(tl)})" for t, tl in sorted(multi.items()))
+            )
+        lines.append("")
+
     logs = execution_logs if execution_logs is not None else state.get("execution_logs", [])
     if logs:
         lines.append("## Execution Log")
@@ -575,13 +602,15 @@ def build_graph(
     commander_chain=None,
     analyst_chain=None,
     critic_chain=None,
+    approved_dir=None,
 ):
     """Build and compile the LangGraph StateGraph with HITL pause before executor."""
     run_screener = screener_fn or tools.export_and_filter_screener
     run_snapshot = snapshot_fn or tools.inspect_stock_snapshot
     run_watchlist = watchlist_fn or tools.add_to_trendlyne_watchlist
     run_alert = alert_fn or tools.send_summary_alert
-    tool_menu = render_tool_menu()
+    tool_menu = render_tool_menu(approved_dir=approved_dir)
+    valid_plugin_names = set(get_approved_plugin_names(approved_dir=approved_dir))
     golden_examples = load_examples_snippet()
 
     def market_pulse_node(state: ResearchState) -> dict[str, Any]:
@@ -813,12 +842,15 @@ def build_graph(
             merged = _safe_merge_filters(base_filters, decision.filter_overrides)
             preset = getattr(decision, "rank_preset", "quality") or "quality"
             summary = getattr(decision, "plan_summary", "") or decision.reasoning or ""
+            raw_prefs = getattr(decision, "preferred_plugins", None) or []
+            preferred_plugins = [p for p in raw_prefs if p in valid_plugin_names]
             log = f"[commander] Selected '{chosen}' (preset={preset}; {decision.reasoning or summary or 'ok'})"
             return {
                 "attempt": 1,
                 "selected_screener": chosen,
                 "rank_preset": preset,
                 "plan_summary": summary,
+                "preferred_plugins": preferred_plugins,
                 "open_radar_triggers": open_radar,
                 "active_filters": merged,
                 "needs_retry": False,
@@ -886,6 +918,45 @@ def build_graph(
                 except Exception:
                     diff_summary = {}
 
+            # Run human-promoted approved plugins (0 pages, 0 LLM tokens, AST re-verified)
+            plugins_used: list[dict[str, Any]] = list(state.get("approved_plugins_used") or [])
+            consensus_map: dict[str, list[str]] = {
+                k: list(v) for k, v in (state.get("plugin_consensus") or {}).items()
+            }
+            if ranked and valid_plugin_names:
+                track_hint = "swing" if (preset == "swing" or key == "momentum_breakout") else "long_term"
+                c_usage = cache_store if cache_store is not None else (TTLCache() if screener_fn is None else None)
+                plug_out = run_matching_approved_plugins(
+                    ranked,
+                    preferred_names=state.get("preferred_plugins") or None,
+                    track=track_hint,
+                    max_plugins=3,
+                    top_n=5,
+                    approved_dir=approved_dir,
+                    cache=c_usage,
+                )
+                newly_used = plug_out.get("used") or []
+                if newly_used:
+                    seen_tools = {p.get("tool") for p in plugins_used}
+                    for p in newly_used:
+                        if p.get("tool") not in seen_tools:
+                            plugins_used.append(p)
+                            seen_tools.add(p.get("tool"))
+                    for tk, t_names in (plug_out.get("consensus_by_ticker") or {}).items():
+                        cur = consensus_map.setdefault(tk, [])
+                        for tn in t_names:
+                            if tn not in cur:
+                                cur.append(tn)
+                    for row in ranked:
+                        tk = str(row.get("ticker") or "").strip().upper()
+                        if tk in consensus_map:
+                            row["matched_approved_tools"] = list(consensus_map[tk])
+                    if "plugins" not in sources:
+                        sources.append("plugins")
+                    ok_names = [p["tool"] for p in newly_used if p.get("status") == "ok"]
+                    multi_n = sum(1 for v in consensus_map.values() if len(v) >= 2)
+                    logs.append(f"[plugins] Executed {len(ok_names)} approved plugin(s): {', '.join(ok_names)} (consensus={multi_n})")
+
             msg = f"[screener] Attempt {state['attempt']} ('{key}') -> {len(ranked)} filtered candidates"
             if skipped:
                 msg += f" (skipped missing columns: {', '.join(skipped)})"
@@ -893,6 +964,8 @@ def build_graph(
             return {
                 "filtered_candidates": ranked,
                 "scan_diff_summary": diff_summary,
+                "approved_plugins_used": plugins_used,
+                "plugin_consensus": consensus_map,
                 "applied_filters": applied,
                 "skipped_filters": skipped,
                 "page_loads_used": pages_used,

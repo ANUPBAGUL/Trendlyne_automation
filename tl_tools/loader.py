@@ -1,0 +1,250 @@
+"""Safe dynamic loader & runner for human-promoted approved plugins.
+
+Security boundary:
+- Strictly discovers and loads plugins inside `tl_tools/approved/<name>/tool.py`.
+- NEVER reads, imports, or executes anything from `tl_tools/staging/`.
+- Re-runs `tool_promoter.ast_audit_file` before every dynamic import (defense in depth).
+- Records lightweight per-tool usage telemetry in SQLite `TTLCache` so `platform_scout.py`
+  knows which promoted tools are actually contributing vs sitting idle.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+from typing import Any
+
+from tl_tools.core.cache import TTLCache
+
+APPROVED_DIR = Path(__file__).resolve().parent / "approved"
+_USAGE_TTL_SEC = 90 * 24 * 3600  # 90 days
+_USAGE_PREFIX = "meta:tool_usage:"
+
+
+def _safe_ast_check(tool_py: Path) -> list[str]:
+    """Re-verify static AST security rules before loading an approved plugin."""
+    try:
+        import tool_promoter
+
+        return tool_promoter.ast_audit_file(tool_py)
+    except Exception as exc:
+        return [f"AST audit failed: {type(exc).__name__}: {exc}"]
+
+
+def _extract_menu_line(spec_path: Path) -> str:
+    if not spec_path.is_file():
+        return ""
+    try:
+        for ln in spec_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if ln.strip().startswith("Menu:"):
+                return ln.split("Menu:", 1)[1].strip()
+    except Exception:
+        return ""
+    return ""
+
+
+def _load_module(name: str, tool_py: Path):
+    spec = importlib.util.spec_from_file_location(f"tl_approved_plugin_{name}", str(tool_py))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not create module spec for {tool_py}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def discover_approved_plugins(approved_dir: Path | None = None) -> list[dict[str, Any]]:
+    """Return metadata for every valid, AST-safe plugin under `tl_tools/approved/*/tool.py`.
+
+    NEVER inspects `tl_tools/staging/`.
+    """
+    base = approved_dir or APPROVED_DIR
+    if not base.is_dir():
+        return []
+    plugins: list[dict[str, Any]] = []
+    for child in sorted(base.iterdir()):
+        if not child.is_dir() or child.name.startswith("__"):
+            continue
+        tool_py = child / "tool.py"
+        if not tool_py.is_file():
+            continue
+        violations = _safe_ast_check(tool_py)
+        if violations:
+            plugins.append(
+                {
+                    "name": child.name,
+                    "path": str(tool_py),
+                    "status": "blocked_ast",
+                    "errors": violations,
+                }
+            )
+            continue
+        try:
+            mod = _load_module(child.name, tool_py)
+        except Exception as exc:
+            plugins.append(
+                {
+                    "name": child.name,
+                    "path": str(tool_py),
+                    "status": "load_error",
+                    "errors": [f"{type(exc).__name__}: {exc}"],
+                }
+            )
+            continue
+        run_fn = getattr(mod, "run", None)
+        if not callable(run_fn):
+            plugins.append(
+                {
+                    "name": child.name,
+                    "path": str(tool_py),
+                    "status": "missing_run",
+                    "errors": ["Plugin must expose callable run(rows, top_n=5)"],
+                }
+            )
+            continue
+        track = str(getattr(mod, "TRACK", "all") or "all")
+        preset = str(getattr(mod, "RANK_PRESET", "quality") or "quality")
+        default_filters = getattr(mod, "DEFAULT_FILTERS", {})
+        menu_line = _extract_menu_line(child / "SPEC.md") or (
+            f"- {child.name}(rows, top_n) [0pg]: Approved {track} plugin (preset={preset})"
+        )
+        plugins.append(
+            {
+                "name": child.name,
+                "path": str(tool_py),
+                "status": "ok",
+                "track": track,
+                "rank_preset": preset,
+                "default_filters": dict(default_filters) if isinstance(default_filters, dict) else {},
+                "menu_line": menu_line,
+                "kind": "screener_plugin" if hasattr(mod, "RANK_PRESET") else "custom_plugin",
+            }
+        )
+    return plugins
+
+
+def get_approved_plugin_names(approved_dir: Path | None = None) -> list[str]:
+    return [p["name"] for p in discover_approved_plugins(approved_dir=approved_dir) if p["status"] == "ok"]
+
+
+def _record_usage(cache: TTLCache | None, plugin_name: str, hit_count: int) -> None:
+    if cache is None:
+        return
+    key = f"{_USAGE_PREFIX}{plugin_name}"
+    prev = cache.get(key)
+    runs = int(prev.get("runs", 0)) + 1 if isinstance(prev, dict) else 1
+    hits = int(prev.get("hits", 0)) + int(hit_count) if isinstance(prev, dict) else int(hit_count)
+    cache.set(key, {"runs": runs, "hits": hits}, ttl_sec=_USAGE_TTL_SEC)
+
+
+def load_tool_usage_stats(
+    cache: TTLCache | None = None,
+    approved_dir: Path | None = None,
+) -> dict[str, dict[str, int]]:
+    """Return `{plugin_name: {runs, hits}}` for all currently approved plugins."""
+    c_store = cache if cache is not None else TTLCache()
+    stats: dict[str, dict[str, int]] = {}
+    for name in get_approved_plugin_names(approved_dir=approved_dir):
+        val = c_store.get(f"{_USAGE_PREFIX}{name}")
+        if isinstance(val, dict):
+            stats[name] = {"runs": int(val.get("runs", 0)), "hits": int(val.get("hits", 0))}
+        else:
+            stats[name] = {"runs": 0, "hits": 0}
+    return stats
+
+
+def run_approved_plugin(
+    name: str,
+    rows: list[dict[str, Any]],
+    *,
+    top_n: int = 5,
+    approved_dir: Path | None = None,
+    cache: TTLCache | None = None,
+) -> dict[str, Any]:
+    """Safely execute a single approved plugin on candidate rows (0 LLM tokens)."""
+    base = approved_dir or APPROVED_DIR
+    tool_py = base / name / "tool.py"
+    if not tool_py.is_file():
+        return {"tool": name, "status": "not_found", "top": []}
+    violations = _safe_ast_check(tool_py)
+    if violations:
+        return {"tool": name, "status": "blocked_ast", "errors": violations, "top": []}
+    try:
+        mod = _load_module(name, tool_py)
+        run_fn = getattr(mod, "run", None)
+        if not callable(run_fn):
+            return {"tool": name, "status": "missing_run", "top": []}
+        res = run_fn(rows, top_n=top_n)
+        if not isinstance(res, dict):
+            return {"tool": name, "status": "bad_return", "top": []}
+        top_items = list(res.get("top") or [])
+        _record_usage(cache, name, len(top_items))
+        return {
+            "tool": name,
+            "status": "ok",
+            "track": str(res.get("track") or getattr(mod, "TRACK", "all")),
+            "preset": str(res.get("preset") or getattr(mod, "RANK_PRESET", "quality")),
+            "top": top_items[:top_n],
+        }
+    except Exception as exc:
+        return {"tool": name, "status": "error", "errors": [f"{type(exc).__name__}: {exc}"], "top": []}
+
+
+def run_matching_approved_plugins(
+    rows: list[dict[str, Any]],
+    *,
+    preferred_names: list[str] | None = None,
+    track: str | None = None,
+    max_plugins: int = 3,
+    top_n: int = 5,
+    approved_dir: Path | None = None,
+    cache: TTLCache | None = None,
+) -> dict[str, Any]:
+    """Execute preferred or track-matched approved plugins & compute multi-tool consensus."""
+    if not rows:
+        return {"used": [], "consensus_by_ticker": {}}
+
+    catalog = [p for p in discover_approved_plugins(approved_dir=approved_dir) if p["status"] == "ok"]
+    if not catalog:
+        return {"used": [], "consensus_by_ticker": {}}
+
+    by_name = {p["name"]: p for p in catalog}
+    selected: list[dict[str, Any]] = []
+    if preferred_names:
+        for nm in preferred_names:
+            if nm in by_name and by_name[nm] not in selected:
+                selected.append(by_name[nm])
+    if not selected:
+        if track:
+            selected = [p for p in catalog if p.get("track") in (track, "all")]
+        if not selected:
+            selected = catalog
+    selected = selected[: max(1, int(max_plugins))]
+
+    used: list[dict[str, Any]] = []
+    consensus: dict[str, list[str]] = {}
+    for meta in selected:
+        res = run_approved_plugin(
+            meta["name"],
+            rows,
+            top_n=top_n,
+            approved_dir=approved_dir,
+            cache=cache,
+        )
+        if res.get("status") != "ok":
+            used.append({"tool": meta["name"], "status": res.get("status", "error"), "top_tickers": []})
+            continue
+        top_tickers = [str(it.get("ticker", "")).strip().upper() for it in (res.get("top") or []) if str(it.get("ticker", "")).strip()]
+        for tk in top_tickers:
+            consensus.setdefault(tk, [])
+            if meta["name"] not in consensus[tk]:
+                consensus[tk].append(meta["name"])
+        used.append(
+            {
+                "tool": meta["name"],
+                "status": "ok",
+                "track": res.get("track", ""),
+                "preset": res.get("preset", ""),
+                "top_tickers": top_tickers,
+            }
+        )
+    return {"used": used, "consensus_by_ticker": consensus}
