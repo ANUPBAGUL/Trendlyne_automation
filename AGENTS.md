@@ -125,7 +125,7 @@ To research top-down like a human **without** bloating daily tokens or risking a
 | Role | Runs When | Output | Safety Boundary |
 | --- | :---: | --- | --- |
 | **Platform Scout** (`platform_scout.py`, `run_scout.ps1` — *Implemented*) | Weekly / on-demand | Audits `journal.db`, `exports/`, `cache.db`, `playbook.json`, and `trendlyne_params_india.json` → writes `exports/scout_memo_<date>.md`, updates `data/curiosity_backlog.json`, optionally auto-stages validated drafts via `--stage-top N` | Never auto-edits core code or `playbook.json`; never auto-promotes; no autonomous Trendlyne crawling loops |
-| **Tool Builder** (`screener_builder.py`, `tool_promoter.py` — *Implemented*) | On-demand per preset/gap | Validates against `data/trendlyne_params_india.json` (`116` verbatim params) and writes **read-only** plugin drafts (`tool.py`, `test_tool.py`, `SPEC.md`) strictly inside `tl_tools/staging/<name>/` | Cannot touch `tl_tools/core/`, `.env`, `chrome_profile/`, or watchlist writes; requires AST check + `py_compile` + `pytest` + human `y/n` to promote to `approved/` |
+| **Tool Builder** (`screener_builder.py`, `tool_smith.py`, `tool_promoter.py`, `tl_tools/loader.py` — *Implemented*) | On-demand per preset/gap | Reuse-first search (`tool_smith.py --find`) → builds declarative read-only plugins (`tool.py`, `test_tool.py`, `SPEC.md`) strictly inside `tl_tools/staging/<name>/` → verifies AST + `py_compile` + `pytest` + **real exported CSV smoke**. Once promoted, `tl_tools/loader.py` auto-discovers, AST-rechecks, runs, tracks usage, and computes multi-tool consensus with zero core edits | Cannot touch `tl_tools/core/`, `.env`, `chrome_profile/`, or watchlist writes; never auto-promotes (human `y/n` required) |
 
 ---
 
