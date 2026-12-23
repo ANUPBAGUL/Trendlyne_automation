@@ -145,7 +145,7 @@ Runs in pure Python immediately after `Analyst / Critic` (**0 tokens** on clean 
 - `market_pulse.py`: Live-verified `/markets-today-loggedin/` parser (`30m` TTL cache).
 - `upstox_data.py`: Live-verified strictly read-only Upstox V3 daily candles, DMA/RSI/MACD/RS, and Radar triggers (`6h` TTL cache).
 - `nse_announcements.py`: Live-verified finalist-only BSE/NSE corporate announcements & concall/risk alerts (`6h` TTL cache; zero bypass).
-- `stock_section.py`: Live-verified finalist readers for `shareholding` (`24h`), `financials` (`7d`), `deals` (`12h`, skips intraday flips), and `buy_sell_zone` (`24h`).
+- `stock_section.py`: Live-verified 7 finalist readers: `shareholding` (`24h`), `monthly_mf` (`24h`, flags/filters arbitrage funds), `financials` (`7d`), `deals` (`12h`, skips intraday flips), `buy_sell_zone` (`24h`), `research_reports` (`24h`), and `corporate_actions` (`7d`).
 - `superstars_feed.py`: Live-verified Superstar shareholders recent buys/sells discovery feed (`7d` cache, consumed by `platform_scout.py`).
 
 ---

@@ -21,6 +21,15 @@ def test_derive_section_url_builds_all_four_verified_routes():
     assert stock_section.derive_section_url(eq, "buy_sell_zone")[1] == (
         "https://trendlyne.com/tools/buy-sell-zone/630/INFY/infosys-ltd/"
     )
+    assert stock_section.derive_section_url(eq, "monthly_mf")[1] == (
+        "https://trendlyne.com/equity/monthly-mutual-fund-share-holding/630/INFY/latest/infosys-ltd/"
+    )
+    assert stock_section.derive_section_url(eq, "research_reports")[1] == (
+        "https://trendlyne.com/research-reports/stock/630/INFY/infosys-ltd/"
+    )
+    assert stock_section.derive_section_url(eq, "corporate_actions")[1] == (
+        "https://trendlyne.com/equity/corporate-actions/INFY/630/infosys-ltd/"
+    )
     with pytest.raises(ValueError):
         stock_section.derive_section_url("https://trendlyne.com/", "shareholding")
 
@@ -83,3 +92,38 @@ def test_parse_superstars_rows_skips_inactive_and_caps_size():
     assert "recently_bought" in out["moves"][0]
     assert "recently_sold" in out["moves"][1]
     assert out["char_count"] <= 2200
+
+
+def test_parse_research_reports_monthly_mf_and_corporate_actions():
+    rr_body = "Infosys Ltd. has an average share price target of 1305.23. The consensus estimate represents an upside of 18.01% from the last price."
+    rr_rows = [
+        ["", "26 OCT 2026", "Infosys", "Motilal Oswal Target", "1106.00", "1300.00", "1153.80", "17.54", "Buy", "PDF", ""],
+        ["", "24 OCT 2026", "Infosys", "ICICI Securities Target", "1106.00", "1030.00", "1153.80", "-6.87", "Sell", "PDF", ""],
+    ]
+    rr = stock_section.parse_research_reports_data(rr_body, rr_rows)
+    assert rr["status"] == "ok"
+    assert rr["reco_counts"] == {"buy": 1, "sell": 1}
+    assert "1305.23" in rr["consensus_summary"]
+    assert rr["char_count"] <= 1200
+
+    mf_body = (
+        "150 MFs bought and 195 MFs sold Infosys in the month of Nov 2026 for a net change of 7,896,473 stocks\n"
+        "Invesco India Arbitrage Fund Regular Growth was the highest buyer of 2,750,300 shares in Nov 2026\n"
+        "HDFC Large Cap Fund Regular Growth was the highest seller of 4,900,000 shares in Nov 2026\n"
+    )
+    mf_rows = [
+        ["Invesco India Arbitrage Reg Gr", "746", "2.1%", "6,301,700", "2,750,300", "77.4%"],
+        ["Parag Parikh Flexi Cap Reg Gr", "1200", "3.1%", "8,000,000", "500,000", "6.7%"],
+    ]
+    mf = stock_section.parse_monthly_mf_data(mf_body, mf_rows)
+    assert mf["status"] == "ok"
+    assert mf["top_buyer_is_arbitrage"] is True
+    assert mf["arbitrage_funds_in_top_rows"] == 1
+    assert mf["non_arb_buyers"][0]["fund"] == "Parag Parikh Flexi Cap Reg Gr"
+    assert mf["char_count"] <= 1200
+
+    ca_body = "Infosys has given 5 bonuses since July 1, 2004. The last Bonus that Infosys announced was in the ratio 1:1.\n"
+    ca = stock_section.parse_corporate_actions_text(ca_body)
+    assert ca["status"] == "ok"
+    assert len(ca["highlights"]) == 1
+    assert ca["char_count"] <= 1000

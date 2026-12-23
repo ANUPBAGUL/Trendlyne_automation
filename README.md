@@ -53,14 +53,14 @@ A **₹0**, local-first multi-agent system on **Windows 10/11** that autonomousl
 
 **Workspace**: `d:\Projects\trendlyne_automation_researcher` (git initialized; initial commit `a5f710d`; all paths resolve from `BASE_DIR`).
 
-- **Implemented & Verified (`65/65 pytest` passing)**:
+- **Implemented & Verified (`67/67 pytest` passing)**:
   - **Core v1–v3 Pipeline**: `config.py`, `sprint1.py`, `tools.py`, `graph.py`, `journal_review.py`, `run_scan.ps1`, `open_chrome.bat`, `pytest.ini`.
   - **Deterministic Core (`tl_tools/core/`)**: `cache.py` (SQLite TTL cache), `rules.py` (market regime w/ Upstox NIFTY DMA, YoY-first seasonality, BFSI track, `rank_candidates`, `scan_diff`, `check_red_flags`, `classify_quality_and_timing`), `verifier.py` (zero-token hallucination guard + hard caps), `journal.py` (`data/journal.db`), `memory.py` (`examples.json`, `playbook.json`).
   - **Approved Read-Only Tools (`tl_tools/approved/`)**:
     - `market_pulse.py` — live-verified on `/markets-today-loggedin/`.
     - `upstox_data.py` — live-verified read-only Upstox V3 daily candles, DMA/RSI/MACD/RS, Radar triggers.
     - `nse_announcements.py` — live-verified finalist-only BSE/NSE corporate announcements & concall/risk alerts (`6h` TTL cache).
-    - `stock_section.py` — live-verified finalist Trendlyne section readers: `shareholding` (`24h`), `financials` (`7d`), `deals` (`12h`, skips intraday flips), `buy_sell_zone` (`24h`).
+    - `stock_section.py` — live-verified 7 finalist Trendlyne section readers: `shareholding` (`24h`), `monthly_mf` (`24h`, filters arbitrage noise), `financials` (`7d`), `deals` (`12h`, skips intraday flips), `buy_sell_zone` (`24h`), `research_reports` (`24h`), `corporate_actions` (`7d`).
     - `superstars_feed.py` — live-verified Superstar shareholders recent buys/sells discovery feed (`7d` cache, read by `platform_scout.py`).
   - **Catalog-Validated Screener Factory & Staged Tools**:
     - `data/trendlyne_params_india.json` (**116** curated core) + `data/trendlyne_params_india_full.json` (**1,373** eligible `No`+`Basic Plan` params, **799** backtestable).

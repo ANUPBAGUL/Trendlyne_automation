@@ -26,7 +26,7 @@ TOOL_CATALOG: tuple[ToolSpec, ...] = (
     ToolSpec("stock_overview", "stock_overview(top_n)", "DVM, technicals, ownership, triggers (<=2,500 chars/stock)", page_cost=1),
     ToolSpec("upstox_technicals", "upstox_technicals(isin)", "Read-only OHLCV, 50/200 DMA, RSI, MACD, RS, vol ratio", page_cost=0),
     ToolSpec("nse_announcements", "nse_announcements(ticker, bse_code)", "Finalist-only BSE/NSE filings, concall & risk alerts (6h cache)", page_cost=0),
-    ToolSpec("stock_section", "stock_section(url, section)", "Finalist shareholding|financials|deals|buy_sell_zone (12h-7d cache)", page_cost=1),
+    ToolSpec("stock_section", "stock_section(url, section)", "shareholding|monthly_mf|financials|deals|buy_sell_zone|research_reports|corporate_actions", page_cost=1),
     ToolSpec("superstars_feed", "superstars_feed()", "Tracked superstar recent buys/sells discovery (7d cache)", page_cost=1),
     ToolSpec("check_red_flags", "check_red_flags()", "BFSI/YoY flags: pledge, rev/profit drop, falling knife", page_cost=0),
 )

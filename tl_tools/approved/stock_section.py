@@ -1,10 +1,13 @@
 """Finalist-only read-only Trendlyne section readers with TTL caching.
 
 Verified live on INFY (2026-12-23):
-  - shareholding  : /equity/share-holding/<id>/<TICKER>/latest/<slug>/  (24h TTL)
-  - financials    : /fundamentals/financials/<id>/<TICKER>/<slug>/       (7d TTL)
-  - deals         : /equity/bulk-block-deals/<TICKER>/<id>/<slug>/       (12h TTL; skips intraday flips)
-  - buy_sell_zone : /tools/buy-sell-zone/<id>/<TICKER>/<slug>/           (24h TTL)
+  - shareholding      : /equity/share-holding/<id>/<TICKER>/latest/<slug>/                  (24h TTL)
+  - monthly_mf        : /equity/monthly-mutual-fund-share-holding/<id>/<TICKER>/latest/<slug>/ (24h TTL)
+  - financials        : /fundamentals/financials/<id>/<TICKER>/<slug>/                       (7d TTL)
+  - deals             : /equity/bulk-block-deals/<TICKER>/<id>/<slug>/                       (12h TTL; skips intraday flips)
+  - buy_sell_zone     : /tools/buy-sell-zone/<id>/<TICKER>/<slug>/                           (24h TTL)
+  - research_reports  : /research-reports/stock/<id>/<TICKER>/<slug>/                        (24h TTL)
+  - corporate_actions : /equity/corporate-actions/<TICKER>/<id>/<slug>/                      (7d TTL)
 
 Strictly read-only, single temp tab, polite pause, AuthRequiredError fail-fast.
 """
@@ -18,13 +21,24 @@ from typing import Any, Literal
 import tools
 from tl_tools.core.cache import TTLCache
 
-SectionName = Literal["shareholding", "financials", "deals", "buy_sell_zone"]
+SectionName = Literal[
+    "shareholding",
+    "monthly_mf",
+    "financials",
+    "deals",
+    "buy_sell_zone",
+    "research_reports",
+    "corporate_actions",
+]
 
 TTL_BY_SECTION: dict[str, int] = {
     "shareholding": 24 * 3600,
+    "monthly_mf": 24 * 3600,
     "financials": 7 * 24 * 3600,
     "deals": 12 * 3600,
     "buy_sell_zone": 24 * 3600,
+    "research_reports": 24 * 3600,
+    "corporate_actions": 7 * 24 * 3600,
 }
 
 _EQUITY_URL_RE = re.compile(r"/equity/(\d+)/([^/]+)/([^/?#]+)", re.I)
@@ -39,12 +53,18 @@ def derive_section_url(equity_url: str, section: SectionName) -> tuple[str, str]
     base = "https://trendlyne.com"
     if section == "shareholding":
         return ticker, f"{base}/equity/share-holding/{stock_id}/{ticker}/latest/{slug}/"
+    if section == "monthly_mf":
+        return ticker, f"{base}/equity/monthly-mutual-fund-share-holding/{stock_id}/{ticker}/latest/{slug}/"
     if section == "financials":
         return ticker, f"{base}/fundamentals/financials/{stock_id}/{ticker}/{slug}/"
     if section == "deals":
         return ticker, f"{base}/equity/bulk-block-deals/{ticker}/{stock_id}/{slug}/"
     if section == "buy_sell_zone":
         return ticker, f"{base}/tools/buy-sell-zone/{stock_id}/{ticker}/{slug}/"
+    if section == "research_reports":
+        return ticker, f"{base}/research-reports/stock/{stock_id}/{ticker}/{slug}/"
+    if section == "corporate_actions":
+        return ticker, f"{base}/equity/corporate-actions/{ticker}/{stock_id}/{slug}/"
     raise ValueError(f"Unsupported section: {section!r}")
 
 
@@ -199,6 +219,145 @@ def parse_buy_sell_zone_text(body_text: str, *, max_chars: int = 1000) -> dict[s
     return out
 
 
+def parse_research_reports_data(
+    body_text: str,
+    table_rows: list[list[str]],
+    *,
+    max_items: int = 5,
+    max_chars: int = 1200,
+) -> dict[str, Any]:
+    """Extract consensus target price/upside and recent broker calls from Research Reports."""
+    lines = _clean_lines(body_text)
+    consensus_line = ""
+    for ln in lines:
+        if "average share price target of" in ln.lower() and len(ln) <= 220:
+            consensus_line = ln
+            break
+
+    reports: list[dict[str, str]] = []
+    reco_counts: dict[str, int] = {}
+    for row in table_rows or []:
+        if len(row) < 9:
+            continue
+        dt = str(row[1] or "").strip()
+        broker = str(row[3] or "").strip()[:45]
+        target = str(row[5] or "").strip()
+        upside = str(row[7] or "").strip()
+        reco = str(row[8] or "").strip()
+        if not dt or not broker:
+            continue
+        r_low = reco.lower()
+        if r_low:
+            reco_counts[r_low] = reco_counts.get(r_low, 0) + 1
+        reports.append({"date": dt, "broker": broker, "target": target, "upside_pct": upside, "reco": reco})
+        if len(reports) >= max_items:
+            break
+
+    summary = consensus_line or " | ".join(
+        f"{r['broker']} {r['reco']} target {r['target']} ({r['upside_pct']}%)" for r in reports[:3]
+    )
+    out: dict[str, Any] = {
+        "section": "research_reports",
+        "status": "ok" if (consensus_line or reports) else "empty",
+        "consensus_summary": consensus_line,
+        "reco_counts": reco_counts,
+        "reports": reports,
+        "summary": summary[:320] if summary else "No broker reports found",
+    }
+    while len(json.dumps(out, ensure_ascii=False)) > max_chars and out["reports"]:
+        out["reports"].pop()
+    out["char_count"] = len(json.dumps(out, ensure_ascii=False))
+    return out
+
+
+def parse_monthly_mf_data(
+    body_text: str,
+    table_rows: list[list[str]],
+    *,
+    max_items: int = 5,
+    max_chars: int = 1200,
+) -> dict[str, Any]:
+    """Extract Monthly MF net flow summary & flag arbitrage-only buyers (avoids false conviction)."""
+    lines = _clean_lines(body_text)
+    flow_line = ""
+    top_buyer_line = ""
+    top_seller_line = ""
+    for ln in lines:
+        low = ln.lower()
+        if not flow_line and "mfs bought and" in low and "mfs sold" in low:
+            flow_line = ln[:180]
+        elif not top_buyer_line and "was the highest buyer of" in low:
+            top_buyer_line = ln[:160]
+        elif not top_seller_line and "was the highest seller of" in low:
+            top_seller_line = ln[:160]
+
+    non_arb_buyers: list[dict[str, str]] = []
+    arb_count = 0
+    for row in table_rows or []:
+        if len(row) < 6:
+            continue
+        fund = str(row[0] or "").strip()
+        if not fund:
+            continue
+        if "arbitrage" in fund.lower():
+            arb_count += 1
+            continue
+        non_arb_buyers.append({
+            "fund": fund[:45],
+            "chg_shares": str(row[4] or "").strip(),
+            "chg_pct": str(row[5] or "").strip(),
+        })
+        if len(non_arb_buyers) >= max_items:
+            break
+
+    top_buyer_is_arb = "arbitrage" in top_buyer_line.lower()
+    note = "Top buyer is an arbitrage fund (non-directional)." if top_buyer_is_arb else ""
+    out: dict[str, Any] = {
+        "section": "monthly_mf",
+        "status": "ok" if (flow_line or non_arb_buyers or arb_count) else "empty",
+        "flow_summary": flow_line,
+        "top_buyer_is_arbitrage": top_buyer_is_arb,
+        "arbitrage_funds_in_top_rows": arb_count,
+        "non_arb_buyers": non_arb_buyers,
+        "top_seller": top_seller_line,
+        "summary": " | ".join(p for p in (flow_line, note, top_seller_line) if p)[:320],
+    }
+    while len(json.dumps(out, ensure_ascii=False)) > max_chars and out["non_arb_buyers"]:
+        out["non_arb_buyers"].pop()
+    out["char_count"] = len(json.dumps(out, ensure_ascii=False))
+    return out
+
+
+def parse_corporate_actions_text(body_text: str, *, max_chars: int = 1000) -> dict[str, Any]:
+    """Extract dividend, bonus, split, and buyback highlights from Corporate Actions."""
+    lines = _clean_lines(body_text)
+    highlights: list[str] = []
+    for ln in lines:
+        low = ln.lower()
+        if (
+            any(k in low for k in ("has declared", "has given", "last bonus", "last split", "last dividend", "forthcoming", "buyback"))
+            and "check all corporate actions" not in low
+            and not low.startswith("see all ")
+            and 20 <= len(ln) <= 180
+            and ln not in highlights
+        ):
+            highlights.append(ln)
+        if len(highlights) >= 5:
+            break
+
+    out: dict[str, Any] = {
+        "section": "corporate_actions",
+        "status": "ok" if highlights else "empty",
+        "highlights": highlights,
+        "summary": " | ".join(highlights[:3])[:320] if highlights else "No corporate action highlights found",
+    }
+    while len(json.dumps(out, ensure_ascii=False)) > max_chars and out["highlights"]:
+        out["highlights"].pop()
+        out["summary"] = " | ".join(out["highlights"][:3])[:320]
+    out["char_count"] = len(json.dumps(out, ensure_ascii=False))
+    return out
+
+
 def fetch_stock_section(
     equity_url: str,
     section: SectionName,
@@ -222,6 +381,13 @@ def fetch_stock_section(
 
         if section == "shareholding":
             data = parse_shareholding_text(page.inner_text("body") or "")
+        elif section == "monthly_mf":
+            rows = page.evaluate("""() => {
+                return [...document.querySelectorAll('table tbody tr')]
+                    .slice(0, 25)
+                    .map(tr => [...tr.querySelectorAll('td')].map(td => (td.innerText || '').trim().replace(/\\s+/g, ' ')));
+            }""")
+            data = parse_monthly_mf_data(page.inner_text("body") or "", rows or [])
         elif section == "financials":
             data = parse_financials_text(page.inner_text("body") or "")
         elif section == "deals":
@@ -231,6 +397,15 @@ def fetch_stock_section(
                     .map(tr => [...tr.querySelectorAll('td')].map(td => (td.innerText || '').trim().replace(/\\s+/g, ' ')));
             }""")
             data = parse_bulk_deals_rows(rows or [])
+        elif section == "research_reports":
+            rows = page.evaluate("""() => {
+                return [...document.querySelectorAll('table tbody tr')]
+                    .slice(0, 20)
+                    .map(tr => [...tr.querySelectorAll('td')].map(td => (td.innerText || '').trim().replace(/\\s+/g, ' ')));
+            }""")
+            data = parse_research_reports_data(page.inner_text("body") or "", rows or [])
+        elif section == "corporate_actions":
+            data = parse_corporate_actions_text(page.inner_text("body") or "")
         else:
             data = parse_buy_sell_zone_text(page.inner_text("body") or "")
 
