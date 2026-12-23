@@ -1,0 +1,59 @@
+"""Offline tests for the local Research Desk Story UI server (ui_server.py)."""
+
+from __future__ import annotations
+
+from fastapi.testclient import TestClient
+
+import ui_server
+
+client = TestClient(ui_server.app)
+
+
+def test_index_and_static_assets_serve_cleanly():
+    r = client.get("/")
+    assert r.status_code == 200
+    assert "Research Desk" in r.text
+    assert ".innerHTML" not in client.get("/static/app.js").text
+
+
+def test_health_never_leaks_secret_values(monkeypatch):
+    monkeypatch.setenv("GOOGLE_API_KEY", "SUPER_SECRET_GOOGLE_VALUE")
+    monkeypatch.setenv("GROQ_API_KEY", "SUPER_SECRET_GROQ_VALUE")
+    monkeypatch.setenv("UPSTOX_ACCESS_TOKEN", "SUPER_SECRET_UPSTOX_VALUE")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "SUPER_SECRET_TG_VALUE")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "999999")
+
+    r = client.get("/api/health")
+    assert r.status_code == 200
+    body = r.text
+    for secret in ("SUPER_SECRET_GOOGLE_VALUE", "SUPER_SECRET_GROQ_VALUE", "SUPER_SECRET_UPSTOX_VALUE", "SUPER_SECRET_TG_VALUE"):
+        assert secret not in body
+    data = r.json()
+    assert data["keys"]["google_configured"] is True
+    assert data["keys"]["groq_configured"] is True
+
+
+def test_mutating_endpoints_require_explicit_confirm():
+    r1 = client.post("/api/runs/fake_thread/decision", json={"decision": "approve", "confirm": False})
+    assert r1.status_code == 400
+    r2 = client.post("/api/tools/lt_compounders/promote", json={"confirm": False})
+    assert r2.status_code == 400
+    r3 = client.post("/api/tools/..evil/promote", json={"confirm": True})
+    assert r3.status_code == 400
+
+
+def test_read_only_views_return_expected_schemas():
+    assert client.get("/api/config/screeners").status_code == 200
+    cur = client.get("/api/curiosity")
+    assert cur.status_code == 200
+    assert "staged_tools" in cur.json()
+    assert "research_library" in cur.json()
+
+    j = client.get("/api/journal")
+    assert j.status_code == 200
+    assert "entries" in j.json()
+    assert "open_radar" in j.json()
+
+    runs = client.get("/api/runs")
+    assert runs.status_code == 200
+    assert isinstance(runs.json()["runs"], list)

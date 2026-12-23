@@ -1,0 +1,900 @@
+// Research Desk Story UI — strict textContent DOM construction (zero innerHTML XSS)
+
+const state = {
+  view: "story",
+  runs: [],
+  activeThreadId: null,
+  storyMode: "story", // "story" | "table"
+  activeStory: null,
+  tickers: [],
+  activeTicker: null,
+  screenersCfg: null,
+  activeSource: null,
+};
+
+const VIEW_META = {
+  story: ["Research Story", "Honest step-by-step conversation across nodes, critics, and zero-token guards"],
+  dossier: ["Stock Dossier", "Unified view of cached DVM, Upstox technicals, BSE/NSE filings, Trendlyne tabs, and journal"],
+  lab: ["Run Lab", "Launch dry-run or interactive scans with live SSE streaming and single-ticker sandboxes"],
+  curiosity: ["Curiosity & Tool Lab", "Weekly Platform Scout audits, research frameworks, Superstar moves, and staged tools"],
+  journal: ["Journal & Edge", "Multi-horizon thesis tracking, open Radar triggers, and excess return vs NIFTY 50"],
+};
+
+function el(tag, attrs = {}, children = []) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k === "class") node.className = v;
+    else if (k === "text") node.textContent = String(v);
+    else if (k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2), v);
+    else node.setAttribute(k, String(v));
+  }
+  for (const ch of Array.isArray(children) ? children : [children]) {
+    if (ch === null || ch === undefined || ch === false) continue;
+    node.appendChild(typeof ch === "string" ? document.createTextNode(ch) : ch);
+  }
+  return node;
+}
+
+function clear(node) {
+  while (node.firstChild) node.removeChild(node.firstChild);
+}
+
+function toast(msg, kind = "info") {
+  const host = document.getElementById("toast-host");
+  const t = el("div", { class: `toast ${kind}`, text: msg });
+  host.appendChild(t);
+  setTimeout(() => t.remove(), 4500);
+}
+
+function openDrawer(title, payload) {
+  document.getElementById("drawer-title").textContent = title;
+  document.getElementById("drawer-body").textContent =
+    typeof payload === "string" ? payload : JSON.stringify(payload, null, 2);
+  document.getElementById("evidence-drawer").classList.add("open");
+  document.getElementById("drawer-backdrop").classList.add("open");
+}
+
+function closeDrawer() {
+  document.getElementById("evidence-drawer").classList.remove("open");
+  document.getElementById("drawer-backdrop").classList.remove("open");
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    headers: { "Content-Type": "application/json" },
+    ...opts,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const errMsg = typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail || res.statusText);
+    throw new Error(errMsg);
+  }
+  return data;
+}
+
+function setPill(id, ok, okLabel = "READY", offLabel = "OFF", warn = false) {
+  const node = document.getElementById(id);
+  if (!node) return;
+  node.textContent = ok ? okLabel : offLabel;
+  node.className = `dot-pill ${ok ? "ok" : warn ? "warn" : "off"}`;
+}
+
+async function refreshHealth() {
+  try {
+    const h = await api("/api/health");
+    setPill("h-cdp", h.cdp?.online, "ONLINE", "CLOSED", true);
+    setPill("h-google", h.keys?.google_configured, "SET", "MISSING");
+    setPill("h-groq", h.keys?.groq_configured, "SET", "MISSING", true);
+    setPill("h-upstox", h.keys?.upstox_configured, "SET", "MISSING", true);
+    setPill("h-telegram", h.keys?.telegram_configured, "SET", "OFF", true);
+    return h;
+  } catch {
+    return null;
+  }
+}
+
+function switchView(name) {
+  state.view = name;
+  document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
+  document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${name}`));
+  const [title, sub] = VIEW_META[name] || ["Research Desk", ""];
+  document.getElementById("view-title").textContent = title;
+  document.getElementById("view-subtitle").textContent = sub;
+  clear(document.getElementById("topbar-actions"));
+
+  if (name === "story") renderStoryView();
+  else if (name === "dossier") renderDossierView(state.activeTicker);
+  else if (name === "lab") renderLabView();
+  else if (name === "curiosity") renderCuriosityView();
+  else if (name === "journal") renderJournalView();
+}
+
+function badgeClassForAction(action) {
+  const a = String(action || "");
+  if (a.includes("PRIORITY") || a.includes("ADD_TO_WATCHLIST")) return "green";
+  if (a.includes("WAIT") || a.includes("ALERT") || a.includes("VERIFY")) return "amber";
+  if (a.includes("SKIP")) return "rose";
+  return "";
+}
+
+function makeStat(label, value, sub = "", meterPct = null, meterKind = "") {
+  const kids = [
+    el("div", { class: "stat-label", text: label }),
+    el("div", { class: "stat-value", text: value }),
+  ];
+  if (sub) kids.push(el("div", { class: "stat-sub", text: sub }));
+  if (meterPct !== null) {
+    kids.push(
+      el("div", { class: `meter ${meterKind}` }, [
+        el("div", { style: `width:${Math.max(0, Math.min(100, meterPct))}%` }),
+      ])
+    );
+  }
+  return el("div", { class: "stat-card" }, kids);
+}
+
+// ---------------------------------------------------------------------------
+// 1. STORY REPLAY VIEW
+// ---------------------------------------------------------------------------
+async function renderStoryView() {
+  const host = document.getElementById("view-story");
+  const actions = document.getElementById("topbar-actions");
+  clear(actions);
+
+  const sel = el("select", {
+    onchange: async (e) => {
+      state.activeThreadId = e.target.value;
+      await loadStory(state.activeThreadId);
+    },
+  });
+  for (const r of state.runs) {
+    const lbl = `${r.thread_id} · ${r.regime} · ${r.eval_count} evals (${r.status})`;
+    sel.appendChild(el("option", { value: r.thread_id, text: lbl, selected: r.thread_id === state.activeThreadId ? "selected" : null }));
+  }
+  actions.appendChild(sel);
+  actions.appendChild(el("button", {
+    class: "ghost-btn",
+    text: state.storyMode === "story" ? "Table View" : "Story View",
+    onclick: () => {
+      state.storyMode = state.storyMode === "story" ? "table" : "story";
+      renderStoryContent();
+      switchView("story");
+    },
+  }));
+  actions.appendChild(el("button", {
+    class: "ghost-btn",
+    text: "Refresh",
+    onclick: async () => {
+      const data = await api("/api/runs");
+      state.runs = data.runs || [];
+      if (!state.activeThreadId && state.runs.length) state.activeThreadId = state.runs[0].thread_id;
+      await loadStory(state.activeThreadId);
+    },
+  }));
+
+  if (!state.runs.length) {
+    const data = await api("/api/runs");
+    state.runs = data.runs || [];
+    if (state.runs.length && !state.activeThreadId) state.activeThreadId = state.runs[0].thread_id;
+    clear(sel);
+    for (const r of state.runs) {
+      sel.appendChild(el("option", { value: r.thread_id, text: `${r.thread_id} · ${r.regime} · ${r.eval_count} evals`, selected: r.thread_id === state.activeThreadId ? "selected" : null }));
+    }
+  }
+
+  if (!state.activeThreadId) {
+    clear(host);
+    host.appendChild(el("div", { class: "card empty", text: "No scan runs found in data/checkpoints.db yet. Open Run Lab to launch one." }));
+    return;
+  }
+  await loadStory(state.activeThreadId);
+}
+
+async function loadStory(threadId) {
+  const host = document.getElementById("view-story");
+  clear(host);
+  host.appendChild(el("div", { class: "empty", text: `Loading ${threadId}...` }));
+  try {
+    state.activeStory = await api(`/api/runs/${encodeURIComponent(threadId)}/story`);
+    renderStoryContent();
+  } catch (err) {
+    clear(host);
+    host.appendChild(el("div", { class: "card empty", text: `Failed to load story: ${err.message}` }));
+  }
+}
+
+function renderStoryContent() {
+  const host = document.getElementById("view-story");
+  clear(host);
+  const s = state.activeStory;
+  if (!s) return;
+
+  const pct = Math.round(((s.page_loads_used || 0) / (s.max_page_loads || 18)) * 100);
+  const stance = s.market_regime?.stance || "NEUTRAL";
+  host.appendChild(el("div", { class: "grid-4" }, [
+    makeStat("Market Regime", stance, `Score: ${s.market_regime?.score ?? "?"}`),
+    makeStat("Page Budget", `${s.page_loads_used} / ${s.max_page_loads}`, `${pct}% used`, pct, pct > 85 ? "warn" : "good"),
+    makeStat("Evaluated", String((s.evaluations || []).length), `Attempt ${s.attempt} · ${s.selected_screener}`),
+    makeStat("Proposed Adds", String((s.proposed_actions || []).length), s.dry_run ? "Dry-run mode" : (s.paused_at_executor ? "Awaiting y/n" : "Finished")),
+  ]));
+
+  if ((s.data_gaps || []).length) {
+    host.appendChild(el("div", { class: "gap-banner" }, [
+      el("strong", { text: "Honest Data Gaps: " }),
+      document.createTextNode(s.data_gaps.join(" · ")),
+    ]));
+  }
+
+  if (state.storyMode === "table") {
+    host.appendChild(buildEvalTable(s.evaluations || []));
+  } else {
+    const tl = el("div", { class: "timeline" });
+    for (const ev of s.events || []) {
+      tl.appendChild(buildStoryNode(ev));
+    }
+    host.appendChild(tl);
+  }
+
+  if (s.paused_at_executor) {
+    host.appendChild(buildHitlCard(s));
+  }
+}
+
+function buildStoryNode(ev) {
+  if (ev.kind === "divider") {
+    return el("div", { class: "divider", text: `${ev.title} (${(ev.badges || []).join(" · ")})` });
+  }
+  if (ev.kind === "note") {
+    return el("div", { class: "note-line" }, [
+      el("strong", { text: ev.speaker }),
+      document.createTextNode(ev.message),
+      ...(ev.badges || []).map((b) => el("span", { class: "badge", text: b })),
+    ]);
+  }
+  if (ev.kind === "stock_card") {
+    const e = ev.evaluation || {};
+    const crit = ev.critic;
+    const ver = ev.verification;
+    const score = Number(e.conviction_score || 0);
+    const cls = score >= 7 ? "stock-card" : score >= 5 ? "stock-card warn" : "stock-card skip";
+
+    const cardKids = [
+      el("div", { class: "between" }, [
+        el("div", { class: "row" }, [
+          el("button", {
+            class: "ticker-link",
+            text: e.ticker || ev.ticker,
+            onclick: () => {
+              state.activeTicker = e.ticker || ev.ticker;
+              switchView("dossier");
+            },
+          }),
+          e.stock_name ? el("span", { class: "muted", text: e.stock_name }) : null,
+          el("span", { class: `badge ${badgeClassForAction(e.recommended_action)}`, text: e.recommended_action || "NO_ACTION" }),
+          e.track ? el("span", { class: "badge sky", text: e.track }) : null,
+          e.quality_grade ? el("span", { class: "badge", text: `${e.quality_grade}/${e.entry_timing || "?"}` }) : null,
+        ]),
+        el("div", { class: "row" }, [
+          el("span", { class: "mono", style: "font-weight:700;", text: `${score}/10` }),
+          ev.evidence_packet
+            ? el("button", {
+                class: "ghost-btn",
+                style: "padding:4px 9px;font-size:11.5px;",
+                text: "Evidence",
+                onclick: () => openDrawer(`${ev.ticker} — Evidence Packet Seen by LLM`, ev.evidence_packet),
+              })
+            : null,
+        ]),
+      ]),
+      el("div", { class: "bubble-msg", text: e.one_line_verdict || ev.message }),
+      el("div", { class: "bull-bear" }, [
+        el("div", { class: "mini-list" }, [
+          el("h4", { text: "Bull Evidence" }),
+          el("ul", {}, (e.bull_points || []).map((pt) => el("li", { text: pt }))),
+        ]),
+        el("div", { class: "mini-list" }, [
+          el("h4", { text: "Bear Risks / Thesis Breakers" }),
+          el("ul", {}, (e.bear_risks || []).map((pt) => el("li", { text: pt }))),
+        ]),
+      ]),
+    ];
+
+    if (e.revisit_trigger) {
+      cardKids.push(el("div", { style: "margin-top:8px;font-size:12px;", class: "muted", text: `Revisit Trigger: ${e.revisit_trigger}` }));
+    }
+    if (crit || e.biggest_risk) {
+      cardKids.push(el("div", { class: "critic-reply" }, [
+        el("strong", { text: "Red-Team Critic: " }),
+        document.createTextNode(crit?.biggest_risk || e.biggest_risk),
+        crit?.entry_verdict ? el("span", { class: "badge amber", style: "margin-left:8px;", text: crit.entry_verdict }) : null,
+      ]));
+    }
+    if (ver) {
+      const flagged = !ver.passed || ver.action_downgraded;
+      const parts = [];
+      if (ver.unverified_numbers?.length) parts.push(`unverified numbers: ${ver.unverified_numbers.join(", ")}`);
+      if (ver.invalid_sources?.length) parts.push(`invalid sources: ${ver.invalid_sources.join(", ")}`);
+      if (ver.contradictions?.length) parts.push(`contradictions: ${ver.contradictions.join("; ")}`);
+      if (ver.action_downgraded) parts.push("action hard-capped/downgraded");
+      cardKids.push(el("div", {
+        class: `guard-stamp ${flagged ? "flagged" : ""}`,
+        text: flagged
+          ? `Verifier Guard (0 tokens): ${parts.join(" · ")}`
+          : "Verifier Guard (0 tokens): Numbers, sources & contradictions passed.",
+      }));
+    }
+    return el("div", { class: cls }, cardKids);
+  }
+
+  return el("div", { class: "bubble", "data-role": ev.role || "system" }, [
+    el("div", { class: "bubble-head" }, [
+      el("span", { class: "speaker", text: ev.speaker }),
+      ev.evidence_packet
+        ? el("button", {
+            class: "ghost-btn",
+            style: "padding:3px 9px;font-size:11.5px;",
+            text: "Inspect Packet",
+            onclick: () => openDrawer(`${ev.speaker} — ${ev.title}`, ev.evidence_packet),
+          })
+        : null,
+    ]),
+    el("div", { class: "bubble-title", text: ev.title }),
+    el("div", { class: "bubble-msg", text: ev.message }),
+    (ev.badges || []).length
+      ? el("div", { class: "badges-row" }, ev.badges.map((b) => el("span", { class: "badge", text: b })))
+      : null,
+  ]);
+}
+
+function buildEvalTable(evals) {
+  const wrap = el("div", { class: "table-wrap", style: "margin-top:16px;" });
+  const tbl = el("table");
+  tbl.appendChild(el("thead", {}, el("tr", {}, ["Ticker", "Score", "Grade", "Track", "Action", "Verdict"].map((h) => el("th", { text: h })))));
+  const tb = el("tbody");
+  for (const e of evals) {
+    tb.appendChild(el("tr", {}, [
+      el("td", {}, el("button", { class: "ticker-link", style: "font-size:13px;", text: e.ticker, onclick: () => { state.activeTicker = e.ticker; switchView("dossier"); } })),
+      el("td", { class: "mono", text: `${e.conviction_score ?? "?"}/10` }),
+      el("td", { class: "mono", text: `${e.quality_grade || "?"}/${e.entry_timing || "?"}` }),
+      el("td", { text: e.track || "" }),
+      el("td", {}, el("span", { class: `badge ${badgeClassForAction(e.recommended_action)}`, text: e.recommended_action || "" })),
+      el("td", { text: e.one_line_verdict || "" }),
+    ]));
+  }
+  tbl.appendChild(tb);
+  wrap.appendChild(tbl);
+  return wrap;
+}
+
+function buildHitlCard(story) {
+  const props = story.proposed_actions || [];
+  const card = el("div", { class: "hitl-card" }, [
+    el("div", { class: "between" }, [
+      el("div", {}, [
+        el("div", { style: "font-weight:700;font-size:15px;", text: "Human Approval Required (HITL Gate)" }),
+        el("div", { class: "muted", text: `Thread ${story.thread_id} paused before executor · ${props.length} proposed action(s) · dry_run=${story.dry_run}` }),
+      ]),
+      el("div", { class: "row" }, [
+        el("button", {
+          class: "danger-btn",
+          text: "Decline (0 Mutations)",
+          onclick: () => submitDecision(story.thread_id, "decline"),
+        }),
+        el("button", {
+          class: "ok-btn",
+          text: story.dry_run ? "Approve Dry-Run Execution" : "Approve & Execute Watchlist Adds",
+          onclick: () => submitDecision(story.thread_id, "approve"),
+        }),
+      ]),
+    ]),
+  ]);
+  if (props.length) {
+    card.appendChild(el("div", { class: "badges-row", style: "margin-top:12px;" }, props.map((p) =>
+      el("span", { class: "badge sky", text: `${p.ticker} (${p.conviction_score}/10) → ${p.watchlist}` })
+    )));
+  }
+  return card;
+}
+
+async function submitDecision(threadId, decision) {
+  const verb = decision === "approve" ? "EXECUTE" : "DECLINE";
+  if (!window.confirm(`Confirm ${verb} for paused run '${threadId}'?`)) return;
+  try {
+    const res = await api(`/api/runs/${encodeURIComponent(threadId)}/decision`, {
+      method: "POST",
+      body: JSON.stringify({ decision, confirm: true }),
+    });
+    toast(`Run ${threadId}: ${res.status}`, "ok");
+    await loadStory(threadId);
+  } catch (err) {
+    toast(`Decision failed: ${err.message}`, "err");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 2. STOCK DOSSIER VIEW
+// ---------------------------------------------------------------------------
+async function renderDossierView(ticker) {
+  const host = document.getElementById("view-dossier");
+  const actions = document.getElementById("topbar-actions");
+  clear(actions);
+
+  if (!state.tickers.length) {
+    const res = await api("/api/stocks");
+    state.tickers = res.tickers || [];
+  }
+  const input = el("input", { type: "search", placeholder: "Ticker (e.g. INFY, HINDZINC)", value: ticker || state.activeTicker || "" });
+  const goBtn = el("button", {
+    class: "btn",
+    text: "Load Dossier",
+    onclick: () => {
+      const sym = input.value.trim().toUpperCase();
+      if (sym) {
+        state.activeTicker = sym;
+        loadDossier(sym);
+      }
+    },
+  });
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter") goBtn.click(); });
+  actions.appendChild(input);
+  actions.appendChild(goBtn);
+
+  const preferred = ["HINDZINC", "ICICIBANK", "LUMAXTECH", "INFY", "CHENNPETRO", "PHOENIXLTD"];
+  const pickDefault = preferred.find((t) => state.tickers.includes(t)) || state.tickers.find((t) => !/^\d+$/.test(t)) || state.tickers[0] || "INFY";
+  const sym = (ticker || state.activeTicker || pickDefault).toUpperCase();
+  state.activeTicker = sym;
+  input.value = sym;
+  await loadDossier(sym);
+}
+
+async function loadDossier(sym) {
+  const host = document.getElementById("view-dossier");
+  clear(host);
+  const alphaFirst = [...state.tickers].sort((a, b) => {
+    const aNum = /^\d+$/.test(a) ? 1 : 0;
+    const bNum = /^\d+$/.test(b) ? 1 : 0;
+    return aNum - bNum || a.localeCompare(b);
+  });
+  host.appendChild(el("div", { class: "badges-row", style: "margin-bottom:14px;" }, alphaFirst.slice(0, 18).map((t) =>
+    el("button", {
+      class: `badge ${t === sym ? "sky" : ""}`,
+      style: "cursor:pointer;",
+      text: t,
+      onclick: () => { state.activeTicker = t; renderDossierView(t); },
+    })
+  )));
+
+  let d;
+  try {
+    d = await api(`/api/stocks/${encodeURIComponent(sym)}`);
+  } catch (err) {
+    host.appendChild(el("div", { class: "card empty", text: err.message }));
+    return;
+  }
+
+  const tech = d.technicals || {};
+  host.appendChild(el("div", { class: "grid-4" }, [
+    makeStat("Ticker", d.ticker, d.csv_source ? `CSV: ${d.csv_source}` : "No recent CSV row"),
+    makeStat("Upstox LTP", tech.ltp != null ? `₹${tech.ltp}` : "—", tech.as_of || "Not cached"),
+    makeStat("Swing Signal", tech.swing_signal || "—", tech.rsi_14 != null ? `RSI ${tech.rsi_14} · Vol20d ${tech.vol_ratio_20d ?? "?"}x` : ""),
+    makeStat("50D / 200D DMA", tech.pct_vs_dma50 != null ? `${tech.pct_vs_dma50}% / ${tech.pct_vs_dma200}%` : "—", tech.macd != null ? `MACD ${tech.macd}` : ""),
+  ]));
+
+  if ((d.candles || []).length >= 5) {
+    host.appendChild(buildSparklineCard(d.ticker, d.candles));
+  }
+
+  const secEntries = Object.entries(d.sections || {});
+  if (secEntries.length) {
+    host.appendChild(el("h3", { style: "margin:18px 0 8px;font-size:14px;", text: "Cached Trendlyne Section Reads" }));
+    const grid = el("div", { class: "section-grid" });
+    for (const [secName, payload] of secEntries) {
+      const kids = [
+        el("div", { class: "between" }, [
+          el("span", { class: "speaker", text: secName }),
+          el("button", {
+            class: "ghost-btn",
+            style: "padding:2px 8px;font-size:11px;",
+            text: "Raw JSON",
+            onclick: () => openDrawer(`${d.ticker} · ${secName}`, payload),
+          }),
+        ]),
+        el("div", { class: "bubble-msg", style: "font-size:12.5px;", text: payload.summary || "Loaded" }),
+      ];
+      if (secName === "monthly_mf" && payload.top_buyer_is_arbitrage) {
+        kids.push(el("div", { class: "badge amber", style: "margin-top:8px;", text: `Arbitrage noise filtered (${payload.arbitrage_funds_in_top_rows || 0})` }));
+      }
+      grid.appendChild(el("div", { class: "card" }, kids));
+    }
+    host.appendChild(grid);
+  }
+
+  if (d.filings) {
+    host.appendChild(el("h3", { style: "margin:18px 0 8px;font-size:14px;", text: `BSE/NSE Corporate Announcements (${d.filings.source || "?"})` }));
+    const list = (d.filings.filings || []).map((f) => el("li", { text: `[${f.category} ${f.date}] ${f.headline}` }));
+    host.appendChild(el("div", { class: "card" }, [
+      list.length ? el("ul", { style: "margin:0;padding-left:18px;font-size:12.5px;" }, list) : el("div", { class: "muted", text: d.filings.summary || "None" }),
+    ]));
+  }
+
+  if ((d.journal_history || []).length) {
+    host.appendChild(el("h3", { style: "margin:18px 0 8px;font-size:14px;", text: "Past Journal Verdicts" }));
+    const wrap = el("div", { class: "table-wrap" });
+    const tb = el("tbody");
+    for (const j of d.journal_history) {
+      tb.appendChild(el("tr", {}, [
+        el("td", { class: "mono", text: String(j.run_date || "").slice(0, 10) }),
+        el("td", { class: "mono", text: `${j.conviction_score ?? "?"}/10` }),
+        el("td", {}, el("span", { class: `badge ${badgeClassForAction(j.action)}`, text: j.action })),
+        el("td", { text: j.thesis || "" }),
+        el("td", { class: "muted", text: j.revisit_trigger || "" }),
+      ]));
+    }
+    wrap.appendChild(el("table", {}, [
+      el("thead", {}, el("tr", {}, ["Date", "Score", "Action", "Thesis", "Revisit Trigger"].map((h) => el("th", { text: h })))),
+      tb,
+    ]));
+    host.appendChild(wrap);
+  }
+}
+
+function buildSparklineCard(ticker, candles) {
+  const w = 820, h = 150, pad = 16;
+  const closes = candles.map((c) => Number(c.close));
+  const min = Math.min(...closes);
+  const max = Math.max(...closes);
+  const span = max - min || 1;
+  const pts = closes.map((val, i) => {
+    const x = pad + (i / (closes.length - 1)) * (w - pad * 2);
+    const y = h - pad - ((val - min) / span) * (h - pad * 2);
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  }).join(" ");
+
+  const svgNS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(svgNS, "svg");
+  svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+  svg.setAttribute("style", "width:100%;height:150px;display:block;");
+  const poly = document.createElementNS(svgNS, "polyline");
+  poly.setAttribute("fill", "none");
+  poly.setAttribute("stroke", closes[closes.length - 1] >= closes[0] ? "#34d399" : "#fb7185");
+  poly.setAttribute("stroke-width", "2.2");
+  poly.setAttribute("points", pts);
+  svg.appendChild(poly);
+
+  return el("div", { class: "spark-box", style: "margin-top:14px;" }, [
+    el("div", { class: "between", style: "margin-bottom:6px;" }, [
+      el("span", { class: "speaker", text: `${ticker} — Last ${candles.length} Daily Closes (Upstox V3 Cache)` }),
+      el("span", { class: "mono muted", style: "font-size:11.5px;", text: `Low ₹${min.toFixed(1)} · High ₹${max.toFixed(1)}` }),
+    ]),
+    svg,
+  ]);
+}
+
+// ---------------------------------------------------------------------------
+// 3. RUN LAB VIEW (Live SSE + Sandbox)
+// ---------------------------------------------------------------------------
+async function renderLabView() {
+  const host = document.getElementById("view-lab");
+  clear(host);
+  if (!state.screenersCfg) state.screenersCfg = await api("/api/config/screeners");
+
+  const goalInp = el("input", { type: "text", style: "width:100%;", value: "Find strong long-term compounders and swing breakouts for next month" });
+  const scrSel = el("select", { style: "width:100%;" }, [
+    el("option", { value: "", text: "Auto (Commander decides from regime)" }),
+    ...Object.keys(state.screenersCfg.screeners || {}).map((k) => el("option", { value: k, text: k })),
+  ]);
+  const dryChk = el("input", { type: "checkbox", checked: "checked", id: "lab-dry" });
+  const repChk = el("input", { type: "checkbox", checked: "checked", id: "lab-rep" });
+  const budgetInp = el("input", { type: "number", min: "4", max: "25", value: String(state.screenersCfg.default_max_page_loads || 18), style: "width:80px;" });
+  const feed = el("div", { class: "live-feed" }, [el("div", { class: "empty", text: "Live node events will stream here via SSE when you start a scan." })]);
+  const startBtn = el("button", { class: "btn", text: "Start Live Scan" });
+
+  startBtn.addEventListener("click", async () => {
+    startBtn.disabled = true;
+    clear(feed);
+    try {
+      const res = await api("/api/runs/start", {
+        method: "POST",
+        body: JSON.stringify({
+          goal: goalInp.value.trim(),
+          dry_run: dryChk.checked,
+          report_only: repChk.checked,
+          screener_override: scrSel.value || null,
+          max_page_loads: Number(budgetInp.value || 18),
+        }),
+      });
+      toast(`Started ${res.thread_id}`, "ok");
+      state.activeThreadId = res.thread_id;
+      if (state.activeSource) state.activeSource.close();
+      const es = new EventSource(res.stream_url);
+      state.activeSource = es;
+      es.onmessage = (evt) => {
+        const msg = JSON.parse(evt.data);
+        if (msg.event === "stream_end") {
+          es.close();
+          startBtn.disabled = false;
+          refreshHealth();
+          return;
+        }
+        const line = msg.event === "node_update"
+          ? `[${msg.node}] completed`
+          : `[${msg.event}] ${msg.message || msg.error || ""}`;
+        feed.appendChild(el("div", { class: "note-line" }, [
+          el("strong", { text: msg.node || msg.event }),
+          document.createTextNode(line),
+        ]));
+        feed.scrollTop = feed.scrollHeight;
+        if (msg.event === "paused" || msg.event === "done") {
+          feed.appendChild(el("button", {
+            class: "btn",
+            style: "align-self:flex-start;margin-top:6px;",
+            text: `Open ${res.thread_id} in Story View`,
+            onclick: () => { state.activeThreadId = res.thread_id; switchView("story"); },
+          }));
+        }
+      };
+      es.onerror = () => { es.close(); startBtn.disabled = false; };
+    } catch (err) {
+      toast(err.message, "err");
+      startBtn.disabled = false;
+    }
+  });
+
+  // Single-ticker read-only sandbox
+  const pTicker = el("input", { type: "text", value: "INFY", style: "width:120px;" });
+  const pMode = el("select", {}, ["filings", "upstox", "snapshot", "buy_sell_zone", "shareholding"].map((m) => el("option", { value: m, text: m })));
+  const pOut = el("pre", { class: "drawer-pre", style: "max-height:220px;background:var(--bg-soft);border-radius:9px;margin-top:10px;", text: "Probe result appears here." });
+  const pBtn = el("button", {
+    class: "ghost-btn",
+    text: "Run Read-Only Probe",
+    onclick: async () => {
+      pOut.textContent = "Running...";
+      try {
+        const res = await api("/api/sandbox/probe", {
+          method: "POST",
+          body: JSON.stringify({ ticker: pTicker.value.trim().toUpperCase(), mode: pMode.value }),
+        });
+        pOut.textContent = JSON.stringify(res, null, 2);
+      } catch (err) {
+        pOut.textContent = `Error: ${err.message}`;
+      }
+    },
+  });
+
+  host.appendChild(el("div", { class: "grid-2" }, [
+    el("div", { class: "card stack" }, [
+      el("div", { style: "font-weight:700;", text: "Launch Scan (SSE Live Stream)" }),
+      el("label", { class: "muted", text: "Research Goal" }), goalInp,
+      el("label", { class: "muted", text: "Screener Override" }), scrSel,
+      el("div", { class: "row" }, [
+        el("label", { class: "row" }, [dryChk, document.createTextNode("Dry-Run (no watchlist writes)")]),
+        el("label", { class: "row" }, [repChk, document.createTextNode("Report Only")]),
+      ]),
+      el("div", { class: "row" }, [el("span", { class: "muted", text: "Max Page Loads:" }), budgetInp]),
+      startBtn,
+    ]),
+    el("div", { class: "card stack" }, [
+      el("div", { style: "font-weight:700;", text: "Single-Ticker Read-Only Sandbox" }),
+      el("div", { class: "muted", text: "Test filings, Upstox technicals, or live Trendlyne sections on 1 stock without running a full scan." }),
+      el("div", { class: "row" }, [pTicker, pMode, pBtn]),
+      pOut,
+    ]),
+  ]));
+  host.appendChild(el("div", { style: "margin-top:16px;" }, [
+    el("div", { class: "speaker", style: "margin-bottom:6px;", text: "Live Event Stream" }),
+    feed,
+  ]));
+}
+
+// ---------------------------------------------------------------------------
+// 4. CURIOSITY & TOOL LAB VIEW
+// ---------------------------------------------------------------------------
+async function renderCuriosityView() {
+  const host = document.getElementById("view-curiosity");
+  const actions = document.getElementById("topbar-actions");
+  clear(actions);
+  actions.appendChild(el("button", {
+    class: "ghost-btn",
+    text: "Run Scout (0 Tokens)",
+    onclick: async () => {
+      try {
+        await api("/api/scout/run", { method: "POST", body: JSON.stringify({ offline: true, dynamic: false, stage_top: 0 }) });
+        toast("Offline Scout memo refreshed.", "ok");
+        renderCuriosityView();
+      } catch (err) { toast(err.message, "err"); }
+    },
+  }));
+  actions.appendChild(el("button", {
+    class: "btn",
+    text: "Run Dynamic Scout",
+    onclick: async () => {
+      toast("Running Dynamic Scout...", "info");
+      try {
+        await api("/api/scout/run", { method: "POST", body: JSON.stringify({ offline: false, dynamic: true, stage_top: 1 }) });
+        toast("Dynamic Scout complete — check staged tools.", "ok");
+        renderCuriosityView();
+      } catch (err) { toast(err.message, "err"); }
+    },
+  }));
+
+  clear(host);
+  const data = await api("/api/curiosity");
+  const memo = data.latest_memo;
+  const mpct = memo?.audit?.metrics_pct || {};
+
+  host.appendChild(el("div", { class: "grid-4" }, [
+    makeStat("Full Catalog Coverage", `${mpct.full_catalog_coverage_pct ?? 0}%`, `${memo?.audit?.coverage?.used_param_count ?? 0}/${memo?.audit?.coverage?.full_catalog_size ?? 1373} eligible`, mpct.full_catalog_coverage_pct || 0),
+    makeStat("Falling Knife Share", `${mpct.falling_knife_pct ?? 0}%`, "Pre-computed Python stat", mpct.falling_knife_pct || 0, "warn"),
+    makeStat("Truncated Reports", `${mpct.truncated_report_pct ?? 0}%`, "10-row legacy exports", mpct.truncated_report_pct || 0, mpct.truncated_report_pct > 25 ? "danger" : "good"),
+    makeStat("Staged Tools", String((data.staged_tools || []).length), `${(data.approved_tools || []).length} approved live modules`),
+  ]));
+
+  // Staged tools review
+  host.appendChild(el("h3", { style: "margin:18px 0 8px;font-size:14px;", text: "Staged Tools Sandbox (AST + pytest + Human Gate)" }));
+  const sg = el("div", { class: "section-grid" });
+  for (const st of data.staged_tools || []) {
+    sg.appendChild(el("div", { class: "card stack" }, [
+      el("div", { class: "between" }, [
+        el("span", { class: "mono", style: "font-weight:700;", text: st.name }),
+        el("span", { class: `badge ${st.ast_ok ? "green" : "rose"}`, text: st.ast_ok ? "AST OK" : "BLOCKED" }),
+      ]),
+      el("div", { class: "muted", style: "font-size:12px;", text: st.spec_json?.description || st.menu_line }),
+      st.spec_json?.trendlyne_query
+        ? el("pre", { style: "margin:0;padding:8px;background:var(--bg-soft);border-radius:7px;font-family:var(--mono);font-size:11px;white-space:pre-wrap;", text: st.spec_json.trendlyne_query })
+        : null,
+      el("div", { class: "row" }, [
+        el("button", { class: "ghost-btn", style: "padding:5px 10px;font-size:12px;", text: "SPEC.md", onclick: () => openDrawer(`${st.name} — SPEC.md`, st.spec_md) }),
+        st.already_approved
+          ? el("span", { class: "badge green", text: "PROMOTED" })
+          : el("button", {
+              class: "ok-btn",
+              style: "padding:5px 10px;font-size:12px;",
+              text: "Promote (AST+pytest)",
+              onclick: async () => {
+                if (!window.confirm(`Run AST + pytest and promote '${st.name}' to tl_tools/approved/?`)) return;
+                try {
+                  await api(`/api/tools/${encodeURIComponent(st.name)}/promote`, { method: "POST", body: JSON.stringify({ confirm: true }) });
+                  toast(`Promoted '${st.name}'!`, "ok");
+                  renderCuriosityView();
+                } catch (err) { toast(err.message, "err"); }
+              },
+            }),
+      ]),
+    ]));
+  }
+  host.appendChild(sg);
+
+  // Research Library
+  const fws = data.research_library?.frameworks || [];
+  if (fws.length) {
+    host.appendChild(el("h3", { style: "margin:20px 0 8px;font-size:14px;", text: `Evidence-Backed Research Library (${fws.length} Frameworks)` }));
+    const tb = el("tbody");
+    for (const fw of fws) {
+      tb.appendChild(el("tr", {}, [
+        el("td", { style: "font-weight:600;", text: fw.name }),
+        el("td", {}, el("span", { class: "badge sky", text: fw.track })),
+        el("td", { class: "mono", style: "font-size:11.5px;", text: (fw.best_regimes || []).join(", ") }),
+        el("td", { class: "muted", text: fw.source_basis }),
+      ]));
+    }
+    host.appendChild(el("div", { class: "table-wrap" }, el("table", {}, [
+      el("thead", {}, el("tr", {}, ["Framework", "Track", "Best Regimes", "Source Basis"].map((h) => el("th", { text: h })))),
+      tb,
+    ])));
+  }
+
+  // Superstar moves
+  const moves = data.superstars?.moves || [];
+  if (moves.length) {
+    host.appendChild(el("h3", { style: "margin:20px 0 8px;font-size:14px;", text: "Cached Superstar Investor Moves (7d TTL)" }));
+    const tb = el("tbody");
+    for (const m of moves.slice(0, 8)) {
+      tb.appendChild(el("tr", {}, [
+        el("td", { style: "font-weight:600;", text: m.superstar }),
+        el("td", { class: "mono muted", text: m.portfolio || "" }),
+        el("td", { style: "color:var(--green);", text: m.recently_bought || "—" }),
+        el("td", { style: "color:var(--rose);", text: m.recently_sold || "—" }),
+      ]));
+    }
+    host.appendChild(el("div", { class: "table-wrap" }, el("table", {}, [
+      el("thead", {}, el("tr", {}, ["Investor", "Portfolio", "Recently Bought", "Recently Sold"].map((h) => el("th", { text: h })))),
+      tb,
+    ])));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 5. JOURNAL & EDGE VIEW
+// ---------------------------------------------------------------------------
+async function renderJournalView() {
+  const host = document.getElementById("view-journal");
+  const actions = document.getElementById("topbar-actions");
+  clear(actions);
+  actions.appendChild(el("button", {
+    class: "btn",
+    text: "Run Multi-Horizon Review (0 Tokens)",
+    onclick: async () => {
+      try {
+        const res = await api("/api/journal/review", { method: "POST" });
+        toast(`Journal reviewed (${res.summary.scored_rows} scored rows)`, "ok");
+        renderJournalView();
+      } catch (err) { toast(err.message, "err"); }
+    },
+  }));
+
+  clear(host);
+  const data = await api("/api/journal");
+  const rev = data.reviews;
+
+  host.appendChild(el("div", { class: "grid-3" }, [
+    makeStat("Total Journal Calls", String((data.entries || []).length), "Stored locally in data/journal.db"),
+    makeStat("Open Radar Triggers", String((data.open_radar || []).length), "Awaiting price/RSI/DMA trigger"),
+    makeStat(
+      "Matured Reviews vs NIFTY",
+      rev ? String(rev.scored_rows || 0) : "0",
+      rev?.scored_rows ? `Updated ${String(rev.updated_at).slice(0, 10)}` : "Too early — waits for 30/90/180/365d mileage"
+    ),
+  ]));
+
+  if ((data.open_radar || []).length) {
+    host.appendChild(el("h3", { style: "margin:18px 0 8px;font-size:14px;", text: "Open Radar Triggers (Wait-For-Entry)" }));
+    host.appendChild(el("div", { class: "section-grid" }, data.open_radar.map((r) =>
+      el("div", { class: "card" }, [
+        el("div", { class: "between" }, [
+          el("button", { class: "ticker-link", text: r.ticker, onclick: () => { state.activeTicker = r.ticker; switchView("dossier"); } }),
+          el("span", { class: "badge amber", text: r.track }),
+        ]),
+        el("div", { class: "muted", style: "font-size:12px;margin-top:4px;", text: r.revisit_trigger }),
+      ])
+    )));
+  }
+
+  host.appendChild(el("h3", { style: "margin:18px 0 8px;font-size:14px;", text: "Journal History" }));
+  const tb = el("tbody");
+  for (const e of data.entries || []) {
+    tb.appendChild(el("tr", {}, [
+      el("td", { class: "mono", text: String(e.run_date || "").slice(0, 10) }),
+      el("td", {}, el("button", { class: "ticker-link", style: "font-size:13px;", text: e.ticker, onclick: () => { state.activeTicker = e.ticker; switchView("dossier"); } })),
+      el("td", { text: e.track || "" }),
+      el("td", { class: "mono", text: `${e.quality_grade || "?"}/${e.entry_timing || "?"}` }),
+      el("td", { class: "mono", text: `${e.conviction_score ?? "?"}/10` }),
+      el("td", {}, el("span", { class: `badge ${badgeClassForAction(e.action)}`, text: e.action })),
+      el("td", { class: "muted", text: e.user_decision || "pending" }),
+    ]));
+  }
+  host.appendChild(el("div", { class: "table-wrap" }, el("table", {}, [
+    el("thead", {}, el("tr", {}, ["Date", "Ticker", "Track", "Qual/Timing", "Score", "Action", "Decision"].map((h) => el("th", { text: h })))),
+    tb,
+  ])));
+}
+
+// ---------------------------------------------------------------------------
+// BOOT
+// ---------------------------------------------------------------------------
+function init() {
+  document.querySelectorAll(".nav-btn").forEach((b) =>
+    b.addEventListener("click", () => switchView(b.dataset.view))
+  );
+  document.getElementById("drawer-close").addEventListener("click", closeDrawer);
+  document.getElementById("drawer-backdrop").addEventListener("click", closeDrawer);
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeDrawer(); });
+
+  const savedTheme = localStorage.getItem("tl_theme") || "dark";
+  document.documentElement.setAttribute("data-theme", savedTheme);
+  const tBtn = document.getElementById("theme-toggle");
+  const syncLabel = () => { tBtn.textContent = document.documentElement.getAttribute("data-theme") === "dark" ? "Switch to Light" : "Switch to Dark"; };
+  syncLabel();
+  tBtn.addEventListener("click", () => {
+    const nxt = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", nxt);
+    localStorage.setItem("tl_theme", nxt);
+    syncLabel();
+  });
+
+  refreshHealth();
+  setInterval(refreshHealth, 30000);
+  switchView("story");
+}
+
+init();

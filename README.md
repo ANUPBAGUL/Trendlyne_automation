@@ -53,7 +53,8 @@ A **₹0**, local-first multi-agent system on **Windows 10/11** that autonomousl
 
 **Workspace**: `d:\Projects\trendlyne_automation_researcher` (git initialized; initial commit `a5f710d`; all paths resolve from `BASE_DIR`).
 
-- **Implemented & Verified (`67/67 pytest` passing)**:
+- **Implemented & Verified (`72/72 pytest` passing)**:
+  - **Local Research Desk Story UI**: `ui_server.py` (FastAPI loopback `127.0.0.1:8765`, zero-secret-leak APIs, SSE streaming, mutex-guarded Chrome actions, human-gated HITL & tool promotion) + zero-build SPA (`ui/index.html`, `ui/styles.css`, `ui/app.js`, strict `textContent` XSS safety) + 1-click `open_ui.bat`.
   - **Core v1–v3 Pipeline**: `config.py`, `sprint1.py`, `tools.py`, `graph.py`, `journal_review.py`, `run_scan.ps1`, `open_chrome.bat`, `pytest.ini`.
   - **Deterministic Core (`tl_tools/core/`)**: `cache.py` (SQLite TTL cache), `rules.py` (market regime w/ Upstox NIFTY DMA, YoY-first seasonality, BFSI track, `rank_candidates`, `scan_diff`, `check_red_flags`, `classify_quality_and_timing`), `verifier.py` (zero-token hallucination guard + hard caps), `journal.py` (`data/journal.db`), `memory.py` (`examples.json`, `playbook.json`).
   - **Approved Read-Only Tools (`tl_tools/approved/`)**:

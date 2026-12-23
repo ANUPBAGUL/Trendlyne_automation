@@ -1,0 +1,903 @@
+"""Local-first Research Desk Story UI Server (FastAPI, strictly loopback 127.0.0.1).
+
+Exposes read-only views over checkpoints.db, journal.db, cache.db, Scout memos,
+research_library.json, and staging/approved tools — plus human-gated SSE live scan
+runs, HITL approve/decline, Scout execution, and AST+pytest-gated tool promotion.
+
+Security:
+  - Binds strictly to 127.0.0.1 (never 0.0.0.0).
+  - Never returns .env secret values (only boolean configured flags).
+  - Serializes all live Playwright CDP / scan operations behind a single mutex.
+
+Usage:
+    python ui_server.py
+    python ui_server.py --port 8765
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import queue
+import re
+import sqlite3
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Literal
+
+import pandas as pd
+import requests
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from langgraph.checkpoint.sqlite import SqliteSaver
+from pydantic import BaseModel, Field
+
+import config
+import graph
+import journal_review
+import platform_scout
+import tools
+from tl_tools.approved import nse_announcements, stock_section, upstox_data
+from tl_tools.core.cache import TTLCache
+from tl_tools.core.journal import ResearchJournal
+from tool_promoter import APPROVED_DIR, STAGING_DIR, list_staged_tools, promote_staged_tool, validate_staged_tool
+
+UI_DIR = config.BASE_DIR / "ui"
+CACHE_DB = config.DATA_DIR / "cache.db"
+JOURNAL_DB = config.DATA_DIR / "journal.db"
+SPECS_DIR = config.DATA_DIR / "screener_specs"
+SCOUT_MEMOS_DIR = config.DATA_DIR / "scout_memos"
+BACKLOG_PATH = config.DATA_DIR / "curiosity_backlog.json"
+RESEARCH_LIBRARY_PATH = config.DATA_DIR / "research_library.json"
+REVIEWS_JSON_PATH = config.DATA_DIR / "journal_reviews.json"
+
+_RUN_LOCK = threading.Lock()
+_ACTIVE_STREAMS: dict[str, dict[str, Any]] = {}
+
+
+class StartRunRequest(BaseModel):
+    goal: str = Field(default="Find strong long-term compounders and swing breakouts", min_length=3, max_length=240)
+    dry_run: bool = True
+    report_only: bool = True
+    screener_override: str | None = None
+    max_page_loads: int = Field(default=18, ge=4, le=25)
+
+
+class DecisionRequest(BaseModel):
+    decision: Literal["approve", "decline"]
+    confirm: bool = False
+
+
+class SandboxProbeRequest(BaseModel):
+    ticker: str = Field(min_length=1, max_length=24)
+    bse_code: str | None = None
+    mode: Literal["filings", "upstox", "snapshot", "buy_sell_zone", "shareholding"] = "filings"
+
+
+class ScoutRunRequest(BaseModel):
+    offline: bool = False
+    dynamic: bool = True
+    stage_top: int = Field(default=0, ge=0, le=2)
+
+
+class PromoteRequest(BaseModel):
+    confirm: bool = False
+
+
+app = FastAPI(title="Trendlyne Research Desk", docs_url=None, redoc_url=None)
+if UI_DIR.is_dir():
+    app.mount("/static", StaticFiles(directory=str(UI_DIR)), name="static")
+
+
+def _check_cdp_status() -> dict[str, Any]:
+    try:
+        r = requests.get(f"{config.CDP_URL}/json/version", timeout=1.2)
+        if r.status_code == 200:
+            data = r.json()
+            return {"online": True, "browser": str(data.get("Browser", "Chrome"))}
+    except Exception:
+        pass
+    return {"online": False, "browser": ""}
+
+
+def _open_checkpoints():
+    conn = sqlite3.connect(str(config.CHECKPOINTS_DB), check_same_thread=False)
+    return conn, SqliteSaver(conn)
+
+
+def _list_thread_ids() -> list[str]:
+    if not config.CHECKPOINTS_DB.is_file():
+        return []
+    try:
+        with sqlite3.connect(str(config.CHECKPOINTS_DB)) as conn:
+            rows = conn.execute("SELECT DISTINCT thread_id FROM checkpoints").fetchall()
+        return sorted((str(r[0]) for r in rows), reverse=True)
+    except Exception:
+        return []
+
+
+def _safe_json(obj: Any) -> Any:
+    """Convert any LangGraph/datetime/non-JSON values safely."""
+    try:
+        return json.loads(json.dumps(obj, default=str, ensure_ascii=False))
+    except Exception:
+        return str(obj)
+
+
+def _read_cache_key(key: str) -> dict[str, Any] | None:
+    if not CACHE_DB.is_file():
+        return None
+    try:
+        with sqlite3.connect(str(CACHE_DB)) as conn:
+            row = conn.execute("SELECT payload_json FROM cache_entries WHERE key = ?", (key,)).fetchone()
+        if not row:
+            return None
+        return json.loads(row[0])
+    except Exception:
+        return None
+
+
+def _build_story_from_history(thread_id: str, tuples: list[Any], final_state: Any) -> dict[str, Any]:
+    """Reconstruct an honest, step-by-step Story timeline from real LangGraph checkpoints."""
+    ordered = list(reversed(tuples))
+    events: list[dict[str, Any]] = []
+    seen_log_count = 0
+    seen_eval_sig: set[str] = set()
+    last_attempt = 0
+
+    for idx, tup in enumerate(ordered):
+        cv = tup.checkpoint.get("channel_values", {}) or {}
+        ts = str(tup.checkpoint.get("ts") or "")
+        attempt = int(cv.get("attempt") or 1)
+        logs = list(cv.get("execution_logs") or [])
+        new_logs = logs[seen_log_count:] if len(logs) > seen_log_count else []
+        seen_log_count = max(seen_log_count, len(logs))
+
+        if attempt > last_attempt and last_attempt > 0:
+            events.append({
+                "id": f"pass_{attempt}_{idx}",
+                "kind": "divider",
+                "speaker": "Router",
+                "role": "router",
+                "pass_num": attempt,
+                "title": f"Pass {attempt} Opened — {cv.get('selected_screener', 'backup_value')}",
+                "message": "Pass 1 yielded fewer than 2 high-conviction picks with page budget remaining, so the pipeline opened a backup pass.",
+                "badges": [f"Attempt {attempt}", f"Budget {cv.get('page_loads_used', 0)}/{cv.get('max_page_loads', 18)}"],
+                "timestamp": ts,
+            })
+        last_attempt = max(last_attempt, attempt)
+
+        for lg in new_logs:
+            if lg.startswith("[market_pulse]"):
+                pulse = cv.get("market_pulse") or {}
+                regime = cv.get("market_regime") or {}
+                events.append({
+                    "id": f"mp_{len(events)}",
+                    "kind": "bubble",
+                    "speaker": "Market Desk",
+                    "role": "market",
+                    "pass_num": attempt,
+                    "title": "Market Pulse & Tape Check",
+                    "message": lg.replace("[market_pulse] ", ""),
+                    "badges": [str(regime.get("stance", "NEUTRAL")), f"Score {regime.get('score', '?')}"],
+                    "evidence_packet": _safe_json({"market_pulse": pulse, "market_regime": regime}),
+                    "timestamp": ts,
+                })
+            elif lg.startswith("[regime]"):
+                regime = cv.get("market_regime") or {}
+                reasons = regime.get("reasons") or []
+                events.append({
+                    "id": f"reg_{len(events)}",
+                    "kind": "bubble",
+                    "speaker": "Regime Engine",
+                    "role": "rules",
+                    "pass_num": attempt,
+                    "title": f"Regime Classified: {regime.get('stance', 'NEUTRAL')}",
+                    "message": " | ".join(reasons) if reasons else lg.replace("[regime] ", ""),
+                    "badges": ["0 tokens", str(regime.get("stance", "NEUTRAL"))],
+                    "evidence_packet": _safe_json(regime),
+                    "timestamp": ts,
+                })
+            elif lg.startswith("[commander]"):
+                events.append({
+                    "id": f"cmd_{len(events)}",
+                    "kind": "bubble",
+                    "speaker": "Commander",
+                    "role": "commander",
+                    "pass_num": attempt,
+                    "title": f"Research Plan → {cv.get('selected_screener', '?')}",
+                    "message": str(cv.get("plan_summary") or lg.replace("[commander] ", "")),
+                    "badges": [
+                        config.MODELS["commander"],
+                        f"preset: {cv.get('rank_preset', 'quality')}",
+                    ],
+                    "evidence_packet": _safe_json({
+                        "selected_screener": cv.get("selected_screener"),
+                        "rank_preset": cv.get("rank_preset"),
+                        "active_filters": cv.get("active_filters"),
+                        "plan_summary": cv.get("plan_summary"),
+                    }),
+                    "timestamp": ts,
+                })
+            elif lg.startswith("[screener]"):
+                applied = cv.get("applied_filters") or {}
+                skipped = cv.get("skipped_filters") or []
+                diff = cv.get("scan_diff_summary") or {}
+                cands = cv.get("filtered_candidates") or []
+                badges = [f"{len(cands)} candidates", f"{len(applied)} filters applied"]
+                if skipped:
+                    badges.append(f"skipped: {', '.join(skipped)}")
+                if diff:
+                    badges.append(f"NEW={diff.get('new', 0)}")
+                events.append({
+                    "id": f"scr_{len(events)}",
+                    "kind": "bubble",
+                    "speaker": "Screener Desk",
+                    "role": "screener",
+                    "pass_num": attempt,
+                    "title": f"CSV Export & pandas Filter ({cv.get('selected_screener', '?')})",
+                    "message": lg.replace("[screener] ", ""),
+                    "badges": badges,
+                    "evidence_packet": _safe_json({
+                        "applied_filters": applied,
+                        "skipped_filters": skipped,
+                        "scan_diff": {k: v for k, v in diff.items() if k != "rows"},
+                        "top_candidates": cands[:10],
+                    }),
+                    "timestamp": ts,
+                })
+            elif lg.startswith("[researcher]"):
+                snaps = cv.get("deep_snapshots") or []
+                events.append({
+                    "id": f"res_{len(events)}",
+                    "kind": "bubble",
+                    "speaker": "Field Researcher",
+                    "role": "researcher",
+                    "pass_num": attempt,
+                    "title": f"Collected {len(snaps)} Stock Evidence Bundles",
+                    "message": lg.replace("[researcher] ", ""),
+                    "badges": [
+                        f"Budget {cv.get('page_loads_used', 0)}/{cv.get('max_page_loads', 18)}",
+                        "Chrome CDP + Upstox + Filings",
+                    ],
+                    "evidence_packet": _safe_json(snaps),
+                    "timestamp": ts,
+                })
+            elif lg.startswith("[upstox]") or lg.startswith("[filings]") or lg.startswith("[stock_section]"):
+                role = "upstox" if lg.startswith("[upstox]") else ("filings" if lg.startswith("[filings]") else "researcher")
+                spk = "Upstox V3" if role == "upstox" else ("BSE/NSE Filings" if role == "filings" else "Trendlyne Tabs")
+                events.append({
+                    "id": f"enr_{len(events)}",
+                    "kind": "note",
+                    "speaker": spk,
+                    "role": role,
+                    "pass_num": attempt,
+                    "title": spk,
+                    "message": re.sub(r"^\[[^\]]+\]\s*", "", lg),
+                    "badges": ["0 Trendlyne pages" if role != "researcher" else "TTL cached"],
+                    "timestamp": ts,
+                })
+            elif lg.startswith("[critic]"):
+                reviews = cv.get("critic_reviews") or []
+                events.append({
+                    "id": f"crt_{len(events)}",
+                    "kind": "bubble",
+                    "speaker": "Red-Team Critic",
+                    "role": "critic",
+                    "pass_num": attempt,
+                    "title": "Independent Red-Team Review",
+                    "message": lg.replace("[critic] ", ""),
+                    "badges": [config.MODELS["critic"], f"{len(reviews)} reviewed"],
+                    "evidence_packet": _safe_json(reviews),
+                    "timestamp": ts,
+                })
+            elif lg.startswith("[verifier]") or lg.startswith("[AUTH_PAUSED]") or lg.startswith("[REPORT_ONLY]") or lg.startswith("[executor]"):
+                events.append({
+                    "id": f"sys_{len(events)}",
+                    "kind": "guard" if lg.startswith("[verifier]") else "note",
+                    "speaker": "Fact-Checker" if lg.startswith("[verifier]") else "Pipeline Gate",
+                    "role": "verifier" if lg.startswith("[verifier]") else "system",
+                    "pass_num": attempt,
+                    "title": "Zero-Token Guard" if lg.startswith("[verifier]") else "Status",
+                    "message": re.sub(r"^\[[^\]]+\]\s*", "", lg),
+                    "badges": ["0 tokens"] if lg.startswith("[verifier]") else [],
+                    "timestamp": ts,
+                })
+
+        # Emit Analyst stock debate cards once per (attempt, ticker)
+        evals = cv.get("evaluations") or []
+        ver_by_t = {str(v.get("ticker", "")).upper(): v for v in (cv.get("verification_results") or [])}
+        crit_by_t = {str(c.get("ticker", "")).upper(): c for c in (cv.get("critic_reviews") or [])}
+        bundle_by_t = {str(b.get("ticker", "")).upper(): b for b in (cv.get("evidence_bundles") or [])}
+        for ev in evals:
+            t = str(ev.get("ticker", "")).upper()
+            # Deduplicate unchanged evaluations re-emitted in merged Pass 2 checkpoints
+            sig = f"{t}:{ev.get('recommended_action')}:{ev.get('conviction_score')}"
+            if not t or sig in seen_eval_sig:
+                continue
+            seen_eval_sig.add(sig)
+            events.append({
+                "id": f"ev_{attempt}_{t}",
+                "kind": "stock_card",
+                "speaker": "Analyst",
+                "role": "analyst",
+                "pass_num": attempt,
+                "ticker": t,
+                "title": f"{t} — {ev.get('conviction_score', '?')}/10",
+                "message": str(ev.get("one_line_verdict") or ""),
+                "evaluation": _safe_json(ev),
+                "critic": _safe_json(crit_by_t.get(t)),
+                "verification": _safe_json(ver_by_t.get(t)),
+                "evidence_packet": _safe_json(bundle_by_t.get(t)),
+                "timestamp": ts,
+            })
+
+    cv_final = final_state.values if final_state else {}
+    next_nodes = tuple(final_state.next) if final_state else ()
+    paused_at_exec = "executor" in next_nodes
+
+    return {
+        "thread_id": thread_id,
+        "user_goal": cv_final.get("user_goal", ""),
+        "selected_screener": cv_final.get("selected_screener", ""),
+        "attempt": int(cv_final.get("attempt") or 1),
+        "market_regime": _safe_json(cv_final.get("market_regime") or {}),
+        "page_loads_used": int(cv_final.get("page_loads_used") or 0),
+        "max_page_loads": int(cv_final.get("max_page_loads") or config.LIMITS.get("max_page_loads", 18)),
+        "applied_filters": _safe_json(cv_final.get("applied_filters") or {}),
+        "skipped_filters": _safe_json(cv_final.get("skipped_filters") or []),
+        "data_gaps": _safe_json(cv_final.get("data_gaps") or []),
+        "evaluations": _safe_json(cv_final.get("evaluations") or []),
+        "proposed_actions": _safe_json(cv_final.get("proposed_actions") or []),
+        "verification_results": _safe_json(cv_final.get("verification_results") or []),
+        "paused_at_executor": paused_at_exec,
+        "auth_paused": bool(cv_final.get("auth_paused")),
+        "dry_run": bool(cv_final.get("dry_run")),
+        "executed_sources": _safe_json(cv_final.get("executed_sources") or []),
+        "fired_radar_triggers": _safe_json(cv_final.get("fired_radar_triggers") or []),
+        "events": events,
+    }
+
+
+@app.get("/")
+def serve_index():
+    index_path = UI_DIR / "index.html"
+    if not index_path.is_file():
+        raise HTTPException(status_code=404, detail="ui/index.html not found")
+    return FileResponse(str(index_path))
+
+
+@app.get("/api/health")
+def api_health():
+    cdp = _check_cdp_status()
+    j_count = 0
+    if JOURNAL_DB.is_file():
+        try:
+            with sqlite3.connect(str(JOURNAL_DB)) as conn:
+                j_count = int(conn.execute("SELECT COUNT(*) FROM journal_entries").fetchone()[0])
+        except Exception:
+            pass
+    c_count = 0
+    if CACHE_DB.is_file():
+        try:
+            with sqlite3.connect(str(CACHE_DB)) as conn:
+                c_count = int(conn.execute("SELECT COUNT(*) FROM cache_entries").fetchone()[0])
+        except Exception:
+            pass
+    return {
+        "cdp": cdp,
+        "keys": {
+            "google_configured": bool(os.getenv("GOOGLE_API_KEY", "").strip()),
+            "groq_configured": bool(os.getenv("GROQ_API_KEY", "").strip()),
+            "upstox_configured": bool(os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()),
+            "telegram_configured": bool(os.getenv("TELEGRAM_BOT_TOKEN", "").strip() and os.getenv("TELEGRAM_CHAT_ID", "").strip()),
+        },
+        "models": config.MODELS,
+        "run_active": _RUN_LOCK.locked(),
+        "counts": {
+            "runs": len(_list_thread_ids()),
+            "journal_entries": j_count,
+            "cache_keys": c_count,
+            "staged_tools": len(list_staged_tools()),
+        },
+    }
+
+
+@app.get("/api/config/screeners")
+def api_config_screeners():
+    return {
+        "screeners": config.SCREENERS,
+        "watchlists": config.WATCHLISTS,
+        "default_max_page_loads": int(config.LIMITS.get("max_page_loads", 18)),
+        "filters": config.FILTERS,
+    }
+
+
+@app.get("/api/runs")
+def api_runs(limit: int = Query(default=20, ge=1, le=100)):
+    thread_ids = _list_thread_ids()[:limit]
+    if not thread_ids:
+        return {"runs": []}
+    conn, saver = _open_checkpoints()
+    runs: list[dict[str, Any]] = []
+    try:
+        app_ro = graph.build_graph(checkpointer=saver)
+        for tid in thread_ids:
+            try:
+                st = app_ro.get_state({"configurable": {"thread_id": tid}})
+                cv = st.values or {}
+                nxt = tuple(st.next or ())
+                if cv.get("auth_paused"):
+                    status = "auth_paused"
+                elif "executor" in nxt:
+                    status = "dry_run_paused" if cv.get("dry_run") else "paused_hitl"
+                else:
+                    status = "completed"
+                runs.append({
+                    "thread_id": tid,
+                    "user_goal": str(cv.get("user_goal") or ""),
+                    "selected_screener": str(cv.get("selected_screener") or ""),
+                    "attempt": int(cv.get("attempt") or 1),
+                    "regime": str((cv.get("market_regime") or {}).get("stance", "NEUTRAL")),
+                    "eval_count": len(cv.get("evaluations") or []),
+                    "proposed_count": len(cv.get("proposed_actions") or []),
+                    "page_loads_used": int(cv.get("page_loads_used") or 0),
+                    "max_page_loads": int(cv.get("max_page_loads") or 18),
+                    "status": status,
+                    "dry_run": bool(cv.get("dry_run")),
+                })
+            except Exception:
+                continue
+    finally:
+        conn.close()
+    return {"runs": runs}
+
+
+@app.get("/api/runs/{thread_id}/story")
+def api_run_story(thread_id: str):
+    if not config.CHECKPOINTS_DB.is_file():
+        raise HTTPException(status_code=404, detail="No checkpoints database found")
+    conn, saver = _open_checkpoints()
+    try:
+        cfg = {"configurable": {"thread_id": thread_id}}
+        tuples = list(saver.list(cfg, limit=60))
+        if not tuples:
+            raise HTTPException(status_code=404, detail=f"Run '{thread_id}' not found")
+        app_ro = graph.build_graph(checkpointer=saver)
+        final_state = app_ro.get_state(cfg)
+        return _build_story_from_history(thread_id, tuples, final_state)
+    finally:
+        conn.close()
+
+
+@app.get("/api/stocks")
+def api_stocks():
+    tickers: set[str] = set()
+    if JOURNAL_DB.is_file():
+        try:
+            with sqlite3.connect(str(JOURNAL_DB)) as conn:
+                for (t,) in conn.execute("SELECT DISTINCT ticker FROM journal_entries").fetchall():
+                    if t:
+                        tickers.add(str(t).upper())
+        except Exception:
+            pass
+    if CACHE_DB.is_file():
+        try:
+            with sqlite3.connect(str(CACHE_DB)) as conn:
+                for (k,) in conn.execute("SELECT key FROM cache_entries").fetchall():
+                    if k.startswith("stock_section:") or k.startswith("announcements:"):
+                        parts = k.split(":")
+                        if len(parts) >= 2 and parts[1]:
+                            tickers.add(parts[1].upper())
+        except Exception:
+            pass
+    for csv_fp in sorted(config.EXPORTS_DIR.glob("*.csv"), reverse=True)[:4]:
+        try:
+            df = pd.read_csv(csv_fp)
+            df.columns = [" ".join(str(c).split()) for c in df.columns]
+            if "NSE Code" in df.columns:
+                for val in df["NSE Code"].dropna().astype(str).head(25):
+                    s = val.strip().upper()
+                    if s and s not in ("NAN", "NONE", "-"):
+                        tickers.add(s)
+        except Exception:
+            continue
+    return {"tickers": sorted(tickers)}
+
+
+@app.get("/api/stocks/{ticker}")
+def api_stock_dossier(ticker: str):
+    sym = ticker.strip().upper()
+    journal_rows: list[dict[str, Any]] = []
+    if JOURNAL_DB.is_file():
+        try:
+            with sqlite3.connect(str(JOURNAL_DB)) as conn:
+                conn.row_factory = sqlite3.Row
+                journal_rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM journal_entries WHERE UPPER(ticker) = ? ORDER BY id DESC", (sym,)
+                    ).fetchall()
+                ]
+        except Exception:
+            pass
+
+    sections: dict[str, Any] = {}
+    for sec in ("shareholding", "monthly_mf", "financials", "deals", "buy_sell_zone", "research_reports", "corporate_actions"):
+        val = _read_cache_key(f"stock_section:{sym}:{sec}")
+        if val:
+            sections[sec] = val
+
+    filings = _read_cache_key(f"announcements:{sym}:45d")
+
+    # Find latest screener CSV row mentioning this ticker
+    csv_row: dict[str, Any] | None = None
+    csv_source = ""
+    isin = ""
+    for csv_fp in sorted(config.EXPORTS_DIR.glob("*.csv"), reverse=True)[:8]:
+        try:
+            df = pd.read_csv(csv_fp)
+            df.columns = [" ".join(str(c).split()) for c in df.columns]
+            code_col = "NSE Code" if "NSE Code" in df.columns else ("BSE Code" if "BSE Code" in df.columns else None)
+            if not code_col:
+                continue
+            hit = df[df[code_col].astype(str).str.replace(".0", "", regex=False).str.strip().str.upper() == sym]
+            if not hit.empty:
+                raw_d = hit.iloc[0].to_dict()
+                csv_row = {k: (None if pd.isna(v) else v) for k, v in raw_d.items()}
+                csv_source = csv_fp.name
+                isin = str(csv_row.get("ISIN") or "").strip()
+                break
+        except Exception:
+            continue
+
+    # Load cached Upstox daily candles for sparkline & technical summary
+    candles: list[dict[str, Any]] = []
+    technicals: dict[str, Any] | None = None
+    inst_key = upstox_data.resolve_instrument_key(sym, isin=isin or None)
+    if CACHE_DB.is_file():
+        try:
+            with sqlite3.connect(str(CACHE_DB)) as conn:
+                prefix = f"upstox:daily:{inst_key}:" if inst_key else ""
+                if prefix:
+                    row = conn.execute(
+                        "SELECT payload_json FROM cache_entries WHERE key LIKE ? ORDER BY created_at DESC LIMIT 1",
+                        (prefix + "%",),
+                    ).fetchone()
+                    if row:
+                        loaded = json.loads(row[0])
+                        raw_candles = loaded if isinstance(loaded, list) else (loaded.get("candles") or [])
+                        if raw_candles:
+                            candles = raw_candles[-90:]
+                            technicals = upstox_data.compute_technicals_from_candles(raw_candles)
+        except Exception:
+            pass
+
+    return {
+        "ticker": sym,
+        "csv_source": csv_source,
+        "csv_row": _safe_json(csv_row),
+        "technicals": _safe_json(technicals),
+        "candles": _safe_json(candles),
+        "sections": _safe_json(sections),
+        "filings": _safe_json(filings),
+        "journal_history": _safe_json(journal_rows),
+    }
+
+
+@app.get("/api/curiosity")
+def api_curiosity():
+    memos: list[dict[str, Any]] = []
+    if SCOUT_MEMOS_DIR.is_dir():
+        for fp in sorted(SCOUT_MEMOS_DIR.glob("scout_memo_*.json"), reverse=True)[:10]:
+            try:
+                memos.append(json.loads(fp.read_text(encoding="utf-8")))
+            except Exception:
+                continue
+
+    backlog = {}
+    if BACKLOG_PATH.is_file():
+        try:
+            backlog = json.loads(BACKLOG_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+
+    library = {}
+    if RESEARCH_LIBRARY_PATH.is_file():
+        try:
+            library = json.loads(RESEARCH_LIBRARY_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+
+    superstars = _read_cache_key("superstars:latest")
+
+    staged: list[dict[str, Any]] = []
+    for name in list_staged_tools():
+        s_dir = STAGING_DIR / name
+        spec_json = None
+        spec_md = ""
+        if (SPECS_DIR / f"{name}.json").is_file():
+            try:
+                spec_json = json.loads((SPECS_DIR / f"{name}.json").read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        if (s_dir / "SPEC.md").is_file():
+            spec_md = (s_dir / "SPEC.md").read_text(encoding="utf-8", errors="ignore")
+        # Fast static check (skip subprocess pytest on read-only listing for instant UI load)
+        check = validate_staged_tool(name, run_pytest=False)
+        staged.append({
+            "name": name,
+            "ast_ok": check["passed"],
+            "errors": check["errors"],
+            "menu_line": check.get("menu_line", ""),
+            "spec_json": spec_json,
+            "spec_md": spec_md[:2000],
+            "already_approved": (APPROVED_DIR / name).exists(),
+        })
+
+    approved_files = sorted(
+        p.stem for p in APPROVED_DIR.glob("*.py") if not p.name.startswith("_")
+    ) if APPROVED_DIR.is_dir() else []
+
+    return {
+        "latest_memo": memos[0] if memos else None,
+        "memo_count": len(memos),
+        "backlog": backlog,
+        "research_library": library,
+        "superstars": superstars,
+        "staged_tools": staged,
+        "approved_tools": approved_files,
+    }
+
+
+@app.get("/api/journal")
+def api_journal(
+    track: str | None = None,
+    timing: str | None = None,
+    decision: str | None = None,
+    q: str | None = None,
+):
+    rows: list[dict[str, Any]] = []
+    if JOURNAL_DB.is_file():
+        try:
+            with sqlite3.connect(str(JOURNAL_DB)) as conn:
+                conn.row_factory = sqlite3.Row
+                clauses: list[str] = []
+                params: list[Any] = []
+                if track and track != "all":
+                    clauses.append("track = ?")
+                    params.append(track)
+                if timing and timing != "all":
+                    clauses.append("entry_timing = ?")
+                    params.append(timing)
+                if decision and decision != "all":
+                    clauses.append("user_decision = ?")
+                    params.append(decision)
+                if q and q.strip():
+                    clauses.append("(UPPER(ticker) LIKE ? OR UPPER(stock_name) LIKE ?)")
+                    like = f"%{q.strip().upper()}%"
+                    params.extend([like, like])
+                where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+                sql = f"SELECT * FROM journal_entries {where} ORDER BY id DESC LIMIT 200"
+                rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+        except Exception:
+            pass
+
+    open_radar = ResearchJournal(JOURNAL_DB).get_open_radar_triggers(limit=15) if JOURNAL_DB.is_file() else []
+    reviews = None
+    if REVIEWS_JSON_PATH.is_file():
+        try:
+            reviews = json.loads(REVIEWS_JSON_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+
+    return {"entries": rows, "open_radar": open_radar, "reviews": reviews}
+
+
+@app.post("/api/runs/start")
+def api_start_run(req: StartRunRequest):
+    if not _RUN_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Another scan or browser operation is already running.")
+
+    thread_id = f"scan_{datetime.now():%Y%m%d_%H%M%S}"
+    ev_queue: queue.Queue[dict[str, Any] | None] = queue.Queue()
+    _ACTIVE_STREAMS[thread_id] = {"queue": ev_queue, "status": "running", "started_at": time.time()}
+
+    def _worker():
+        conn = None
+        try:
+            ev_queue.put({"event": "started", "thread_id": thread_id, "goal": req.goal, "dry_run": req.dry_run})
+            conn, saver = _open_checkpoints()
+            app_g = graph.build_graph(checkpointer=saver)
+            init_state: dict[str, Any] = {
+                "user_goal": req.goal,
+                "attempt": 1,
+                "selected_screener": req.screener_override or "quality_growth",
+                "active_filters": dict(config.FILTERS),
+                "filtered_candidates": [],
+                "deep_snapshots": [],
+                "needs_retry": False,
+                "evaluations": [],
+                "proposed_actions": [],
+                "execution_logs": [],
+                "auth_paused": False,
+                "dry_run": req.dry_run,
+                "max_page_loads": req.max_page_loads,
+            }
+            cfg = {"configurable": {"thread_id": thread_id}}
+            for chunk in app_g.stream(init_state, config=cfg, stream_mode="updates"):
+                if isinstance(chunk, dict):
+                    for node_name, node_out in chunk.items():
+                        ev_queue.put({
+                            "event": "node_update",
+                            "thread_id": thread_id,
+                            "node": node_name,
+                            "data": _safe_json(node_out if isinstance(node_out, dict) else {"value": node_out}),
+                        })
+            final_state = app_g.get_state(cfg)
+            if req.report_only and "executor" in tuple(final_state.next or ()):
+                txt = graph.format_report(final_state.values, thread_id=thread_id)
+                rep_msg = tools.send_summary_alert(txt, title="Trendlyne Research Digest (Pending Approval)", send_telegram=False)
+                ev_queue.put({"event": "report_saved", "thread_id": thread_id, "message": rep_msg})
+            ev_queue.put({
+                "event": "paused" if "executor" in tuple(final_state.next or ()) else "done",
+                "thread_id": thread_id,
+                "proposed_count": len((final_state.values or {}).get("proposed_actions") or []),
+            })
+        except Exception as exc:
+            ev_queue.put({"event": "error", "thread_id": thread_id, "error": f"{type(exc).__name__}: {exc}"})
+        finally:
+            if conn is not None:
+                conn.close()
+            _ACTIVE_STREAMS[thread_id]["status"] = "finished"
+            ev_queue.put(None)
+            _RUN_LOCK.release()
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return {"thread_id": thread_id, "stream_url": f"/api/runs/stream/{thread_id}"}
+
+
+@app.get("/api/runs/stream/{thread_id}")
+async def api_stream_run(thread_id: str):
+    slot = _ACTIVE_STREAMS.get(thread_id)
+    if not slot:
+        raise HTTPException(status_code=404, detail="Active stream not found")
+    ev_q: queue.Queue = slot["queue"]
+
+    async def _gen():
+        while True:
+            try:
+                item = ev_q.get_nowait()
+            except queue.Empty:
+                await asyncio.sleep(0.35)
+                continue
+            if item is None:
+                yield "data: {\"event\":\"stream_end\"}\n\n"
+                break
+            yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(_gen(), media_type="text/event-stream")
+
+
+@app.post("/api/runs/{thread_id}/decision")
+def api_run_decision(thread_id: str, req: DecisionRequest):
+    if not req.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required (confirm=true).")
+    if not _RUN_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Another scan or browser operation is running.")
+    conn = None
+    try:
+        conn, saver = _open_checkpoints()
+        cfg = {"configurable": {"thread_id": thread_id}}
+        app_g = graph.build_graph(checkpointer=saver)
+        st = app_g.get_state(cfg)
+        if "executor" not in tuple(st.next or ()):
+            raise HTTPException(status_code=409, detail="Run is not currently paused before executor.")
+
+        if req.decision == "decline":
+            logs = list((st.values or {}).get("execution_logs") or [])
+            logs.append("[executor] REVIEWED_DECLINED via UI — 0 watchlist mutations")
+            txt = graph.format_report(st.values or {}, thread_id=thread_id, execution_logs=logs)
+            rep_msg = tools.send_summary_alert(txt, title="Trendlyne Research Digest (REVIEWED_DECLINED)", send_telegram=False)
+            logs.append(f"[executor] {rep_msg}")
+            app_g.update_state(cfg, {"execution_logs": logs}, as_node="executor")
+            if JOURNAL_DB.is_file():
+                ResearchJournal(JOURNAL_DB).record_user_decision(thread_id, "declined")
+            return {"status": "declined", "thread_id": thread_id, "message": rep_msg}
+
+        app_g.invoke(None, config=cfg)
+        final_st = app_g.get_state(cfg)
+        if JOURNAL_DB.is_file():
+            ResearchJournal(JOURNAL_DB).record_user_decision(thread_id, "approved")
+        return {
+            "status": "approved",
+            "thread_id": thread_id,
+            "execution_logs": _safe_json((final_st.values or {}).get("execution_logs") or []),
+        }
+    finally:
+        if conn is not None:
+            conn.close()
+        _RUN_LOCK.release()
+
+
+@app.post("/api/sandbox/probe")
+def api_sandbox_probe(req: SandboxProbeRequest):
+    sym = req.ticker.strip().upper()
+    cache = TTLCache()
+    if req.mode == "filings":
+        return _safe_json(nse_announcements.fetch_stock_announcements(sym, bse_code=req.bse_code, cache=cache))
+    if req.mode == "upstox":
+        key = upstox_data.resolve_instrument_key(sym)
+        if not key:
+            return {"status": "unavailable", "message": f"No ISIN/instrument key cached for {sym}"}
+        candles, st = upstox_data.fetch_daily_candles(key, days=365, cache=cache)
+        nifty, _ = upstox_data.fetch_daily_candles(upstox_data.NIFTY50_KEY, days=365, cache=cache)
+        return _safe_json({"status": st, "technicals": upstox_data.compute_technicals_from_candles(candles, nifty) if candles else None})
+
+    if not _RUN_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Browser mutex busy; try again shortly.")
+    try:
+        snap = tools.inspect_stock_snapshot(sym)
+        if req.mode == "snapshot":
+            return _safe_json(snap)
+        eq_url = str(snap.get("url") or "")
+        return _safe_json(stock_section.fetch_stock_section(eq_url, req.mode, cache=cache))
+    finally:
+        _RUN_LOCK.release()
+
+
+@app.post("/api/scout/run")
+def api_scout_run(req: ScoutRunRequest):
+    res = platform_scout.run_scout(offline=req.offline, dynamic=req.dynamic, stage_top=req.stage_top)
+    return _safe_json(res)
+
+
+@app.post("/api/tools/{name}/promote")
+def api_promote_tool(name: str, req: PromoteRequest):
+    if not req.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required (confirm=true).")
+    safe_name = re.sub(r"[^a-z0-9_]+", "", name.lower())
+    if safe_name != name:
+        raise HTTPException(status_code=400, detail="Invalid tool name.")
+    out = promote_staged_tool(safe_name, run_pytest=True)
+    if not out.get("promoted"):
+        raise HTTPException(status_code=400, detail=_safe_json(out))
+    return _safe_json(out)
+
+
+@app.post("/api/journal/review")
+def api_run_journal_review():
+    j = ResearchJournal(JOURNAL_DB)
+    all_entries = j.list_due_reviews(horizon_days=30)
+    nifty, status = upstox_data.fetch_daily_candles(upstox_data.NIFTY50_KEY, days=450)
+    rows: list[dict[str, Any]] = []
+    for h in journal_review.DEFAULT_HORIZONS:
+        rows.extend(
+            journal_review.compute_review_rows(
+                all_entries,
+                h,
+                candle_fetcher=lambda k: upstox_data.fetch_daily_candles(k, days=450)[0],
+                nifty_candles=nifty,
+            )
+        )
+    out_path = journal_review.save_reviews_summary(rows, out_path=REVIEWS_JSON_PATH)
+    return {"status": status, "saved": str(out_path), "summary": journal_review.summarize_reviews_by_track(rows)}
+
+
+def main() -> None:
+    import uvicorn
+
+    parser = argparse.ArgumentParser(description="Run local Trendlyne Research Desk UI server")
+    parser.add_argument("--port", type=int, default=8765)
+    args = parser.parse_args()
+    print(f"[ui_server] Starting Research Desk Story UI at http://127.0.0.1:{args.port}")
+    uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
+
+
+if __name__ == "__main__":
+    main()

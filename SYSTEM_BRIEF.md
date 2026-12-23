@@ -95,6 +95,10 @@ flowchart TD
 ## 6. Command Cheat Sheet
 
 ```powershell
+# Launch local Research Desk Story UI (http://127.0.0.1:8765)
+open_ui.bat
+# or: python ui_server.py --port 8765
+
 # Daily research scan (dry-run report only — safest default)
 python graph.py --goal "Find strong long-term compounders and swing breakouts" --dry-run --report-only
 
