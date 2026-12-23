@@ -741,6 +741,7 @@ def api_start_run(req: StartRunRequest):
                 "user_goal": req.goal,
                 "attempt": 1,
                 "selected_screener": req.screener_override or "quality_growth",
+                "screener_override": req.screener_override,
                 "active_filters": dict(config.FILTERS),
                 "filtered_candidates": [],
                 "deep_snapshots": [],

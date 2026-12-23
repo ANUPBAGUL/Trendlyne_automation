@@ -51,6 +51,7 @@ class ResearchState(TypedDict, total=False):
     user_goal: str
     attempt: int
     selected_screener: str
+    screener_override: str | None
     rank_preset: str
     plan_summary: str
     active_filters: dict[str, Any]
@@ -619,6 +620,27 @@ def build_graph(
         regime = state.get("market_regime") or compute_market_regime(None)
         stance = str(regime.get("stance", "NEUTRAL"))
         playbook_rules = load_matching_playbook_rules(stance)
+
+        override = str(state.get("screener_override") or "").strip()
+        if override and override in available:
+            preset_map = {
+                "momentum_breakout": "swing",
+                "backup_value": "value",
+                "smart_money": "quality",
+            }
+            preset = preset_map.get(override, "quality")
+            return {
+                "attempt": 1,
+                "selected_screener": override,
+                "rank_preset": preset,
+                "plan_summary": f"User locked screener '{override}' (preset={preset}).",
+                "active_filters": base_filters,
+                "needs_retry": False,
+                "llm_fallback_used": False,
+                "auth_paused": False,
+                "execution_logs": list(state.get("execution_logs", []))
+                + [f"[commander] Locked by user override: '{override}' (preset={preset}, 0 LLM tokens)."],
+            }
 
         chain = commander_chain if commander_chain is not None else _get_commander_chain()
         if chain is None:

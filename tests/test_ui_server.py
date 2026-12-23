@@ -67,3 +67,48 @@ def test_format_markdown_report_symbol_and_ui_filters():
     for row in r.json()["entries"]:
         assert row["track"] == "swing"
         assert row["entry_timing"] == "FALLING_KNIFE"
+
+
+def test_commander_respects_screener_override_lock(tmp_path):
+    import sqlite3
+    from langgraph.checkpoint.sqlite import SqliteSaver
+    import graph
+
+    seen = []
+
+    def fake_screener(_url, _filters, screener_key="scan"):
+        seen.append(screener_key)
+        return []
+
+    conn = sqlite3.connect(str(tmp_path / "ov.db"), check_same_thread=False)
+    try:
+        app = graph.build_graph(
+            checkpointer=SqliteSaver(conn),
+            screener_fn=fake_screener,
+            snapshot_fn=lambda t: {"ticker": t, "url": f"https://trendlyne.com/equity/1/{t}/x/"},
+        )
+        cfg = {"configurable": {"thread_id": "ov_test"}}
+        app.invoke(
+            {
+                "user_goal": "Test override",
+                "attempt": 1,
+                "selected_screener": "momentum_breakout",
+                "screener_override": "momentum_breakout",
+                "active_filters": {},
+                "filtered_candidates": [],
+                "deep_snapshots": [],
+                "needs_retry": False,
+                "evaluations": [],
+                "proposed_actions": [],
+                "execution_logs": [],
+                "auth_paused": False,
+                "dry_run": True,
+                "max_page_loads": 4,
+            },
+            config=cfg,
+        )
+        assert seen[0] == "momentum_breakout"
+        logs = " ".join(app.get_state(cfg).values.get("execution_logs") or [])
+        assert "Locked by user override: 'momentum_breakout'" in logs
+    finally:
+        conn.close()
