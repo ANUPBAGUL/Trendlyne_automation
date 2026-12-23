@@ -87,6 +87,9 @@ Cap deep-dive visits at **3–5 stocks per run** and strictly enforce **`<= 2,50
 | `market_events()` (`conference_calls`) | `/conference-calls/` | `6h` | Live-verified (12 unlocked transcript/PDF cards) |
 | `market_events()` (`corp_announcements`) | `/my-trendlyne/corporate-announcements/` | `4h` | Live-verified (12 watchlist filing cards) |
 | `market_events()` (`recommended`) | `/my-trendlyne/recommended/` | `4h` | Live-verified (2 editorial blog cards) |
+| `sector_analysis` *(staged, Tier B)* | `/equity/sector-industry-analysis/sector/day/` | `2h` | Auto-built by `page_profiler.py` (11 live sectors) |
+| `insider_trades` *(staged, Tier B)* | `/equity/group-insider-trading-sast/` | `6h` | Auto-built by `page_profiler.py` (9 live SAST/insider rows) |
+| `events_calendar` *(staged, Tier B)* | `/equity/calendar/all/all/` | `4h` | Auto-built by `page_profiler.py` (8 live corporate events) |
 
 ### Live Custom Screener Creator Notes (`create-screener/1/`, Verified 2026-12-23)
 - **DOM**: `#manual-mode`, `textarea.editor`, `#parameter-search-field`, `button.run-query-btn` (`PREVIEW RESULTS`), `button.tl-btn-green` (`SAVE SCREENER`).

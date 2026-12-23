@@ -1,0 +1,12 @@
+{
+  "name": "events_calendar",
+  "url": "https://trendlyne.com/equity/calendar/all/all/",
+  "mode": "table",
+  "table_index": 0,
+  "column_map": null,
+  "json_path": "",
+  "fields": [],
+  "ttl_hours": 4.0,
+  "max_items": 12,
+  "max_chars": 2200
+}

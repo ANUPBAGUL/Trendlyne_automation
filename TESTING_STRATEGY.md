@@ -136,6 +136,7 @@ Keep this log short and real — every item below actually happened in this repo
 | `ui_server.py` called non-existent `graph.format_report(...)` on SSE `report_only` & `decline` | Tier 4 (Real live SSE test) | Fixed to `graph.format_markdown_report(...)` + `hasattr` test |
 | Unstyled white `<input type="number">` + `/favicon.ico` 404 + `506532` default dossier | Tier 4 (Playwright screenshots) | Fixed CSS, inline SVG favicon, smart alpha-first default |
 | `rapid_results` verdict priority (`pat_yoy <= -15%` overrides high revenue growth like `SOLARWORLD`) | Tier 3 (Live smoke test) | Verified conservative `WEAK_RESULT` guard against margin-collapse spikes + added explicit `MIXED` unit test |
+| `insider_trades` timed out on `domcontentloaded` & `events_calendar` returned `0` tables after `2s` pause | Tier 3 (Live `page_profiler.py` run) | Switched `read_only_fetch.py` to `wait_until="commit"` + `8s` table/card selector wait; 3/3 connectors (`sector_analysis`, `insider_trades`, `events_calendar`) succeeded live |
 
 ---
 

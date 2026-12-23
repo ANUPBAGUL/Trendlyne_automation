@@ -93,6 +93,34 @@ def ast_audit_file(py_path: Path) -> list[str]:
     return list(dict.fromkeys(violations))
 
 
+_LIVE_CONNECTOR_TOKENS = (
+    "read_only_fetch",
+    "open_trendlyne_page",
+    "requests",
+    "playwright",
+    "urllib",
+    "connector_spec.json",
+)
+
+
+def classify_risk_tier(tool_dir: Path) -> str:
+    """Classify a staged/approved tool bundle into honest safety tiers.
+
+    - TIER_A_PURE_FILTER: Zero network/browser imports; pure deterministic filtering/ranking.
+    - TIER_B_LIVE_CONNECTOR: Uses read-only allowlisted web/JSON connector (always requires y/n).
+    - TIER_C_BLOCKED: Missing tool.py or fails static AST security audit.
+    """
+    tool_py = tool_dir / "tool.py"
+    if not tool_py.is_file():
+        return "TIER_C_BLOCKED"
+    if ast_audit_file(tool_py):
+        return "TIER_C_BLOCKED"
+    src = tool_py.read_text(encoding="utf-8", errors="ignore")
+    if (tool_dir / "connector_spec.json").is_file() or any(tok in src for tok in _LIVE_CONNECTOR_TOKENS):
+        return "TIER_B_LIVE_CONNECTOR"
+    return "TIER_A_PURE_FILTER"
+
+
 def validate_staged_tool(
     tool_name: str,
     *,
@@ -138,9 +166,11 @@ def validate_staged_tool(
 
     spec_text = (tool_dir / "SPEC.md").read_text(encoding="utf-8", errors="ignore")
     menu_line = next((ln.strip() for ln in spec_text.splitlines() if ln.strip().startswith("Menu:")), "")
+    risk_tier = classify_risk_tier(tool_dir)
     return {
         "tool_name": tool_name,
         "passed": len(errors) == 0,
+        "risk_tier": risk_tier,
         "errors": errors,
         "menu_line": menu_line,
         "tool_dir": str(tool_dir),
@@ -193,12 +223,13 @@ def main() -> int:
         tools_list = list_staged_tools()
         print("Staged tools:" if tools_list else "No staged tools found.")
         for name in tools_list:
-            print(f"  - {name}")
+            tier = classify_risk_tier(STAGING_DIR / name)
+            print(f"  - [{tier}] {name}")
         return 0
 
     if args.check:
         res = validate_staged_tool(args.check)
-        print(f"[check] {args.check}: {'PASSED' if res['passed'] else 'FAILED'}")
+        print(f"[check] {args.check} [{res.get('risk_tier', '?')}]: {'PASSED' if res['passed'] else 'FAILED'}")
         for err in res["errors"]:
             print(f"  - {err}")
         if res.get("menu_line"):
@@ -212,7 +243,7 @@ def main() -> int:
             for err in res["errors"]:
                 print(f"  - {err}")
             return 1
-        print(f"[READY] '{args.promote}' passed AST + compile + pytest.")
+        print(f"[READY] '{args.promote}' [{res.get('risk_tier', '?')}] passed AST + compile + pytest.")
         if res.get("menu_line"):
             print(f"  {res['menu_line']}")
         if args.dry_run:
