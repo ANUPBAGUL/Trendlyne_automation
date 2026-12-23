@@ -74,9 +74,11 @@ Cap deep-dive visits at **3–5 stocks per run** and strictly enforce **`<= 2,50
 | `market_pulse()` | `/markets-today-loggedin/` | `30m` | Live-verified |
 | `upstox_technicals(isin)` | Upstox V3 historical candles (`GET`) | `6h` | Live-verified |
 | `nse_announcements(ticker, bse_code)` | BSE public JSON (45d) → NSE fallback | `6h` | Live-verified (finalists only) |
-| `stock_section(ticker, "shareholding")` | Shareholding tab | `24h–7d` | Planned |
-| `stock_section(ticker, "financials")` | Financials tab | `7d` | Planned |
-| `sector_peers(ticker)` | Peers / Industry table | `24h` | Planned |
+| `stock_section(url, "shareholding")` | `/equity/share-holding/<id>/<T>/latest/<slug>/` | `24h` | Live-verified (`INFY`) |
+| `stock_section(url, "financials")` | `/fundamentals/financials/<id>/<T>/<slug>/` | `7d` | Live-verified (`INFY`) |
+| `stock_section(url, "deals")` | `/equity/bulk-block-deals/<T>/<id>/<slug>/` | `12h` | Live-verified (`INFY`, non-intraday) |
+| `stock_section(url, "buy_sell_zone")` | `/tools/buy-sell-zone/<id>/<T>/<slug>/` | `24h` | Live-verified (`INFY`) |
+| `superstars_feed()` | `/portfolio/superstar-shareholders/index/` | `7d` | Live-verified (12 active moves) |
 
 ### Live Custom Screener Creator Notes (`create-screener/1/`, Verified 2026-12-23)
 - **DOM**: `#manual-mode`, `textarea.editor`, `#parameter-search-field`, `button.run-query-btn` (`PREVIEW RESULTS`), `button.tl-btn-green` (`SAVE SCREENER`).

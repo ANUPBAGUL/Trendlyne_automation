@@ -626,6 +626,23 @@ def _synthesize_with_llm(audit_bundle: dict[str, Any]) -> ScoutSynthesis | None:
         return None
 
 
+def _load_cached_superstars(cache_db: Path | None = None) -> list[dict[str, str]]:
+    """Read cached Trendlyne Superstar moves (0 browser loads, 0 tokens)."""
+    fp = cache_db or DEFAULT_CACHE_DB
+    if not fp.is_file():
+        return []
+    try:
+        with sqlite3.connect(str(fp)) as conn:
+            row = conn.execute("SELECT payload_json FROM cache_entries WHERE key = 'superstars:latest'").fetchone()
+        if not row:
+            return []
+        data = json.loads(row[0])
+        moves = data.get("moves") if isinstance(data, dict) else []
+        return [m for m in moves if m.get("recently_bought")][:6]
+    except Exception:
+        return []
+
+
 def run_scout(
     *,
     offline: bool = False,
@@ -714,6 +731,7 @@ def run_scout(
         "cache": cache,
         "coverage": {**coverage, "full_catalog_size": full_catalog_size},
         "metrics_pct": metrics_pct,
+        "superstar_buys": _load_cached_superstars(cache_db),
         "top_research_frameworks": [
             {"id": fw["id"], "name": fw["name"], "track": fw["track"], "source_basis": fw["source_basis"]}
             for fw in ranked_frameworks[:3]
@@ -827,6 +845,11 @@ def _render_memo_markdown(
         lines.append("### Top Evidence-Backed Frameworks for Current Regime")
         for fw in audit["top_research_frameworks"]:
             lines.append(f"- **`{fw['id']}`** (`{fw['track']}`): {fw['name']} — *{fw['source_basis']}*")
+        lines.append("")
+    if audit.get("superstar_buys"):
+        lines.append("### Cached Superstar Investor Recent Buys")
+        for m in audit["superstar_buys"]:
+            lines.append(f"- **{m.get('superstar', '?')}**: {m.get('recently_bought', '')}")
         lines.append("")
     if r.get("data_gaps"):
         lines.append("### Recurring Data Gaps")

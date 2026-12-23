@@ -19,7 +19,7 @@ Create URL: https://trendlyne.com/fundamentals/screener/create-screener/1/
 
 ## Required CSV Columns
 
-`Stock`, `NSE code`, `BSE code`, `ISIN`, `Sector`, `Current Price`, `Market Capitalization`, `Trendlyne Durability Score`, `Trendlyne Valuation Score`, `Trendlyne Momentum Score`, `MF holding current Qtr %`, `MF holding change 1Month %`, `MF holding change 3Month%`, `FII holding change QoQ %`, `Promoter holding change QoQ %`, `Promoter holding pledge percentage % Qtr`, `Insider & SAST Buys as %Total Shares Last Month`, `Revenue Growth Qtr YoY %`, `Net Profit Qtr Growth YoY %`
+`Stock`, `NSE code`, `BSE code`, `ISIN`, `Sector`, `Current Price`, `Market Capitalization`, `Trendlyne Durability Score`, `Trendlyne Valuation Score`, `Trendlyne Momentum Score`, `MF holding current Qtr %`, `MF holding change 1Month %`, `MF holding change 3Month%`, `FII holding change QoQ %`, `Promoter holding change QoQ %`, `Promoter holding pledge percentage % Qtr`, `Insider & SAST Buys as %Total Shares Last Month`, `Revenue Growth Qtr YoY %`, `Net Profit Qtr Growth YoY %`, `Sector PE TTM`, `Industry PE TTM`, `SWOT Strengths`, `TL Checklist Positive Score`, `Is Stock In PE Buy Zone`
 
 ## Recommended Numeric Filters
 

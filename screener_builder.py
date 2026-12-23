@@ -174,6 +174,9 @@ PRESET_SPECS: dict[str, SmartScreenerSpec] = {
             "Revenue Growth Annual YoY %", "Net Profit Annual YoY Growth %",
             "Piotroski Score", "Sloan Ratio", "Altman Zscore",
             "Promoter holding pledge percentage % Qtr", "GSM stage", "ASM Long term stage",
+            "Sector PE TTM", "Industry PE TTM", "SWOT Strengths", "TL Checklist Positive Score",
+            "Insider & SAST Buys as %Total Shares Last Month", "MF holding change 1Month %",
+            "Is Stock In PE Buy Zone", "Is Stock In PBV Buy Zone",
         ],
         recommended_filters={
             "min_dvm_durability": 65,
@@ -203,6 +206,9 @@ PRESET_SPECS: dict[str, SmartScreenerSpec] = {
             "ROE Annual %", "RoA Annual %", "NIM Annual %", "CASA Ratio Annual %",
             "Gross NPA ratio Qtr %", "Net NPA ratio % Qtr", "Capital Adequacy Ratio Qtr %",
             "Price to Book Value",
+            "Sector PE TTM", "Industry PE TTM", "SWOT Strengths", "TL Checklist Positive Score",
+            "Insider & SAST Buys as %Total Shares Last Month", "MF holding change 1Month %",
+            "Is Stock In PBV Buy Zone",
         ],
         recommended_filters={
             "min_dvm_durability": 55,
@@ -230,6 +236,8 @@ PRESET_SPECS: dict[str, SmartScreenerSpec] = {
             "% LTP Above 50D SMA", "% LTP Above 200D SMA", "Day RSI", "Day MACD",
             "Day volume multiple of week", "Delivery% volume end of day",
             "Relative returns vs Nifty500 month%", "Discount to 52Week High %", "GSM stage",
+            "Sector PE TTM", "Industry PE TTM", "SWOT Strengths", "TL Checklist Positive Score",
+            "Insider & SAST Buys as %Total Shares Last Month", "MF holding change 1Month %",
         ],
         recommended_filters={
             "min_dvm_durability": 55,
@@ -259,6 +267,8 @@ PRESET_SPECS: dict[str, SmartScreenerSpec] = {
             "Promoter holding pledge percentage % Qtr",
             "Insider & SAST Buys as %Total Shares Last Month",
             "Revenue Growth Qtr YoY %", "Net Profit Qtr Growth YoY %",
+            "Sector PE TTM", "Industry PE TTM", "SWOT Strengths", "TL Checklist Positive Score",
+            "Is Stock In PE Buy Zone",
         ],
         recommended_filters={
             "min_dvm_durability": 55,

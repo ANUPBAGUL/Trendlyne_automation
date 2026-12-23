@@ -19,7 +19,7 @@ Create URL: https://trendlyne.com/fundamentals/screener/create-screener/1/
 
 ## Required CSV Columns
 
-`Stock`, `NSE code`, `BSE code`, `ISIN`, `Sector`, `Current Price`, `Market Capitalization`, `Trendlyne Durability Score`, `Trendlyne Valuation Score`, `Trendlyne Momentum Score`, `% LTP Above 50D SMA`, `% LTP Above 200D SMA`, `Day RSI`, `Day MACD`, `Day volume multiple of week`, `Delivery% volume end of day`, `Relative returns vs Nifty500 month%`, `Discount to 52Week High %`, `GSM stage`
+`Stock`, `NSE code`, `BSE code`, `ISIN`, `Sector`, `Current Price`, `Market Capitalization`, `Trendlyne Durability Score`, `Trendlyne Valuation Score`, `Trendlyne Momentum Score`, `% LTP Above 50D SMA`, `% LTP Above 200D SMA`, `Day RSI`, `Day MACD`, `Day volume multiple of week`, `Delivery% volume end of day`, `Relative returns vs Nifty500 month%`, `Discount to 52Week High %`, `GSM stage`, `Sector PE TTM`, `Industry PE TTM`, `SWOT Strengths`, `TL Checklist Positive Score`, `Insider & SAST Buys as %Total Shares Last Month`, `MF holding change 1Month %`
 
 ## Recommended Numeric Filters
 

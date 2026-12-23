@@ -19,7 +19,7 @@ Create URL: https://trendlyne.com/fundamentals/screener/create-screener/1/
 
 ## Required CSV Columns
 
-`Stock`, `NSE code`, `BSE code`, `ISIN`, `Sector`, `Industry`, `Current Price`, `Market Capitalization`, `Trendlyne Durability Score`, `Trendlyne Valuation Score`, `Trendlyne Momentum Score`, `ROE Annual %`, `RoA Annual %`, `NIM Annual %`, `CASA Ratio Annual %`, `Gross NPA ratio Qtr %`, `Net NPA ratio % Qtr`, `Capital Adequacy Ratio Qtr %`, `Price to Book Value`
+`Stock`, `NSE code`, `BSE code`, `ISIN`, `Sector`, `Industry`, `Current Price`, `Market Capitalization`, `Trendlyne Durability Score`, `Trendlyne Valuation Score`, `Trendlyne Momentum Score`, `ROE Annual %`, `RoA Annual %`, `NIM Annual %`, `CASA Ratio Annual %`, `Gross NPA ratio Qtr %`, `Net NPA ratio % Qtr`, `Capital Adequacy Ratio Qtr %`, `Price to Book Value`, `Sector PE TTM`, `Industry PE TTM`, `SWOT Strengths`, `TL Checklist Positive Score`, `Insider & SAST Buys as %Total Shares Last Month`, `MF holding change 1Month %`, `Is Stock In PBV Buy Zone`
 
 ## Recommended Numeric Filters
 

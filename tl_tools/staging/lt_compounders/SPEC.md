@@ -19,7 +19,7 @@ Create URL: https://trendlyne.com/fundamentals/screener/create-screener/1/
 
 ## Required CSV Columns
 
-`Stock`, `NSE code`, `BSE code`, `ISIN`, `Sector`, `Industry`, `Current Price`, `Market Capitalization`, `Trendlyne Durability Score`, `Trendlyne Valuation Score`, `Trendlyne Momentum Score`, `PE TTM Price to Earnings`, `Price to Book Value`, `ROE Annual %`, `ROCE Annual %`, `Total Debt to Total Equity Annual`, `Revenue Growth Annual YoY %`, `Net Profit Annual YoY Growth %`, `Piotroski Score`, `Sloan Ratio`, `Altman Zscore`, `Promoter holding pledge percentage % Qtr`, `GSM stage`, `ASM Long term stage`
+`Stock`, `NSE code`, `BSE code`, `ISIN`, `Sector`, `Industry`, `Current Price`, `Market Capitalization`, `Trendlyne Durability Score`, `Trendlyne Valuation Score`, `Trendlyne Momentum Score`, `PE TTM Price to Earnings`, `Price to Book Value`, `ROE Annual %`, `ROCE Annual %`, `Total Debt to Total Equity Annual`, `Revenue Growth Annual YoY %`, `Net Profit Annual YoY Growth %`, `Piotroski Score`, `Sloan Ratio`, `Altman Zscore`, `Promoter holding pledge percentage % Qtr`, `GSM stage`, `ASM Long term stage`, `Sector PE TTM`, `Industry PE TTM`, `SWOT Strengths`, `TL Checklist Positive Score`, `Insider & SAST Buys as %Total Shares Last Month`, `MF holding change 1Month %`, `Is Stock In PE Buy Zone`, `Is Stock In PBV Buy Zone`
 
 ## Recommended Numeric Filters
 

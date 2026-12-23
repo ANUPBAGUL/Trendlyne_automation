@@ -96,7 +96,7 @@ trendlyne_automation_researcher/
 ├── tool_promoter.py            # AST security audit + py_compile + pytest + human y/n promoter
 ├── journal_review.py           # 0-token multi-horizon (30/90/180/365d) excess return reviewer vs NIFTY 50
 ├── pytest.ini                  # testpaths=tests + --import-mode=importlib (isolates staging/ tests)
-├── tests/                      # 61 offline unit & integration tests passing
+├── tests/                      # 65 offline unit & integration tests passing
 │   ├── test_offline.py
 │   ├── test_v2_core.py
 │   ├── test_v2_stage2.py
@@ -104,10 +104,12 @@ trendlyne_automation_researcher/
 │   ├── test_tool_factory.py
 │   ├── test_upstox_and_journal.py
 │   ├── test_nse_announcements.py
-│   └── test_platform_scout.py
+│   ├── test_platform_scout.py
+│   └── test_stock_sections_and_superstars.py
 ├── tl_tools/                   # Modular read-only tool & plugin factory (MCP-ready)
 │   ├── core/                   # Trusted: cache.py, rules.py, verifier.py, journal.py, memory.py
-│   ├── approved/               # Live read-only tools: market_pulse.py, upstox_data.py, nse_announcements.py
+│   ├── approved/               # Live read-only tools: market_pulse.py, upstox_data.py, nse_announcements.py,
+│   │                           #   stock_section.py, superstars_feed.py
 │   ├── staging/                # Draft tools (5 validated screeners staged; NEVER auto-imported)
 │   └── registry.py             # Compact 1-line menu generator (strictly ignores staging/)
 ├── exports/                    # (Gitignored) Downloaded CSVs, report_*.md & scout_memo_*.md
