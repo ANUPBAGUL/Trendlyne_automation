@@ -96,7 +96,7 @@ Cap deep-dive visits at **3–5 stocks per run** and strictly enforce **`<= 2,50
 - **Syntax**: Use uppercase `AND` / `OR` and single `=` for equality.
 - **Null gotcha**: Avoid `GSM stage = 0` or `ASM Long term stage = 0` inside Trendlyne query strings — clean stocks are stored as `NULL`, so `= 0` wipes out results (`6` and `0` matches). Export them as CSV columns instead.
 - **Exact upstream spellings**: Preserve verbatim spellings from `data/trendlyne_params_india.json` (e.g., `Operting Profit Margin Annual %`, `MF holding change 3Month%`).
-- **Live-verified queries**: All 4 core presets (`lt_compounders`, `lt_bfsi_quality`, `swing_breakouts`, `smart_money_accumulation`), all 6 custom relative-value/popular-inspired presets (`rel_sector_compounders`, `rel_zulu_garp`, `rel_magic_quality`, `rel_momentum_leaders`, `smart_delivery_insider`, `self_pe_reset_compounders` — all `25+` live preview rows), and all 5 Scout curiosity queries (`pe_pbv_buy_zone_quality`, `cashflow_margin_expanders`, `insider_mf_early_conviction`, `broker_upgrade_rs_leaders`, `golden_cross_delivery_swing`) returned `11–25+` preview results cleanly.
+- **Live-verified queries**: All 4 core presets (`lt_compounders`, `lt_bfsi_quality`, `swing_breakouts`, `smart_money_accumulation`), all 8 custom relative-value/popular-inspired presets (`rel_sector_compounders`, `rel_zulu_garp`, `rel_magic_quality`, `rel_momentum_leaders`, `smart_delivery_insider`, `self_pe_reset_compounders`, `ocf_compounders_5y`, `debt_reduction_rerating` — all `25+` live preview rows), and all 5 Scout curiosity queries (`pe_pbv_buy_zone_quality`, `cashflow_margin_expanders`, `insider_mf_early_conviction`, `broker_upgrade_rs_leaders`, `golden_cross_delivery_swing`) returned `11–25+` preview results cleanly.
 
 ---
 

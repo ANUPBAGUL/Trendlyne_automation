@@ -45,3 +45,25 @@ def test_low_volume_rally_flag_and_normal_volume_pass():
         },
     }
     assert "LOW_VOLUME_RALLY" not in {f["code"] for f in check_red_flags(healthy_bundle)}
+
+
+def test_low_interest_coverage_flag_and_bfsi_skip():
+    warn_bundle = {
+        "metrics": {"Durability Score": 70, "Interest Coverage Ratio Annual": 2.0, "Sector": "Metals"},
+        "snapshot": {"url": "https://trendlyne.com/equity/20/STL/stl/"},
+    }
+    w_flags = {f["code"]: f["severity"] for f in check_red_flags(warn_bundle)}
+    assert w_flags.get("LOW_INTEREST_COVERAGE") == "warning"
+
+    crit_bundle = {
+        "metrics": {"Durability Score": 70, "Interest Coverage Ratio Annual": 1.1, "Sector": "Textiles"},
+        "snapshot": {"url": "https://trendlyne.com/equity/21/TXT/txt/"},
+    }
+    c_flags = {f["code"]: f["severity"] for f in check_red_flags(crit_bundle)}
+    assert c_flags.get("LOW_INTEREST_COVERAGE") == "critical"
+
+    bank_bundle = {
+        "metrics": {"Durability Score": 80, "Interest Coverage Ratio Annual": 1.1, "Sector": "Banking", "stock_name": "HDFC Bank"},
+        "snapshot": {"url": "https://trendlyne.com/equity/22/HDFCBANK/hdfc-bank/"},
+    }
+    assert "LOW_INTEREST_COVERAGE" not in {f["code"] for f in check_red_flags(bank_bundle)}

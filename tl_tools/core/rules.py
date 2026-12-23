@@ -452,6 +452,19 @@ def check_red_flags(bundle: dict[str, Any]) -> list[dict[str, str]]:
                     "detail": f"Debt/Equity is elevated ({de:.2f}).",
                 }
             )
+        icr = _to_float(
+            financials.get("interest_coverage")
+            or metrics.get("Interest Coverage Ratio Annual")
+            or metrics.get("Interest Coverage Ratio")
+        )
+        if icr is not None and icr < 2.5:
+            flags.append(
+                {
+                    "code": "LOW_INTEREST_COVERAGE",
+                    "severity": "critical" if icr < 1.5 else "warning",
+                    "detail": f"Weak Interest Coverage Ratio ({icr:.2f}x); debt-servicing risk.",
+                }
+            )
 
     mom = _to_float(metrics.get("Momentum Score"))
     if mom is not None and mom < 35.0:

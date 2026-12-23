@@ -439,6 +439,59 @@ PRESET_SPECS: dict[str, SmartScreenerSpec] = {
         rank_preset="long_term",
         page_size=50,
     ),
+    "ocf_compounders_5y": SmartScreenerSpec(
+        name="ocf_compounders_5y",
+        track="long_term",
+        description="5 consecutive years positive operating cash flow with 3Y OCF growth & dividend",
+        one_line_menu="5Y positive OCF compounders with dividend yield",
+        trendlyne_query=(
+            "( Cash from Operating Activity Annual > 0 ) AND "
+            "( Cash from Operating Activity Annual 1Yr Ago > 0 ) AND "
+            "( Cash from Operating Activity Annual 2Yr Ago > 0 ) AND "
+            "( Cash from Operating Activity Annual 3Yr Ago > 0 ) AND "
+            "( Cash from Operating Activity Annual 4Yr Ago > 0 ) AND "
+            "( Operating Cash Flow 3Yr Growth % > 10 ) AND "
+            "( Dividend yield 1yr % > 0.5 ) AND "
+            "( Trendlyne Durability Score > 60 ) AND "
+            "( Promoter holding pledge percentage % Qtr < 5 ) AND "
+            "( Market Capitalization > 500 )"
+        ),
+        required_columns=[
+            "Stock", "NSE code", "BSE code", "ISIN", "Sector", "Industry",
+            "Current Price", "Market Capitalization",
+            "Trendlyne Durability Score", "Trendlyne Valuation Score", "Trendlyne Momentum Score",
+            "Cash from Operating Activity Annual", "Operating Cash Flow 3Yr Growth %",
+            "Dividend yield 1yr %", "ROE Annual %",
+            "Promoter holding pledge percentage % Qtr", "Is Stock in PE Sell Zone",
+        ],
+        recommended_filters={"min_dvm_durability": 60, "min_market_cap": 500},
+        rank_preset="long_term",
+        page_size=50,
+    ),
+    "debt_reduction_rerating": SmartScreenerSpec(
+        name="debt_reduction_rerating",
+        track="long_term",
+        description="Falling long-term D/E YoY with healthy ICR (>3x) and earnings growth",
+        one_line_menu="Deleveraging turnarounds with ICR > 3x",
+        trendlyne_query=(
+            "( Long Term Debt To Equity Annual < Long Term Debt To Equity Annual 1Yr Ago ) AND "
+            "( Interest Coverage Ratio Annual > 3 ) AND "
+            "( Net Profit Annual YoY Growth % > 10 ) AND "
+            "( Trendlyne Durability Score > 55 ) AND "
+            "( Market Capitalization > 500 )"
+        ),
+        required_columns=[
+            "Stock", "NSE code", "BSE code", "ISIN", "Sector", "Industry",
+            "Current Price", "Market Capitalization",
+            "Trendlyne Durability Score", "Trendlyne Valuation Score", "Trendlyne Momentum Score",
+            "Long Term Debt To Equity Annual", "Long Term Debt To Equity Annual 1Yr Ago",
+            "Interest Coverage Ratio Annual", "Net Profit Annual YoY Growth %",
+            "ROE Annual %", "Is Stock in PE Sell Zone",
+        ],
+        recommended_filters={"min_dvm_durability": 55, "min_market_cap": 500},
+        rank_preset="quality",
+        page_size=50,
+    ),
 }
 
 
