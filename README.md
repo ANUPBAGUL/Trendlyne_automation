@@ -44,7 +44,9 @@ A **₹0**, local-first multi-agent system on **Windows 10/11** that autonomousl
 | [TRENDLYNE_AUTOMATION.md](TRENDLYNE_AUTOMATION.md) | Chrome CDP (`9222`), CSV export workflow, autocomplete ticker lookup, `.dropdown-menu.wldd` watchlist flow, live query gotchas |
 | [DATA_MODEL.md](DATA_MODEL.md) | `ResearchState` fields, CSV/snapshot/filings payloads, `journal.db`, `cache.db`, `SqliteSaver`, Scout memos |
 | [SCORING_FRAMEWORK.md](SCORING_FRAMEWORK.md) | Deterministic filters, `rank_candidates`, `check_red_flags`, `verifier.py`, Critic, and 5-state action taxonomy |
-| [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) | Build status (**58/58 tests passing**), live checks, and remaining manual/optional steps |
+| [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) | Build status (**77/77 tests passing**), live checks, and remaining manual/optional steps |
+| [TESTING_STRATEGY.md](TESTING_STRATEGY.md) | **5-tier honest testing strategy** for future coding agents (offline, security, live read-only, UI/SSE audit, forward edge) |
+| [SYSTEM_BRIEF.md](SYSTEM_BRIEF.md) | Standalone executive overview, Mermaid diagram, live URLs, and command cheat sheet |
 | [SECURITY_AND_COMPLIANCE.md](SECURITY_AND_COMPLIANCE.md) | Zero-bypass rules, Chrome profile safety, `.env` hygiene, read-only Upstox/BSE/NSE bounds, staged tool factory |
 
 ---

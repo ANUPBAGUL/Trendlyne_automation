@@ -165,3 +165,12 @@ Skip cloud weight fine-tuning until 500+ verified `(evidence → verdict → for
 - **Groq HTTP 429 / Timeout** → automatic fallback to `gemini-3.1-flash-lite` via `.with_fallbacks([gemini_flash])`.
 - **Gemini HTTP 429 / Timeout** → brief backoff; on persistent failure, save deterministic `pandas` shortlist report to `exports/` so no scan is wasted.
 - **Playwright Auth / CAPTCHA** → immediate graceful pause with clear console message + optional Telegram alert (`"Please sign into Trendlyne in the debug Chrome window."`).
+
+---
+
+## Testing Standard (Required for All Coding Agents)
+
+Follow [TESTING_STRATEGY.md](TESTING_STRATEGY.md) before claiming any feature works:
+- Separate **offline `pytest`**, **live read-only smoke**, **UI/SSE forensic audit**, and **30/90/180/365d forward edge** statuses honestly.
+- Always run `python -m pytest -q` (and `python tool_promoter.py --check <name>` for staged drafts).
+- Never mutate real watchlists, bypass login/CAPTCHA/paywalls, or commit `.env`, `chrome_profile/`, `data/`, `exports/`, or `*.db`.
