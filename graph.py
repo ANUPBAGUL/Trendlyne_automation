@@ -908,6 +908,8 @@ def build_graph(
                 logs.append(f"[filings] Skipped enrichment ({type(exc).__name__})")
 
             # Enrich top 1-2 finalists with cached Trendlyne shareholding + buy_sell_zone (strictly within page budget)
+            # On Attempt 1 reserve headroom for a potential Pass 2 screener + snapshots.
+            sec_budget_cap = max_pages - 4 if int(state.get("attempt", 1)) == 1 else max_pages
             try:
                 c_store = cache_store if cache_store is not None else TTLCache()
                 sec_enriched = 0
@@ -916,7 +918,7 @@ def build_graph(
                     if "/equity/" not in eq_url:
                         continue
                     for sec in ("buy_sell_zone", "shareholding"):
-                        if pages_used >= max_pages:
+                        if pages_used >= sec_budget_cap:
                             break
                         sec_data = stock_section.fetch_stock_section(eq_url, sec, cache=c_store)
                         if not sec_data.get("cache_hit"):
@@ -1202,8 +1204,9 @@ def build_graph(
         if (state.get("market_regime") or {}).get("stance") == "RISK_OFF":
             return "executor"
         pages_used = int(state.get("page_loads_used", 0))
-        max_pages = int(state.get("max_page_loads") or config.LIMITS.get("max_page_loads", 12))
-        if pages_used >= max_pages:
+        max_pages = int(state.get("max_page_loads") or config.LIMITS.get("max_page_loads", 18))
+        # Require room for 1 backup screener load + at least 2 verified snapshots before retrying
+        if pages_used + 3 > max_pages:
             return "executor"
         min_score = int(config.LIMITS["min_conviction_for_action"])
         min_opps = int(config.LIMITS["min_opportunities_before_retry"])

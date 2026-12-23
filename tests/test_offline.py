@@ -522,3 +522,19 @@ def test_send_summary_alert_telegram_chunking_and_dry_run_skip(tmp_path: Path, m
     dry_status = tools.send_summary_alert("Hi", title="Digest", send_telegram=False)
     assert sent_payloads == []
     assert "Telegram" not in dry_status
+
+
+def test_filter_screener_csv_normalizes_double_spaced_trendlyne_headers(tmp_path: Path):
+    csv_file = tmp_path / "tl_double_space.csv"
+    csv_file.write_text(
+        "Stock,NSE Code,Durability Score,Valuation Score,ROE Ann  %,PE TTM Price to Earnings,Market Cap\n"
+        "Alpha Ltd,ALPHA,85,60,22.5,18.0,5000\n"
+        "LowROE Ltd,LOWROE,85,60,8.0,15.0,5000\n",
+        encoding="utf-8",
+    )
+    rows, meta = tools.filter_screener_csv_with_meta(
+        csv_file,
+        filters={"min_dvm_durability": 60, "min_valuation_score": 50, "min_roe": 15.0, "max_pe": 30.0, "min_market_cap": 100},
+    )
+    assert meta["skipped_filters"] == []
+    assert [r["ticker"] for r in rows] == ["ALPHA"]

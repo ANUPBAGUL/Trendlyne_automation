@@ -36,7 +36,7 @@ TRENDLYNE_HOME = "https://trendlyne.com/"
 SCREENERS: dict[str, str] = {
     "quality_growth": "https://trendlyne.com/fundamentals/stock-screener/904152/ai-lt-compounders/",
     "momentum_breakout": "https://trendlyne.com/fundamentals/stock-screener/904153/ai-swing-breakouts/",
-    "backup_value": "https://trendlyne.com/fundamentals/stock-screener/904156/ai-lt-bfsi-quality/",
+    "backup_value": "https://trendlyne.com/fundamentals/stock-screener/904161/ai-lt-bfsi-quality-banks/",
     "smart_money": "https://trendlyne.com/fundamentals/stock-screener/904154/ai-smart-money-accumulation/",
     "under_valued": "https://trendlyne.com/fundamentals/stock-screener/865818/under-valued-stocks/others/stocks-plus-indices/",
 }
@@ -160,7 +160,7 @@ LIMITS: dict[str, float | int] = {
     "max_filtered_rows": 10,
     "max_deep_snapshots": 5,
     "max_snapshot_chars": 2500,
-    "max_page_loads": 12,
+    "max_page_loads": 18,
     "min_conviction_for_action": 7,
     "critic_min_score": 7,
     "min_opportunities_before_retry": 2,

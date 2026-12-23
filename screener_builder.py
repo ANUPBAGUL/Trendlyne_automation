@@ -196,7 +196,8 @@ PRESET_SPECS: dict[str, SmartScreenerSpec] = {
         trendlyne_query=(
             "( Trendlyne Durability Score > 55 ) AND ( ROE Annual % > 12 ) AND "
             "( RoA Annual % > 1.0 ) AND ( NIM Annual % > 2.5 ) AND "
-            "( Gross NPA ratio Qtr % < 4 ) AND ( Net NPA ratio % Qtr < 1.5 ) AND "
+            "( Gross NPA ratio Qtr % > 0 ) AND ( Gross NPA ratio Qtr % < 4 ) AND "
+            "( Net NPA ratio % Qtr > 0 ) AND ( Net NPA ratio % Qtr < 1.5 ) AND "
             "( Market Capitalization > 1000 )"
         ),
         required_columns=[

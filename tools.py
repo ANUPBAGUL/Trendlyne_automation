@@ -252,6 +252,30 @@ def trigger_screener_csv_download(page: Page, out_path: Path) -> str:
     return str(sel_used)
 
 
+FILTER_COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
+    "min_dvm_durability": ("Durability Score", "Trendlyne Durability Score"),
+    "min_valuation_score": ("Valuation Score", "Trendlyne Valuation Score", "TL Valuation Score"),
+    "max_pe": ("PE TTM", "PE TTM Price to Earnings", "P/E TTM"),
+    "min_market_cap": ("Market Cap", "Market Capitalization"),
+    "min_roe": ("ROE Annual %", "ROE Ann %", "ROE Ann. %", "ROE %"),
+    "min_volume_shock": ("Day volume multiple of week", "Day Vol Mult", "Volume Shock"),
+}
+
+
+def _resolve_filter_column(key: str, columns: list[str]) -> str | None:
+    """Resolve filter key against configured column, whitespace-normalized aliases, or raw header."""
+    configured = config.FILTER_COLUMNS.get(key)
+    candidates: list[str] = []
+    if configured:
+        candidates.append(" ".join(str(configured).split()))
+    candidates.extend(FILTER_COLUMN_ALIASES.get(key, ()))
+    candidates.append(" ".join(str(key).split()))
+    for cand in candidates:
+        if cand in columns:
+            return cand
+    return None
+
+
 def filter_screener_csv_with_meta(
     csv_path: Path | str,
     filters: dict[str, float | int | None] | None = None,
@@ -263,7 +287,8 @@ def filter_screener_csv_with_meta(
     limit = int(config.LIMITS["max_filtered_rows"] if max_rows is None else max_rows)
 
     df = pd.read_csv(csv_path)
-    df.columns = df.columns.astype(str).str.strip()
+    # Collapse repeated internal whitespace (Trendlyne exports e.g. 'ROE Ann  %' with double spaces)
+    df.columns = [" ".join(str(c).split()) for c in df.columns]
     meta: dict[str, Any] = {
         "raw_row_count": len(df),
         "applied_filters": {},
@@ -276,19 +301,17 @@ def filter_screener_csv_with_meta(
 
     filtered = df.copy()
     applied_numeric_cols: list[str] = []
+    col_list = list(filtered.columns)
 
     for key, threshold in active_filters.items():
         if threshold is None:
             continue
-        col_name = config.FILTER_COLUMNS.get(key)
-        if not col_name or col_name not in filtered.columns:
-            # Allow passing raw CSV column name directly in filters
-            if key in filtered.columns:
-                col_name = key
-            else:
-                print(f"[tools] Skipping filter '{key}' (column '{col_name}' not in CSV)")
-                meta["skipped_filters"].append(key)
-                continue
+        col_name = _resolve_filter_column(key, col_list)
+        if not col_name:
+            configured = config.FILTER_COLUMNS.get(key)
+            print(f"[tools] Skipping filter '{key}' (column '{configured}' not in CSV)")
+            meta["skipped_filters"].append(key)
+            continue
 
         num_col = _clean_numeric_series(filtered[col_name])
         op = config.FILTER_OPS.get(key, "ge")
