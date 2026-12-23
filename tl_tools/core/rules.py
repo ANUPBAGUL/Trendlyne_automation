@@ -506,6 +506,36 @@ def check_red_flags(bundle: dict[str, Any]) -> list[dict[str, str]]:
             }
         )
 
+    # Historical PE Sell Zone check (Trendlyne CSV column, case-insensitive)
+    for k, v in metrics.items():
+        if re.sub(r"\s+", " ", str(k)).strip().lower() == "is stock in pe sell zone":
+            if str(v or "").strip().lower() in ("1", "1.0", "true", "yes"):
+                flags.append(
+                    {
+                        "code": "PE_SELL_ZONE",
+                        "severity": "warning",
+                        "detail": "Stock is trading inside Trendlyne's historical PE Sell Zone.",
+                    }
+                )
+            break
+
+    # Thin-volume rally / fake breakout trap (inspired by Trendlyne #330675)
+    up_tech = snapshot.get("upstox_tech") or {}
+    r1w = _to_float(up_tech.get("ret_1w_pct"))
+    r1m = _to_float(up_tech.get("ret_1m_pct"))
+    v_ratio = _to_float(up_tech.get("vol_ratio_20d"))
+    if v_ratio is not None and v_ratio <= 0.6 and (
+        (r1w is not None and r1w >= 8.0) or (r1m is not None and r1m >= 15.0)
+    ):
+        move_desc = f"1W {r1w:+.1f}%" if (r1w is not None and r1w >= 8.0) else f"1M {r1m:+.1f}%"
+        flags.append(
+            {
+                "code": "LOW_VOLUME_RALLY",
+                "severity": "warning",
+                "detail": f"Sharp rally ({move_desc}) on thin volume ({v_ratio:.2f}x 20d avg); fake-breakout risk.",
+            }
+        )
+
     # Technical timing checks (RSI / MACD / 52W fall -> FALLING_KNIFE)
     tech_txt = str(snapshot.get("technicals_summary", ""))
     rsi, macd, fall_52w = _extract_rsi_macd(tech_txt)
@@ -594,6 +624,8 @@ def classify_quality_and_timing(
         or "BEARISH_MOMENTUM" in codes
         or "ALREADY_PRICED_IN" in codes
         or "SELL_THE_NEWS_RISK" in codes
+        or "LOW_VOLUME_RALLY" in codes
+        or "PE_SELL_ZONE" in codes
         or mom < 45.0
     ):
         entry_timing = "WAIT"

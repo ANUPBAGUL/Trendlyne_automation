@@ -387,6 +387,58 @@ PRESET_SPECS: dict[str, SmartScreenerSpec] = {
         rank_preset="swing",
         page_size=50,
     ),
+    "smart_delivery_insider": SmartScreenerSpec(
+        name="smart_delivery_insider",
+        track="long_term",
+        description="Rising delivery % vs day & month with insider/SAST or promoter buying & low pledge",
+        one_line_menu="Rising delivery % with insider/promoter accumulation",
+        trendlyne_query=(
+            "( Delivery% volume end of day > Delivery% volume Avg Month ) AND "
+            "( Delivery% volume end of day > Delivery% volume Prev end of day ) AND "
+            "( ( Insider & SAST Buys as %Total Shares Last Quarter > 0.25 ) OR "
+            "( Promoter holding change QoQ % > 0.1 ) ) AND "
+            "( Promoter holding pledge percentage % Qtr < 5 ) AND "
+            "( Trendlyne Durability Score > 55 ) AND ( Market Capitalization > 500 )"
+        ),
+        required_columns=[
+            "Stock", "NSE code", "BSE code", "ISIN", "Sector", "Industry",
+            "Current Price", "Market Capitalization",
+            "Trendlyne Durability Score", "Trendlyne Valuation Score", "Trendlyne Momentum Score",
+            "Delivery% volume end of day", "Delivery% volume Avg Month", "Delivery% volume Prev end of day",
+            "Insider & SAST Buys as %Total Shares Last Quarter",
+            "Promoter holding change QoQ %", "Promoter holding pledge percentage % Qtr",
+            "Is Stock in PE Sell Zone",
+        ],
+        recommended_filters={"min_dvm_durability": 55, "min_market_cap": 500},
+        rank_preset="quality",
+        page_size=50,
+    ),
+    "self_pe_reset_compounders": SmartScreenerSpec(
+        name="self_pe_reset_compounders",
+        track="long_term",
+        description="Quality compounders trading below own 3Y, 5Y & 10Y avg PE with OCF growth",
+        one_line_menu="ROE/OCF compounders below 3Y/5Y/10Y avg PE",
+        trendlyne_query=(
+            "( PE TTM Price to Earnings > 0 ) AND "
+            "( PE TTM Price to Earnings < PE 3Yr Average ) AND "
+            "( PE TTM Price to Earnings < PE 5Yr Average ) AND "
+            "( PE TTM Price to Earnings < PE 10Yr Average ) AND "
+            "( ROE Annual % > 15 ) AND ( Operating Cash Flow YoY Growth % > 0 ) AND "
+            "( Trendlyne Durability Score > 60 ) AND "
+            "( Promoter holding pledge percentage % Qtr < 5 ) AND ( Market Capitalization > 500 )"
+        ),
+        required_columns=[
+            "Stock", "NSE code", "BSE code", "ISIN", "Sector", "Industry",
+            "Current Price", "Market Capitalization",
+            "Trendlyne Durability Score", "Trendlyne Valuation Score", "Trendlyne Momentum Score",
+            "PE TTM Price to Earnings", "PE 3Yr Average", "PE 5Yr Average", "PE 10Yr Average",
+            "ROE Annual %", "Operating Cash Flow YoY Growth %",
+            "Promoter holding pledge percentage % Qtr", "Is Stock in PE Sell Zone",
+        ],
+        recommended_filters={"min_dvm_durability": 60, "min_market_cap": 500, "min_roe": 15},
+        rank_preset="long_term",
+        page_size=50,
+    ),
 }
 
 
