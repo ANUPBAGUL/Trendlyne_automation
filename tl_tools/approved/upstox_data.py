@@ -9,9 +9,12 @@ Security contract:
 
 from __future__ import annotations
 
+import gzip
+import json
 import os
 import re
 from datetime import date, timedelta
+from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote
 
@@ -21,7 +24,10 @@ from tl_tools.core.cache import TTLCache
 
 UPSTOX_TOKEN_ENV = "UPSTOX_ACCESS_TOKEN"
 UPSTOX_BASE_URL = "https://api.upstox.com/v3/historical-candle"
+UPSTOX_NSE_INSTRUMENTS_URL = "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
 TTL_DAILY_CANDLES_SEC = 6 * 60 * 60  # 6 hours
+TTL_INSTRUMENT_MAP_SEC = 7 * 24 * 60 * 60  # 7 days
+DEFAULT_INSTRUMENT_MAP_PATH = Path(__file__).resolve().parents[2] / "data" / "upstox_nse_map.json"
 
 NIFTY50_KEY = "NSE_INDEX|Nifty 50"
 NIFTY500_KEY = "NSE_INDEX|Nifty 500"
@@ -52,6 +58,56 @@ def resolve_instrument_key(
         if _ISIN_RE.match(clean_isin):
             return f"NSE_EQ|{clean_isin}"
     return None
+
+
+def load_nse_instrument_map(
+    *,
+    cache_path: Path | None = None,
+    ttl_sec: int = TTL_INSTRUMENT_MAP_SEC,
+    http_get: Callable[..., Any] | None = None,
+) -> dict[str, str]:
+    """Load read-only NSE trading_symbol -> 'NSE_EQ|<ISIN>' map from Upstox public asset (7d cache)."""
+    import time
+
+    path = cache_path or DEFAULT_INSTRUMENT_MAP_PATH
+    if http_get is None and path.exists():
+        try:
+            age = time.time() - path.stat().st_mtime
+            if age < ttl_sec:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and data:
+                    return {str(k).upper(): str(v) for k, v in data.items()}
+        except Exception:
+            pass
+
+    getter = http_get or requests.get
+    try:
+        resp = getter(UPSTOX_NSE_INSTRUMENTS_URL, timeout=20)
+        if int(getattr(resp, "status_code", 0)) != 200:
+            return {}
+        raw_items = json.loads(gzip.decompress(resp.content))
+        eq_map = {
+            str(x["trading_symbol"]).strip().upper(): str(x["instrument_key"]).strip()
+            for x in raw_items
+            if isinstance(x, dict)
+            and x.get("segment") == "NSE_EQ"
+            and x.get("instrument_type") == "EQ"
+            and x.get("trading_symbol")
+            and x.get("instrument_key")
+        }
+        if eq_map and http_get is None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(eq_map, ensure_ascii=False), encoding="utf-8")
+        return eq_map
+    except Exception:
+        if path.exists():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return {str(k).upper(): str(v) for k, v in data.items()}
+            except Exception:
+                pass
+        return {}
 
 
 def _normalize_candles(raw_candles: list[list[Any]]) -> list[dict[str, Any]]:

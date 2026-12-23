@@ -530,7 +530,10 @@ def format_markdown_report(state: ResearchState, execution_logs: list[str] | Non
                 if v.get("contradictions"):
                     parts.append(f"contradictions: {'; '.join(v['contradictions'])}")
                 if v.get("action_downgraded"):
-                    parts.append("action downgraded to ALERT_ONLY")
+                    final_act = str(v.get("final_action") or "ALERT_ONLY")
+                    reasons = v.get("gate_reasons") or []
+                    reason_txt = f" ({', '.join(str(r) for r in reasons)})" if reasons else ""
+                    parts.append(f"action downgraded to `{final_act}`{reason_txt}")
                 lines.append(f"- **{v.get('ticker', '?')}**: " + " | ".join(parts))
         lines.append("")
 
