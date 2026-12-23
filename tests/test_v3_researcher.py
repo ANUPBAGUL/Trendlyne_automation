@@ -343,3 +343,41 @@ def test_graph_critic_runs_only_for_finalists_and_routes_split_watchlists(tmp_pa
         assert silent_critic.calls == 0
     finally:
         conn2.close()
+
+
+def test_choose_pass2_screener_adapts_to_goal_regime_and_primary(monkeypatch):
+    monkeypatch.setitem(config.SCREENERS, "quality_growth", "https://t/1/")
+    monkeypatch.setitem(config.SCREENERS, "momentum_breakout", "https://t/2/")
+    monkeypatch.setitem(config.SCREENERS, "smart_money", "https://t/3/")
+    monkeypatch.setitem(config.SCREENERS, "backup_value", "https://t/4/")
+    avail = ["quality_growth", "momentum_breakout", "smart_money", "backup_value"]
+
+    assert graph.choose_pass2_screener("quality_growth", "Find swing breakouts", "NEUTRAL", available=avail) == "momentum_breakout"
+    assert graph.choose_pass2_screener("quality_growth", "Find institutional smart money buys", "NEUTRAL", available=avail) == "smart_money"
+    assert graph.choose_pass2_screener("quality_growth", "Find quality stocks", "NEUTRAL", available=avail) == "backup_value"
+    assert graph.choose_pass2_screener("backup_value", "Find banks", "NEUTRAL", available=avail) == "quality_growth"
+    assert graph.choose_pass2_screener("smart_money", "Accumulation", "RISK_OFF", available=avail) == "quality_growth"
+    assert graph.choose_pass2_screener("smart_money", "Accumulation", "RISK_ON", available=avail) == "momentum_breakout"
+
+
+def test_choose_stock_sections_picks_signal_driven_pair():
+    assert graph.choose_stock_sections("smart_money", {"swing_signal": "CONSOLIDATION"}) == ("monthly_mf", "shareholding")
+    assert graph.choose_stock_sections("momentum_breakout", {"vol_ratio_20d": 2.1}) == ("deals", "research_reports")
+    assert graph.choose_stock_sections("momentum_breakout", {"vol_ratio_20d": 0.9}) == ("buy_sell_zone", "research_reports")
+    assert graph.choose_stock_sections("backup_value", {"swing_signal": "WAIT"}) == ("buy_sell_zone", "research_reports")
+    assert graph.choose_stock_sections("quality_growth", {"swing_signal": "FALLING_KNIFE"}) == ("shareholding", "deals")
+    assert graph.choose_stock_sections("quality_growth", {"swing_signal": "CONSOLIDATION"}) == ("buy_sell_zone", "shareholding")
+
+
+def test_extract_screener_rotation_hint_rotates_daily(tmp_path: Path):
+    from tl_tools.core.cache import TTLCache
+
+    cache = TTLCache(db_path=tmp_path / "rot.db")
+    avail = ["quality_growth", "smart_money", "momentum_breakout", "backup_value"]
+    assert graph._extract_screener_rotation_hint(avail, cache) == ("", "quality_growth")
+
+    cache.set("meta:last_primary_screener", "quality_growth", ttl_sec=3600)
+    assert graph._extract_screener_rotation_hint(avail, cache) == ("quality_growth", "smart_money")
+
+    cache.set("meta:last_primary_screener", "backup_value", ttl_sec=3600)
+    assert graph._extract_screener_rotation_hint(avail, cache) == ("backup_value", "quality_growth")

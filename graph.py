@@ -297,6 +297,79 @@ def _build_groq_model(model_key: str = "analyst"):
     )
 
 
+def choose_pass2_screener(
+    primary_key: str,
+    user_goal: str = "",
+    regime_stance: str = "NEUTRAL",
+    available: list[str] | None = None,
+) -> str | None:
+    """Dynamically choose a distinct configured Pass 2 screener based on goal, regime, and primary."""
+    configured = available if available is not None else _configured_screeners()
+    current_url = config.SCREENERS.get(primary_key, "")
+    candidates = [
+        k for k in configured
+        if k != primary_key and config.SCREENERS.get(k, "") and config.SCREENERS.get(k, "") != current_url
+    ]
+    if not candidates:
+        return None
+
+    goal_low = (user_goal or "").lower()
+    wants_swing = any(w in goal_low for w in ("swing", "breakout", "momentum", "rs "))
+    wants_smart = any(w in goal_low for w in ("smart money", "institutional", "mutual fund", "mf ", "fii", "accumulation"))
+    risk_off = (regime_stance or "NEUTRAL").upper() == "RISK_OFF"
+
+    if primary_key == "backup_value":
+        order = ["quality_growth", "smart_money", "momentum_breakout"]
+    elif primary_key == "momentum_breakout":
+        order = ["smart_money", "quality_growth", "backup_value"]
+    elif primary_key == "smart_money":
+        order = ["quality_growth", "backup_value"] if risk_off else ["momentum_breakout", "quality_growth", "backup_value"]
+    elif wants_swing and not risk_off:
+        order = ["momentum_breakout", "smart_money", "backup_value"]
+    elif wants_smart:
+        order = ["smart_money", "backup_value", "momentum_breakout"]
+    else:
+        order = ["backup_value", "smart_money", "momentum_breakout", "quality_growth"]
+
+    for key in order:
+        if key in candidates:
+            return key
+    return candidates[0]
+
+
+def choose_stock_sections(screener_key: str, snap: dict[str, Any]) -> tuple[str, str]:
+    """Pick the 2 highest-signal Trendlyne section tabs for a finalist (0 extra page loads)."""
+    swing_sig = str(snap.get("swing_signal") or "").upper()
+    vol_ratio = snap.get("vol_ratio_20d")
+    high_vol = isinstance(vol_ratio, (int, float)) and float(vol_ratio) >= 1.5
+
+    if swing_sig == "FALLING_KNIFE":
+        return ("shareholding", "deals")
+    if screener_key == "smart_money":
+        return ("monthly_mf", "shareholding")
+    if screener_key == "momentum_breakout":
+        return ("deals", "research_reports") if high_vol else ("buy_sell_zone", "research_reports")
+    if screener_key == "backup_value":
+        return ("buy_sell_zone", "research_reports")
+    return ("buy_sell_zone", "shareholding")
+
+
+def _extract_screener_rotation_hint(available: list[str], cache_store: TTLCache | None = None) -> tuple[str, str]:
+    """Return (last_primary, rotation_suggestion) so Auto mode rotates across saved screeners."""
+    last = ""
+    if cache_store is not None:
+        val = cache_store.get("meta:last_primary_screener")
+        if isinstance(val, str):
+            last = val
+    order = [k for k in ("quality_growth", "smart_money", "momentum_breakout", "backup_value") if k in available]
+    if not order:
+        order = list(available)
+    if last and last in order and len(order) > 1:
+        nxt = order[(order.index(last) + 1) % len(order)]
+        return last, nxt
+    return last, (order[0] if order else "")
+
+
 def _get_commander_chain():
     gemini = _build_gemini_model()
     groq = _build_groq_model()
@@ -681,13 +754,20 @@ def build_graph(
             if open_radar
             else ""
         )
+        c_rot = cache_store if cache_store is not None else (TTLCache() if screener_fn is None else None)
+        last_scr, rot_hint = _extract_screener_rotation_hint(available, c_rot)
+        rot_txt = (
+            f"\nRotation Hint: Last primary screener was '{last_scr}'. Prefer '{rot_hint}' when goal allows for broader coverage."
+            if last_scr and rot_hint and rot_hint != last_scr
+            else ""
+        )
         human_msg = HumanMessage(
             content=(
                 f"Goal: {state['user_goal']}\n"
                 f"Market Regime: {json.dumps(regime)}\n"
-                f"Playbook Rules:\n{rules_txt}{radar_txt}\n"
+                f"Playbook Rules:\n{rules_txt}{radar_txt}{rot_txt}\n"
                 f"Default filters: {json.dumps(base_filters)}\n"
-                f"Page budget remaining: {int(state.get('max_page_loads', 12)) - int(state.get('page_loads_used', 0))}"
+                f"Page budget remaining: {int(state.get('max_page_loads', 18)) - int(state.get('page_loads_used', 0))}"
             )
         )
         try:
@@ -929,27 +1009,44 @@ def build_graph(
             except Exception as exc:
                 logs.append(f"[filings] Skipped enrichment ({type(exc).__name__})")
 
-            # Enrich top 1-2 finalists with cached Trendlyne shareholding + buy_sell_zone (strictly within page budget)
+            # Remember primary screener for next-day rotation when running Auto
+            if int(state.get("attempt", 1)) == 1 and (cache_store is not None or screener_fn is None):
+                try:
+                    c_store_rot = cache_store if cache_store is not None else TTLCache()
+                    c_store_rot.set("meta:last_primary_screener", key, ttl_sec=7 * 24 * 3600)
+                except Exception:
+                    pass
+
+            # Enrich top 1-2 finalists with signal-driven Trendlyne section tabs (strictly within page budget)
             # On Attempt 1 reserve headroom for a potential Pass 2 screener + snapshots.
             sec_budget_cap = max_pages - 4 if int(state.get("attempt", 1)) == 1 else max_pages
             try:
                 c_store = cache_store if cache_store is not None else TTLCache()
                 sec_enriched = 0
+                cur_scr_key = str(state.get("selected_screener") or "quality_growth")
                 for idx, snap in enumerate(snapshots[:2]):
                     eq_url = str(snap.get("url") or "")
                     if "/equity/" not in eq_url:
                         continue
-                    for sec in ("buy_sell_zone", "shareholding"):
+                    chosen_secs = choose_stock_sections(cur_scr_key, snap)
+                    for sec in chosen_secs:
                         if pages_used >= sec_budget_cap:
                             break
                         sec_data = stock_section.fetch_stock_section(eq_url, sec, cache=c_store)
                         if not sec_data.get("cache_hit"):
                             pages_used += 1
                         if sec_data.get("status") == "ok":
+                            summary_txt = str(sec_data.get("summary") or "")
                             if sec == "buy_sell_zone":
-                                snap["valuation_zone"] = sec_data.get("summary", "")[:180]
+                                snap["valuation_zone"] = summary_txt[:180]
                             elif sec == "shareholding":
-                                snap["ownership_trend"] = sec_data.get("summary", "")[:240]
+                                snap["ownership_trend"] = summary_txt[:240]
+                            elif sec == "monthly_mf":
+                                snap["mf_monthly_note"] = summary_txt[:240]
+                            elif sec == "research_reports":
+                                snap["broker_targets"] = summary_txt[:240]
+                            elif sec == "deals":
+                                snap["bulk_deals_note"] = summary_txt[:240]
                             snapshots[idx] = tools._cap_snapshot_dict(
                                 snap, max_chars=int(config.LIMITS["max_snapshot_chars"])
                             )
@@ -957,7 +1054,7 @@ def build_graph(
                                 sources.append(sec)
                             sec_enriched += 1
                 if sec_enriched:
-                    logs.append(f"[stock_section] Enriched top finalists ({sec_enriched} section read(s))")
+                    logs.append(f"[stock_section] Enriched top finalists ({sec_enriched} dynamic section read(s))")
             except tools.AuthRequiredError as exc:
                 logs.append(f"[AUTH_PAUSED] Stopped during stock_section: {exc}")
                 return {"deep_snapshots": snapshots, "auth_paused": True, "execution_logs": logs, "page_loads_used": pages_used}
@@ -1238,26 +1335,27 @@ def build_graph(
             if int(e.get("conviction_score", 0)) >= min_score
             and e.get("recommended_action") in ("ADD_TO_WATCHLIST", "PRIORITY_WATCHLIST")
         )
-        current_url = config.SCREENERS.get(state.get("selected_screener", ""), "")
-        backup_url = config.SCREENERS.get("backup_value", "")
-        has_distinct_backup = (
-            "backup_value" in config.SCREENERS
-            and state.get("selected_screener") != "backup_value"
-            and bool(backup_url)
-            and "REPLACE_WITH_" not in backup_url
-            and backup_url != current_url
+        next_scr = choose_pass2_screener(
+            str(state.get("selected_screener") or ""),
+            user_goal=str(state.get("user_goal") or ""),
+            regime_stance=str((state.get("market_regime") or {}).get("stance", "NEUTRAL")),
         )
-        if state.get("attempt", 1) == 1 and high_conviction < min_opps and has_distinct_backup:
+        if state.get("attempt", 1) == 1 and high_conviction < min_opps and next_scr is not None:
             return "prepare_retry"
         return "executor"
 
     def prepare_retry_node(state: ResearchState) -> dict[str, Any]:
         logs = list(state.get("execution_logs", []))
         min_opps = int(config.LIMITS["min_opportunities_before_retry"])
-        logs.append(f"[router] Pass 1 yielded < {min_opps} high-conviction ideas; retrying Pass 2 with 'backup_value'.")
+        next_scr = choose_pass2_screener(
+            str(state.get("selected_screener") or ""),
+            user_goal=str(state.get("user_goal") or ""),
+            regime_stance=str((state.get("market_regime") or {}).get("stance", "NEUTRAL")),
+        ) or "backup_value"
+        logs.append(f"[router] Pass 1 yielded < {min_opps} high-conviction ideas; retrying Pass 2 with '{next_scr}'.")
         return {
             "attempt": 2,
-            "selected_screener": "backup_value",
+            "selected_screener": next_scr,
             "needs_retry": True,
             "execution_logs": logs,
         }
