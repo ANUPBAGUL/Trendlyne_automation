@@ -94,7 +94,7 @@ SCREENER_PROFILES: dict[str, dict[str, object]] = {
         "regime_fit": ("RISK_OFF", "NEUTRAL"),
         "breakout_risk": False,
         "preset": "value",
-        "summary": "Generic undervalued screen (10 rows/page cap)",
+        "summary": "Generic undervalued screen (25 rows/page)",
     },
     "momentum_breakout": {
         "track": "swing",

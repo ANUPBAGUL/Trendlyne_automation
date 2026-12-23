@@ -222,6 +222,8 @@ def _extract_ticker_from_row(row: dict[str, Any]) -> str:
             continue
         s = str(val).strip()
         if s and s.lower() not in ("nan", "none", "-", "--"):
+            if re.fullmatch(r"\d+\.0+", s):
+                s = s.split(".", 1)[0]
             return s.upper()
     return ""
 

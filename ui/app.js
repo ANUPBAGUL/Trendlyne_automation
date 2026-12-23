@@ -527,12 +527,15 @@ async function renderDossierView(ticker) {
   actions.appendChild(input);
   actions.appendChild(goBtn);
 
-  const preferred = ["HINDZINC", "ICICIBANK", "LUMAXTECH", "INFY", "CHENNPETRO", "PHOENIXLTD"];
-  const pickDefault = preferred.find((t) => state.tickers.includes(t)) || state.tickers.find((t) => !/^\d+$/.test(t)) || state.tickers[0] || "INFY";
+  const pickDefault = state.tickers.find((t) => !/^\d+$/.test(t)) || state.tickers[0] || "";
   const sym = (ticker || state.activeTicker || pickDefault).toUpperCase();
   state.activeTicker = sym;
   input.value = sym;
-  await loadDossier(sym);
+  if (sym) {
+    await loadDossier(sym);
+  } else {
+    host.appendChild(el("div", { class: "empty", text: "No researched tickers yet. Run a scan first." }));
+  }
 }
 
 async function loadDossier(sym) {
@@ -667,9 +670,14 @@ async function renderLabView() {
   if (!state.screenersCfg) state.screenersCfg = await api("/api/config/screeners");
 
   const goalInp = el("input", { type: "text", style: "width:100%;", value: "Find strong long-term compounders and swing breakouts for next month" });
+  const profiles = state.screenersCfg.profiles || {};
   const scrSel = el("select", { style: "width:100%;" }, [
-    el("option", { value: "", text: "Auto (Commander decides from regime)" }),
-    ...Object.keys(state.screenersCfg.screeners || {}).map((k) => el("option", { value: k, text: k })),
+    el("option", { value: "", text: "Auto (Commander decides from regime & mood)" }),
+    ...Object.keys(state.screenersCfg.screeners || {}).map((k) => {
+      const p = profiles[k] || {};
+      const fit = Array.isArray(p.regime_fit) ? ` [${p.regime_fit.join("/")}]` : "";
+      return el("option", { value: k, text: `${k}${fit}` });
+    }),
   ]);
   const dryChk = el("input", { type: "checkbox", checked: "checked", id: "lab-dry" });
   const repChk = el("input", { type: "checkbox", checked: "checked", id: "lab-rep" });
@@ -729,7 +737,7 @@ async function renderLabView() {
   });
 
   // Single-ticker read-only sandbox
-  const pTicker = el("input", { type: "text", value: "INFY", style: "width:120px;" });
+  const pTicker = el("input", { type: "text", placeholder: "Ticker (e.g. INFY)", style: "width:140px;" });
   const pMode = el("select", {}, ["filings", "upstox", "snapshot", "buy_sell_zone", "shareholding"].map((m) => el("option", { value: m, text: m })));
   const pOut = el("pre", { class: "drawer-pre", style: "max-height:220px;background:var(--bg-soft);border-radius:9px;margin-top:10px;", text: "Probe result appears here." });
   const pBtn = el("button", {

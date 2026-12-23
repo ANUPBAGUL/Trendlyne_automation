@@ -412,6 +412,7 @@ def api_health():
 def api_config_screeners():
     return {
         "screeners": config.SCREENERS,
+        "profiles": getattr(config, "SCREENER_PROFILES", {}),
         "watchlists": config.WATCHLISTS,
         "default_max_page_loads": int(config.LIMITS.get("max_page_loads", 18)),
         "filters": config.FILTERS,

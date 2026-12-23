@@ -361,8 +361,19 @@ def check_red_flags(bundle: dict[str, Any]) -> list[dict[str, str]]:
         )
 
     # YoY-first earnings & revenue checks (avoids false alarms on Indian seasonal QoQ swings)
-    rev_yoy = _to_float(metrics.get("Revenue YoY Growth %") or financials.get("revenue_yoy_pct"))
-    np_yoy = _to_float(metrics.get("Net Profit YoY Growth %") or financials.get("pat_yoy_pct"))
+    rev_yoy = _to_float(
+        metrics.get("Revenue YoY Growth %")
+        or metrics.get("Revenue Growth Annual YoY %")
+        or metrics.get("Rev YoY Gr Qtr%")
+        or financials.get("revenue_yoy_pct")
+    )
+    np_yoy = _to_float(
+        metrics.get("Net Profit YoY Growth %")
+        or metrics.get("Net Profit Annual YoY Growth %")
+        or metrics.get("PAT YoY Gr Qtr%")
+        or metrics.get("Net Profit Qtr Growth YoY %")
+        or financials.get("pat_yoy_pct")
+    )
     rev_qoq = _to_float(metrics.get("Revenue QoQ Growth %"))
     np_qoq = _to_float(metrics.get("Net Profit QoQ Growth %"))
 
@@ -443,7 +454,12 @@ def check_red_flags(bundle: dict[str, Any]) -> list[dict[str, str]]:
                     "detail": f"CFO ({cfo:.1f}) is <70% of PAT ({pat:.1f}).",
                 }
             )
-        de = _to_float(financials.get("debt_to_equity") or metrics.get("Debt to Equity"))
+        de = _to_float(
+            financials.get("debt_to_equity")
+            or metrics.get("Debt to Equity")
+            or metrics.get("Debt/Equity")
+            or metrics.get("Total Debt to Total Equity Annual")
+        )
         if de is not None and de >= 1.5:
             flags.append(
                 {
@@ -476,8 +492,12 @@ def check_red_flags(bundle: dict[str, Any]) -> list[dict[str, str]]:
             }
         )
 
-    # Shareholding & institutional exit checks
-    pledge = _to_float(shareholding.get("promoter_pledge_pct"))
+    # Shareholding & institutional exit checks (also falls back to real Trendlyne CSV pledge column)
+    pledge = _to_float(
+        shareholding.get("promoter_pledge_pct")
+        or metrics.get("Prom Pledge Qtr%")
+        or metrics.get("Promoter holding pledge percentage % Qtr")
+    )
     pledge_delta = _to_float(shareholding.get("promoter_pledge_qoq_change"))
     if pledge is not None and pledge >= 25.0:
         flags.append(
