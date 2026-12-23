@@ -82,6 +82,11 @@ Cap deep-dive visits at **3–5 stocks per run** and strictly enforce **`<= 2,50
 | `stock_section(url, "research_reports")` | `/research-reports/stock/<id>/<T>/<slug>/` | `24h` | Live-verified (`INFY`, broker targets/recos) |
 | `stock_section(url, "corporate_actions")` | `/equity/corporate-actions/<T>/<id>/<slug>/` | `7d` | Live-verified (`INFY`, bonus/split/dividend) |
 | `superstars_feed()` | `/portfolio/superstar-shareholders/index/` | `7d` | Live-verified (12 active moves) |
+| `market_events()` (`market_insights`) | `/market-insights/` | `2h` | Live-verified (25 items, filters `Forecaster` hype) |
+| `market_events()` (`rapid_results`) | `/rapid-results/all/` | `4h` | Live-verified (15 quarterly YoY/QoQ cards) |
+| `market_events()` (`conference_calls`) | `/conference-calls/` | `6h` | Live-verified (12 unlocked transcript/PDF cards) |
+| `market_events()` (`corp_announcements`) | `/my-trendlyne/corporate-announcements/` | `4h` | Live-verified (12 watchlist filing cards) |
+| `market_events()` (`recommended`) | `/my-trendlyne/recommended/` | `4h` | Live-verified (2 editorial blog cards) |
 
 ### Live Custom Screener Creator Notes (`create-screener/1/`, Verified 2026-12-23)
 - **DOM**: `#manual-mode`, `textarea.editor`, `#parameter-search-field`, `button.run-query-btn` (`PREVIEW RESULTS`), `button.tl-btn-green` (`SAVE SCREENER`).

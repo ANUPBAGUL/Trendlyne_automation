@@ -29,6 +29,7 @@ from pydantic import BaseModel, Field
 
 import config
 import tools
+from tl_tools.approved import market_events
 from tl_tools.approved import market_pulse as mp_tool
 from tl_tools.approved import nse_announcements
 from tl_tools.approved import stock_section
@@ -40,6 +41,7 @@ from tl_tools.core.rules import (
     check_red_flags,
     classify_quality_and_timing,
     compute_market_regime,
+    compute_news_reaction_flag,
     rank_candidates,
     scan_diff,
 )
@@ -59,6 +61,7 @@ class ResearchState(TypedDict, total=False):
     skipped_filters: list[str]
     market_pulse: dict[str, Any]
     market_regime: dict[str, Any]
+    market_events: dict[str, Any]
     filtered_candidates: list[dict[str, Any]]
     scan_diff_summary: dict[str, Any]
     deep_snapshots: list[dict[str, Any]]
@@ -505,6 +508,8 @@ def format_markdown_report(state: ResearchState, execution_logs: list[str] | Non
                 lines.append(f"- **Red-Team Risk**: {item['biggest_risk']}")
             if item.get("revisit_trigger"):
                 lines.append(f"- **Revisit Trigger**: {item['revisit_trigger']}")
+            if item.get("news_reaction_code") and item.get("news_reaction_code") not in ("NO_CATALYST", "NEUTRAL_REACTION"):
+                lines.append(f"- **Priced-In Check**: `{item['news_reaction_code']}` — {item.get('news_reaction_detail', '')}")
             lines.append("")
 
     if ver_results:
@@ -643,9 +648,38 @@ def build_graph(
 
             regime = compute_market_regime(pulse if (pulse.get("status") == "ok" or pulse.get("nifty_trend")) else None)
             logs.append(f"[regime] {regime['stance']} (score={regime['score']})")
+
+            # Opportunistically load cached market_insights & rapid_results (2 pages, 2-4h TTL)
+            events_bundle: dict[str, Any] = {}
+            if screener_fn is None:
+                c_store_ev = cache_store if cache_store is not None else TTLCache()
+                ev_budget_ok = pages_used + 2 <= max_pages
+                for ev_key, ev_fn in (
+                    ("market_insights", market_events.fetch_market_insights),
+                    ("rapid_results", market_events.fetch_rapid_results),
+                ):
+                    try:
+                        # Prefer cache hit even if tight on page budget
+                        ev_data = ev_fn(cache=c_store_ev) if ev_budget_ok else None
+                        if ev_data is not None:
+                            events_bundle[ev_key] = ev_data
+                            if not ev_data.get("cache_hit") and ev_data.get("status") in ("ok", "empty"):
+                                pages_used += 1
+                    except tools.AuthRequiredError:
+                        raise
+                    except Exception as exc:
+                        logs.append(f"[market_events] {ev_key} skipped ({type(exc).__name__})")
+                if events_bundle:
+                    if "market_events" not in sources:
+                        sources.append("market_events")
+                    mi_n = (events_bundle.get("market_insights") or {}).get("item_count", 0)
+                    rr_n = (events_bundle.get("rapid_results") or {}).get("item_count", 0)
+                    logs.append(f"[market_events] Loaded insights={mi_n}, rapid_results={rr_n}")
+
             return {
                 "market_pulse": pulse,
                 "market_regime": regime,
+                "market_events": events_bundle,
                 "page_loads_used": pages_used,
                 "max_page_loads": max_pages,
                 "executed_sources": sources,
@@ -968,6 +1002,14 @@ def build_graph(
                             snap["rs_vs_nifty_1m"] = tech["rs_vs_nifty_1m"]
                             snap["rs_vs_nifty_3m"] = tech["rs_vs_nifty_3m"]
                             snap["vol_ratio_20d"] = tech["vol_ratio_20d"]
+                            snap["upstox_tech"] = {
+                                "ret_1w_pct": tech.get("ret_1w_pct"),
+                                "ret_1m_pct": tech.get("ret_1m_pct"),
+                                "pct_vs_dma50": tech.get("pct_vs_dma50"),
+                                "pct_vs_dma200": tech.get("pct_vs_dma200"),
+                                "rsi_14": tech.get("rsi_14"),
+                                "vol_ratio_20d": tech.get("vol_ratio_20d"),
+                            }
                             snapshots[idx] = tools._cap_snapshot_dict(snap, max_chars=int(config.LIMITS["max_snapshot_chars"]))
                             upstox_enriched += 1
                     if upstox_enriched:
@@ -1008,6 +1050,31 @@ def build_graph(
                     logs.append(f"[filings] Enriched {filings_enriched} finalist(s) with BSE/NSE announcements")
             except Exception as exc:
                 logs.append(f"[filings] Skipped enrichment ({type(exc).__name__})")
+
+            # Zero-token event matching + priced-in / market-reaction check
+            events_bundle = state.get("market_events") or {}
+            reaction_hits = 0
+            for idx, snap in enumerate(snapshots):
+                t = str(snap.get("ticker", "")).strip().upper()
+                s_name = str(snap.get("stock_name") or "").strip() or None
+                matched_ev = market_events.match_events_for_stock(t, s_name, events_bundle, max_matches=3)
+                if matched_ev["matched_count"] > 0:
+                    snap["matched_events"] = matched_ev
+                reaction = compute_news_reaction_flag(
+                    snap.get("upstox_tech"),
+                    catalyst_polarity=matched_ev["catalyst_polarity"],
+                    filings_risk=bool(snap.get("red_flag_filings")),
+                )
+                if reaction["code"] != "NO_CATALYST":
+                    snap["news_reaction"] = reaction
+                    reaction_hits += 1
+                    snapshots[idx] = tools._cap_snapshot_dict(
+                        snap, max_chars=int(config.LIMITS["max_snapshot_chars"])
+                    )
+            if reaction_hits:
+                if "market_events" not in sources:
+                    sources.append("market_events")
+                logs.append(f"[priced_in] Evaluated news-vs-price reaction on {reaction_hits} finalist(s)")
 
             # Remember primary screener for next-day rotation when running Auto
             if int(state.get("attempt", 1)) == 1 and (cache_store is not None or screener_fn is None):
@@ -1192,6 +1259,10 @@ def build_graph(
                 item["is_bfsi"] = cls.get("is_bfsi", False)
                 if not item.get("track"):
                     item["track"] = cls.get("track", "long_term")
+            nr = ((evidence_by_ticker.get(t) or {}).get("snapshot") or {}).get("news_reaction") or {}
+            if nr.get("code"):
+                item["news_reaction_code"] = nr["code"]
+                item["news_reaction_detail"] = nr.get("detail", "")
 
         return {
             "raw_evaluations": raw_evals,

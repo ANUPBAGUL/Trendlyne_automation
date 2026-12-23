@@ -206,6 +206,16 @@ def verify_evaluation(
         if capped_target is None:
             capped_target = "TRACK_WAIT_FOR_ENTRY" if is_v3_label else "ALERT_ONLY"
 
+    if "ALREADY_PRICED_IN" in flag_codes:
+        gate_reasons.append("already_priced_in")
+        if capped_target is None:
+            capped_target = "TRACK_WAIT_FOR_ENTRY" if is_v3_label else "ALERT_ONLY"
+
+    if "SELL_THE_NEWS_RISK" in flag_codes:
+        gate_reasons.append("sell_the_news_risk")
+        if capped_target is None:
+            capped_target = "TRACK_WAIT_FOR_ENTRY" if is_v3_label else "ALERT_ONLY"
+
     action_downgraded = False
     if orig_action in _ACTIONABLE_LABELS:
         if score < min_conviction_for_action:

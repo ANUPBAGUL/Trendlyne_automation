@@ -514,6 +514,27 @@ def check_red_flags(bundle: dict[str, Any]) -> list[dict[str, str]]:
                 }
             )
 
+    # Priced-in / market-reaction guard (uses Upstox V3 technicals + matched events / risk filings)
+    upstox_tech = snapshot.get("upstox_tech")
+    matched_ev = snapshot.get("matched_events") or {}
+    catalyst_pol = str(matched_ev.get("catalyst_polarity") or "none")
+    has_risk_filing = bool(snapshot.get("red_flag_filings"))
+    if upstox_tech or catalyst_pol != "none" or has_risk_filing:
+        reaction = snapshot.get("news_reaction") or compute_news_reaction_flag(
+            upstox_tech,
+            catalyst_polarity=catalyst_pol,
+            filings_risk=has_risk_filing,
+        )
+        r_code = str(reaction.get("code") or "")
+        if r_code in ("ALREADY_PRICED_IN", "SELL_THE_NEWS_RISK", "UNPRICED_BAD_NEWS"):
+            flags.append(
+                {
+                    "code": r_code,
+                    "severity": str(reaction.get("severity") or "warning"),
+                    "detail": str(reaction.get("detail") or r_code),
+                }
+            )
+
     return flags
 
 
@@ -543,7 +564,13 @@ def classify_quality_and_timing(
     # Entry timing READY / WAIT / FALLING_KNIFE
     if "FALLING_KNIFE" in codes:
         entry_timing = "FALLING_KNIFE"
-    elif "OVERBOUGHT_RSI" in codes or "BEARISH_MOMENTUM" in codes or mom < 45.0:
+    elif (
+        "OVERBOUGHT_RSI" in codes
+        or "BEARISH_MOMENTUM" in codes
+        or "ALREADY_PRICED_IN" in codes
+        or "SELL_THE_NEWS_RISK" in codes
+        or mom < 45.0
+    ):
         entry_timing = "WAIT"
     else:
         entry_timing = "READY"
@@ -563,4 +590,95 @@ def classify_quality_and_timing(
         "quality_grade": quality_grade,
         "entry_timing": entry_timing,
         "track": track,
+    }
+
+
+def compute_news_reaction_flag(
+    technicals: dict[str, Any] | None,
+    *,
+    catalyst_polarity: str = "none",
+    filings_risk: bool = False,
+) -> dict[str, Any]:
+    """Zero-token priced-in / market-reaction check comparing news polarity vs price action.
+
+    Uses read-only Upstox V3 technicals (ret_1w_pct, pct_vs_dma50, pct_vs_dma200, rsi_14, vol_ratio_20d)
+    to avoid chasing spikes or catching 'sell-the-news' distribution after catalysts.
+    """
+    pol = (catalyst_polarity or "none").strip().lower()
+    has_positive = pol == "positive"
+    has_negative = pol == "negative" or bool(filings_risk)
+
+    if not has_positive and not has_negative:
+        return {"code": "NO_CATALYST", "severity": "none", "detail": "No matched event catalyst or risk filing."}
+
+    tech = technicals or {}
+    ret_1w = _to_float(tech.get("ret_1w_pct"))
+    pct_50 = _to_float(tech.get("pct_vs_dma50"))
+    pct_200 = _to_float(tech.get("pct_vs_dma200"))
+    rsi = _to_float(tech.get("rsi_14"))
+    vol_ratio = _to_float(tech.get("vol_ratio_20d"))
+
+    if ret_1w is None and pct_50 is None and rsi is None:
+        return {
+            "code": "REACTION_UNVERIFIED",
+            "severity": "info",
+            "detail": f"Catalyst polarity={pol}, but Upstox price-reaction metrics are missing.",
+        }
+
+    if has_positive:
+        # Distribution into good news: negative 1W return on heavy volume
+        if ret_1w is not None and ret_1w <= -3.0 and vol_ratio is not None and vol_ratio >= 1.5:
+            return {
+                "code": "SELL_THE_NEWS_RISK",
+                "severity": "warning",
+                "detail": (
+                    f"Positive catalyst met selling ({ret_1w:+.1f}% 1W on {vol_ratio:.2f}x vol); "
+                    "possible sell-the-news distribution."
+                ),
+            }
+        # Already extended after rally -> avoid chasing
+        extended_reasons: list[str] = []
+        if ret_1w is not None and ret_1w >= 10.0:
+            extended_reasons.append(f"1W {ret_1w:+.1f}%")
+        if pct_50 is not None and pct_50 >= 15.0:
+            extended_reasons.append(f"+{pct_50:.1f}% vs 50DMA")
+        if rsi is not None and rsi >= 72.0:
+            extended_reasons.append(f"RSI {rsi:.1f}")
+        if extended_reasons:
+            return {
+                "code": "ALREADY_PRICED_IN",
+                "severity": "warning",
+                "detail": f"Positive news likely priced in ({', '.join(extended_reasons)}); do not chase.",
+            }
+        # Constructive early PEAD / drift zone
+        if (
+            (ret_1w is None or -3.0 <= ret_1w <= 7.0)
+            and (pct_200 is None or pct_200 > -2.0)
+            and (rsi is None or 45.0 <= rsi <= 68.0)
+        ):
+            bits = []
+            if ret_1w is not None:
+                bits.append(f"1W {ret_1w:+.1f}%")
+            if rsi is not None:
+                bits.append(f"RSI {rsi:.1f}")
+            return {
+                "code": "FRESH_CATALYST_SETUP",
+                "severity": "info",
+                "detail": f"Fresh positive catalyst without spike ({', '.join(bits) or 'contained price action'}).",
+            }
+
+    if has_negative and pct_50 is not None and pct_50 > 0.0:
+        return {
+            "code": "UNPRICED_BAD_NEWS",
+            "severity": "warning",
+            "detail": (
+                f"Negative event/risk filing while price is still +{pct_50:.1f}% above 50DMA; "
+                "downside may not be priced in."
+            ),
+        }
+
+    return {
+        "code": "NEUTRAL_REACTION",
+        "severity": "none",
+        "detail": f"Event polarity={pol} with contained price reaction.",
     }

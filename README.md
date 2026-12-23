@@ -63,6 +63,7 @@ A **₹0**, local-first multi-agent system on **Windows 10/11** that autonomousl
     - `market_pulse.py` — live-verified on `/markets-today-loggedin/`.
     - `upstox_data.py` — live-verified read-only Upstox V3 daily candles, DMA/RSI/MACD/RS, Radar triggers.
     - `nse_announcements.py` — live-verified finalist-only BSE/NSE corporate announcements & concall/risk alerts (`6h` TTL cache).
+    - `market_events.py` — live-verified `market_insights` (`2h`, filters hype), `rapid_results` (`4h`), `conference_calls` (`6h`), `corp_announcements` (`4h`), and `recommended` (`4h`) feeds paired with zero-token `compute_news_reaction_flag(...)` priced-in/sell-the-news verifier gates.
     - `stock_section.py` — live-verified 7 finalist Trendlyne section readers: `shareholding` (`24h`), `monthly_mf` (`24h`, filters arbitrage noise), `financials` (`7d`), `deals` (`12h`, skips intraday flips), `buy_sell_zone` (`24h`), `research_reports` (`24h`), `corporate_actions` (`7d`).
     - `superstars_feed.py` — live-verified Superstar shareholders recent buys/sells discovery feed (`7d` cache, read by `platform_scout.py`).
   - **Catalog-Validated Screener Factory & Staged Tools**:
