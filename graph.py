@@ -31,6 +31,7 @@ import config
 import tools
 from tl_tools.approved import market_pulse as mp_tool
 from tl_tools.approved import nse_announcements
+from tl_tools.approved import stock_section
 from tl_tools.approved import upstox_data
 from tl_tools.core.cache import TTLCache
 from tl_tools.core.journal import ResearchJournal
@@ -905,6 +906,39 @@ def build_graph(
                     logs.append(f"[filings] Enriched {filings_enriched} finalist(s) with BSE/NSE announcements")
             except Exception as exc:
                 logs.append(f"[filings] Skipped enrichment ({type(exc).__name__})")
+
+            # Enrich top 1-2 finalists with cached Trendlyne shareholding + buy_sell_zone (strictly within page budget)
+            try:
+                c_store = cache_store if cache_store is not None else TTLCache()
+                sec_enriched = 0
+                for idx, snap in enumerate(snapshots[:2]):
+                    eq_url = str(snap.get("url") or "")
+                    if "/equity/" not in eq_url:
+                        continue
+                    for sec in ("buy_sell_zone", "shareholding"):
+                        if pages_used >= max_pages:
+                            break
+                        sec_data = stock_section.fetch_stock_section(eq_url, sec, cache=c_store)
+                        if not sec_data.get("cache_hit"):
+                            pages_used += 1
+                        if sec_data.get("status") == "ok":
+                            if sec == "buy_sell_zone":
+                                snap["valuation_zone"] = sec_data.get("summary", "")[:180]
+                            elif sec == "shareholding":
+                                snap["ownership_trend"] = sec_data.get("summary", "")[:240]
+                            snapshots[idx] = tools._cap_snapshot_dict(
+                                snap, max_chars=int(config.LIMITS["max_snapshot_chars"])
+                            )
+                            if sec not in sources:
+                                sources.append(sec)
+                            sec_enriched += 1
+                if sec_enriched:
+                    logs.append(f"[stock_section] Enriched top finalists ({sec_enriched} section read(s))")
+            except tools.AuthRequiredError as exc:
+                logs.append(f"[AUTH_PAUSED] Stopped during stock_section: {exc}")
+                return {"deep_snapshots": snapshots, "auth_paused": True, "execution_logs": logs, "page_loads_used": pages_used}
+            except Exception as exc:
+                logs.append(f"[stock_section] Skipped enrichment ({type(exc).__name__})")
         else:
             for ticker, _stock_name in targets:
                 try:

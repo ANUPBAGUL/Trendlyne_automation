@@ -10,7 +10,9 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import sys
+from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
@@ -20,6 +22,7 @@ from tl_tools.approved.upstox_data import NIFTY50_KEY, fetch_daily_candles, reso
 from tl_tools.core.journal import ResearchJournal
 
 DEFAULT_HORIZONS = (30, 90, 180, 365)
+DEFAULT_REVIEWS_JSON = config.DATA_DIR / "journal_reviews.json"
 
 
 def _close_on_or_after(candles: list[dict[str, Any]], target_date: str) -> float | None:
@@ -123,6 +126,39 @@ def render_review_markdown(rows: list[dict[str, Any]], token_status: str) -> str
     return "\n".join(lines) + "\n"
 
 
+def summarize_reviews_by_track(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate realized excess returns vs NIFTY 50 per track for Platform Scout feedback."""
+    buckets: dict[str, list[float]] = defaultdict(list)
+    for r in rows or []:
+        ex = r.get("excess_ret_pct")
+        if ex is None:
+            continue
+        track = str(r.get("track") or "unknown").strip().lower()
+        buckets[track].append(float(ex))
+
+    by_track: dict[str, dict[str, Any]] = {}
+    for tr, vals in sorted(buckets.items()):
+        by_track[tr] = {
+            "count": len(vals),
+            "avg_excess_pct": round(sum(vals) / len(vals), 2),
+            "win_rate_pct": round((sum(1 for v in vals if v > 0) / len(vals)) * 100.0, 1),
+        }
+    return {
+        "updated_at": datetime.now().isoformat(timespec="seconds"),
+        "total_rows": len(rows or []),
+        "scored_rows": sum(len(v) for v in buckets.values()),
+        "by_track": by_track,
+    }
+
+
+def save_reviews_summary(rows: list[dict[str, Any]], out_path: Path | None = None) -> Path:
+    fp = out_path or DEFAULT_REVIEWS_JSON
+    fp.parent.mkdir(parents=True, exist_ok=True)
+    summary = summarize_reviews_by_track(rows)
+    fp.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+    return fp
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Multi-horizon Research Journal reviewer (0 LLM tokens)")
     parser.add_argument("--horizons", nargs="+", type=int, default=list(DEFAULT_HORIZONS))
@@ -143,8 +179,10 @@ def main() -> int:
     md = render_review_markdown(all_rows, token_status=status)
     out_path = config.EXPORTS_DIR / f"journal_review_{datetime.now():%Y%m%d_%H%M%S}.md"
     out_path.write_text(md, encoding="utf-8")
+    json_path = save_reviews_summary(all_rows)
     print(md)
     print(f"[journal_review] Saved: {out_path}")
+    print(f"[journal_review] Summary JSON (for Scout): {json_path}")
     return 0
 
 

@@ -914,8 +914,15 @@ def main() -> int:
     parser.add_argument("--offline", action="store_true", help="Deterministic 0-token audit only (skip LLM)")
     parser.add_argument("--stage-top", type=int, default=0, help="Stage up to N fresh validated screener drafts")
     parser.add_argument("--dynamic", action="store_true", help="Synthesize 1 novel research-backed screener via LLM")
+    parser.add_argument("--refresh-superstars", action="store_true", help="Refresh 7d cached Superstar feed via Chrome CDP")
     parser.add_argument("--max-tier", default="Basic Plan", help="Max Trendlyne tier for param validation")
     args = parser.parse_args()
+
+    if args.refresh_superstars:
+        from tl_tools.approved.superstars_feed import get_superstars_feed
+        from tl_tools.core.cache import TTLCache
+        sup = get_superstars_feed(cache=TTLCache())
+        print(f"[platform_scout] Superstars feed: status={sup.get('status')} active={sup.get('active_count', 0)} cache_hit={sup.get('cache_hit')}")
 
     res = run_scout(
         offline=args.offline,

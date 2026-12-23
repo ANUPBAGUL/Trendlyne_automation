@@ -6,7 +6,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
-from journal_review import compute_review_rows, render_review_markdown
+from journal_review import compute_review_rows, render_review_markdown, save_reviews_summary, summarize_reviews_by_track
 from tl_tools.approved.upstox_data import (
     NIFTY50_KEY,
     check_radar_price_triggers,
@@ -140,3 +140,22 @@ def test_journal_review_computes_excess_return_vs_nifty():
     assert rows[0]["excess_ret_pct"] == 13.5
     md = render_review_markdown(rows, token_status="ok")
     assert "+13.50%" in md
+
+
+def test_save_reviews_summary_writes_by_track_feedback_json(tmp_path: Path):
+    import json
+
+    rows = [
+        {"track": "long_term", "excess_ret_pct": 10.0},
+        {"track": "long_term", "excess_ret_pct": -2.0},
+        {"track": "swing", "excess_ret_pct": 6.0},
+        {"track": "swing", "excess_ret_pct": None},
+    ]
+    summary = summarize_reviews_by_track(rows)
+    assert summary["scored_rows"] == 3
+    assert summary["by_track"]["long_term"] == {"count": 2, "avg_excess_pct": 4.0, "win_rate_pct": 50.0}
+    assert summary["by_track"]["swing"] == {"count": 1, "avg_excess_pct": 6.0, "win_rate_pct": 100.0}
+
+    out = save_reviews_summary(rows, out_path=tmp_path / "journal_reviews.json")
+    loaded = json.loads(out.read_text(encoding="utf-8"))
+    assert loaded["by_track"]["swing"]["avg_excess_pct"] == 6.0
