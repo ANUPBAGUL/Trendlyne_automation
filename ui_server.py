@@ -510,6 +510,48 @@ def api_stocks():
     return {"tickers": sorted(tickers)}
 
 
+def _lookup_csv_row(sym: str) -> tuple[dict[str, Any] | None, str, str]:
+    """Search exported CSVs newest-first for `sym` to retrieve latest row + ISIN."""
+    for csv_fp in sorted(config.EXPORTS_DIR.glob("*.csv"), reverse=True):
+        try:
+            df = pd.read_csv(csv_fp)
+            df.columns = [" ".join(str(c).split()) for c in df.columns]
+            code_col = "NSE Code" if "NSE Code" in df.columns else ("BSE Code" if "BSE Code" in df.columns else None)
+            if not code_col:
+                continue
+            hit = df[df[code_col].astype(str).str.replace(".0", "", regex=False).str.strip().str.upper() == sym]
+            if not hit.empty:
+                raw_d = hit.iloc[0].to_dict()
+                clean = {k: (None if pd.isna(v) else v) for k, v in raw_d.items()}
+                return clean, csv_fp.name, str(clean.get("ISIN") or "").strip()
+        except Exception:
+            continue
+    return None, "", ""
+
+
+def _summarize_node_update(node_name: str, out: dict[str, Any]) -> str:
+    """Build a concise human-readable SSE line for each LangGraph node update."""
+    if node_name == "market_pulse":
+        r = out.get("market_regime") or {}
+        return f"Regime: {r.get('stance', '?')} (score {r.get('score', '?')})"
+    if node_name == "commander":
+        return f"Plan -> {out.get('selected_screener', '?')} (preset={out.get('rank_preset', '?')})"
+    if node_name == "screener":
+        cands = out.get("filtered_candidates") or []
+        skipped = out.get("skipped_filters") or []
+        return f"{len(cands)} candidates" + (f" (skipped: {', '.join(skipped)})" if skipped else "")
+    if node_name == "researcher":
+        snaps = out.get("deep_snapshots") or []
+        return f"{len(snaps)} snapshots (budget {out.get('page_loads_used', '?')})"
+    if node_name == "analyst":
+        return f"Evaluated {len(out.get('raw_evaluations') or [])} stocks"
+    if node_name == "critic":
+        return f"Reviewed {len(out.get('critic_reviews') or [])} finalists; {len(out.get('proposed_actions') or [])} proposed"
+    if node_name == "prepare_retry":
+        return f"Opening Pass {out.get('attempt', 2)} -> {out.get('selected_screener', '?')}"
+    return "completed"
+
+
 @app.get("/api/stocks/{ticker}")
 def api_stock_dossier(ticker: str):
     sym = ticker.strip().upper()
@@ -535,26 +577,7 @@ def api_stock_dossier(ticker: str):
 
     filings = _read_cache_key(f"announcements:{sym}:45d")
 
-    # Find latest screener CSV row mentioning this ticker
-    csv_row: dict[str, Any] | None = None
-    csv_source = ""
-    isin = ""
-    for csv_fp in sorted(config.EXPORTS_DIR.glob("*.csv"), reverse=True)[:8]:
-        try:
-            df = pd.read_csv(csv_fp)
-            df.columns = [" ".join(str(c).split()) for c in df.columns]
-            code_col = "NSE Code" if "NSE Code" in df.columns else ("BSE Code" if "BSE Code" in df.columns else None)
-            if not code_col:
-                continue
-            hit = df[df[code_col].astype(str).str.replace(".0", "", regex=False).str.strip().str.upper() == sym]
-            if not hit.empty:
-                raw_d = hit.iloc[0].to_dict()
-                csv_row = {k: (None if pd.isna(v) else v) for k, v in raw_d.items()}
-                csv_source = csv_fp.name
-                isin = str(csv_row.get("ISIN") or "").strip()
-                break
-        except Exception:
-            continue
+    csv_row, csv_source, isin = _lookup_csv_row(sym)
 
     # Load cached Upstox daily candles for sparkline & technical summary
     candles: list[dict[str, Any]] = []
@@ -733,15 +756,19 @@ def api_start_run(req: StartRunRequest):
             for chunk in app_g.stream(init_state, config=cfg, stream_mode="updates"):
                 if isinstance(chunk, dict):
                     for node_name, node_out in chunk.items():
+                        if str(node_name).startswith("__"):
+                            continue
+                        out_dict = node_out if isinstance(node_out, dict) else {"value": node_out}
                         ev_queue.put({
                             "event": "node_update",
                             "thread_id": thread_id,
                             "node": node_name,
-                            "data": _safe_json(node_out if isinstance(node_out, dict) else {"value": node_out}),
+                            "summary": _summarize_node_update(node_name, out_dict),
+                            "data": _safe_json(out_dict),
                         })
             final_state = app_g.get_state(cfg)
             if req.report_only and "executor" in tuple(final_state.next or ()):
-                txt = graph.format_report(final_state.values, thread_id=thread_id)
+                txt = graph.format_markdown_report(final_state.values)
                 rep_msg = tools.send_summary_alert(txt, title="Trendlyne Research Digest (Pending Approval)", send_telegram=False)
                 ev_queue.put({"event": "report_saved", "thread_id": thread_id, "message": rep_msg})
             ev_queue.put({
@@ -802,7 +829,7 @@ def api_run_decision(thread_id: str, req: DecisionRequest):
         if req.decision == "decline":
             logs = list((st.values or {}).get("execution_logs") or [])
             logs.append("[executor] REVIEWED_DECLINED via UI — 0 watchlist mutations")
-            txt = graph.format_report(st.values or {}, thread_id=thread_id, execution_logs=logs)
+            txt = graph.format_markdown_report(st.values or {}, execution_logs=logs)
             rep_msg = tools.send_summary_alert(txt, title="Trendlyne Research Digest (REVIEWED_DECLINED)", send_telegram=False)
             logs.append(f"[executor] {rep_msg}")
             app_g.update_state(cfg, {"execution_logs": logs}, as_node="executor")
@@ -832,9 +859,10 @@ def api_sandbox_probe(req: SandboxProbeRequest):
     if req.mode == "filings":
         return _safe_json(nse_announcements.fetch_stock_announcements(sym, bse_code=req.bse_code, cache=cache))
     if req.mode == "upstox":
-        key = upstox_data.resolve_instrument_key(sym)
+        _, _, isin = _lookup_csv_row(sym)
+        key = upstox_data.resolve_instrument_key(sym, isin=isin or None)
         if not key:
-            return {"status": "unavailable", "message": f"No ISIN/instrument key cached for {sym}"}
+            return {"status": "unavailable", "message": f"No ISIN/instrument key cached for {sym} (scan a screener containing it first)"}
         candles, st = upstox_data.fetch_daily_candles(key, days=365, cache=cache)
         nifty, _ = upstox_data.fetch_daily_candles(upstox_data.NIFTY50_KEY, days=365, cache=cache)
         return _safe_json({"status": st, "technicals": upstox_data.compute_technicals_from_candles(candles, nifty) if candles else None})

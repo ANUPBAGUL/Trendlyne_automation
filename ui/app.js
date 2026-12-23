@@ -619,8 +619,8 @@ async function renderLabView() {
           return;
         }
         const line = msg.event === "node_update"
-          ? `[${msg.node}] completed`
-          : `[${msg.event}] ${msg.message || msg.error || ""}`;
+          ? ` ${msg.summary || "completed"}`
+          : ` ${msg.message || msg.error || ""}`;
         feed.appendChild(el("div", { class: "note-line" }, [
           el("strong", { text: msg.node || msg.event }),
           document.createTextNode(line),
@@ -812,6 +812,8 @@ async function renderCuriosityView() {
 // ---------------------------------------------------------------------------
 // 5. JOURNAL & EDGE VIEW
 // ---------------------------------------------------------------------------
+const journalFilters = { q: "", track: "all", timing: "all", decision: "all" };
+
 async function renderJournalView() {
   const host = document.getElementById("view-journal");
   const actions = document.getElementById("topbar-actions");
@@ -829,11 +831,16 @@ async function renderJournalView() {
   }));
 
   clear(host);
-  const data = await api("/api/journal");
+  const qs = new URLSearchParams();
+  if (journalFilters.q.trim()) qs.set("q", journalFilters.q.trim());
+  if (journalFilters.track !== "all") qs.set("track", journalFilters.track);
+  if (journalFilters.timing !== "all") qs.set("timing", journalFilters.timing);
+  if (journalFilters.decision !== "all") qs.set("decision", journalFilters.decision);
+  const data = await api(`/api/journal${qs.toString() ? "?" + qs.toString() : ""}`);
   const rev = data.reviews;
 
   host.appendChild(el("div", { class: "grid-3" }, [
-    makeStat("Total Journal Calls", String((data.entries || []).length), "Stored locally in data/journal.db"),
+    makeStat("Matching Journal Calls", String((data.entries || []).length), "Filtered from data/journal.db"),
     makeStat("Open Radar Triggers", String((data.open_radar || []).length), "Awaiting price/RSI/DMA trigger"),
     makeStat(
       "Matured Reviews vs NIFTY",
@@ -855,7 +862,32 @@ async function renderJournalView() {
     )));
   }
 
-  host.appendChild(el("h3", { style: "margin:18px 0 8px;font-size:14px;", text: "Journal History" }));
+  // Filter controls wired to /api/journal query params
+  const qInp = el("input", { type: "search", placeholder: "Search ticker or name", value: journalFilters.q, style: "width:200px;" });
+  const trSel = el("select", { onchange: (e) => { journalFilters.track = e.target.value; renderJournalView(); } },
+    ["all", "long_term", "swing"].map((v) => el("option", { value: v, text: v === "all" ? "Track: All" : v, selected: journalFilters.track === v ? "selected" : null }))
+  );
+  const tmSel = el("select", { onchange: (e) => { journalFilters.timing = e.target.value; renderJournalView(); } },
+    ["all", "READY", "WAIT", "FALLING_KNIFE"].map((v) => el("option", { value: v, text: v === "all" ? "Timing: All" : v, selected: journalFilters.timing === v ? "selected" : null }))
+  );
+  const dcSel = el("select", { onchange: (e) => { journalFilters.decision = e.target.value; renderJournalView(); } },
+    ["all", "pending_report_only", "pending", "approved", "declined"].map((v) => el("option", { value: v, text: v === "all" ? "Decision: All" : v, selected: journalFilters.decision === v ? "selected" : null }))
+  );
+  const applyQ = () => { journalFilters.q = qInp.value; renderJournalView(); };
+  qInp.addEventListener("keydown", (e) => { if (e.key === "Enter") applyQ(); });
+  const clearBtn = el("button", {
+    class: "ghost-btn",
+    text: "Clear",
+    onclick: () => {
+      journalFilters.q = ""; journalFilters.track = "all"; journalFilters.timing = "all"; journalFilters.decision = "all";
+      renderJournalView();
+    },
+  });
+
+  host.appendChild(el("div", { class: "between", style: "margin:18px 0 8px;" }, [
+    el("h3", { style: "margin:0;font-size:14px;", text: "Journal History" }),
+    el("div", { class: "row" }, [qInp, trSel, tmSel, dcSel, clearBtn]),
+  ]));
   const tb = el("tbody");
   for (const e of data.entries || []) {
     tb.appendChild(el("tr", {}, [

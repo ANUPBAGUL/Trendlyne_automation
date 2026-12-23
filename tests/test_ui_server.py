@@ -57,3 +57,13 @@ def test_read_only_views_return_expected_schemas():
     runs = client.get("/api/runs")
     assert runs.status_code == 200
     assert isinstance(runs.json()["runs"], list)
+
+
+def test_format_markdown_report_symbol_and_ui_filters():
+    assert hasattr(ui_server.graph, "format_markdown_report")
+    assert callable(ui_server.graph.format_markdown_report)
+    r = client.get("/api/journal?track=swing&timing=FALLING_KNIFE")
+    assert r.status_code == 200
+    for row in r.json()["entries"]:
+        assert row["track"] == "swing"
+        assert row["entry_timing"] == "FALLING_KNIFE"
