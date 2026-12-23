@@ -172,6 +172,31 @@ def compute_market_regime(pulse: dict[str, Any] | None) -> dict[str, Any]:
         else:
             reasons.append(f"NIFTY mixed vs DMAs (50D {vs_50:+.1f}%, 200D {vs_200:+.1f}%)")
 
+    # External macro mood gauges (Tickertape MMI = India; CNN F&G = US macro tie-breaker)
+    mmi = pulse.get("tickertape_mmi") or {}
+    mmi_val = _to_float(mmi.get("value"))
+    if mmi_val is not None:
+        signals += 1
+        zone = str(mmi.get("zone") or "")
+        if mmi_val >= 75.0:
+            score -= 0.75
+            reasons.append(f"Tickertape MMI Extreme Greed ({mmi_val:.1f}) — euphoria caution")
+        elif mmi_val <= 25.0:
+            score += 0.5
+            reasons.append(f"Tickertape MMI Extreme Fear ({mmi_val:.1f}) — contrarian watch")
+        else:
+            reasons.append(f"Tickertape MMI {mmi_val:.1f} ({zone})")
+
+    cnn = pulse.get("cnn_fear_greed") or {}
+    cnn_val = _to_float(cnn.get("score"))
+    if cnn_val is not None:
+        rating = str(cnn.get("rating") or "")
+        if cnn_val < 25.0:
+            score -= 0.5
+            reasons.append(f"US CNN F&G Extreme Fear ({cnn_val:.1f})")
+        else:
+            reasons.append(f"US CNN F&G {cnn_val:.1f} ({rating})")
+
     if signals == 0:
         return {
             "stance": "NEUTRAL",

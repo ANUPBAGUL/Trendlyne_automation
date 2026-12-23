@@ -29,6 +29,7 @@ from pydantic import BaseModel, Field
 
 import config
 import tools
+from tl_tools.approved import external_sentiment
 from tl_tools.approved import market_events
 from tl_tools.approved import market_pulse as mp_tool
 from tl_tools.approved import nse_announcements
@@ -677,6 +678,27 @@ def build_graph(
                         f"[upstox] NIFTY50 trend: 50D {n_tech.get('pct_vs_dma50')}% / "
                         f"200D {n_tech.get('pct_vs_dma200')}% (1M {n_tech.get('ret_1m_pct')}%)"
                     )
+
+            # Enrich macro mood via public Tickertape MMI + CNN Fear & Greed (0 Trendlyne pages, 1h cache)
+            if screener_fn is None:
+                try:
+                    c_store_ext = cache_store if cache_store is not None else TTLCache()
+                    ext = external_sentiment.fetch_external_sentiment(cache=c_store_ext)
+                    parts_log = []
+                    if ext.get("tickertape_mmi"):
+                        pulse["tickertape_mmi"] = ext["tickertape_mmi"]
+                        mmi_d = ext["tickertape_mmi"]
+                        parts_log.append(f"MMI={mmi_d['value']} ({mmi_d['zone']})")
+                    if ext.get("cnn_fear_greed"):
+                        pulse["cnn_fear_greed"] = ext["cnn_fear_greed"]
+                        cnn_d = ext["cnn_fear_greed"]
+                        parts_log.append(f"CNN={cnn_d['score']} ({cnn_d['rating']})")
+                    if parts_log:
+                        if "external_sentiment" not in sources:
+                            sources.append("external_sentiment")
+                        logs.append(f"[sentiment] {' | '.join(parts_log)}")
+                except Exception as exc:
+                    logs.append(f"[sentiment] Skipped external sentiment ({type(exc).__name__})")
 
             regime = compute_market_regime(pulse if (pulse.get("status") == "ok" or pulse.get("nifty_trend")) else None)
             logs.append(f"[regime] {regime['stance']} (score={regime['score']})")

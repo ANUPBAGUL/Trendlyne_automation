@@ -19,17 +19,18 @@ class ToolSpec:
 
 # Keep summaries under ~10 words so the full catalog fits in ~200 tokens.
 TOOL_CATALOG: tuple[ToolSpec, ...] = (
-    ToolSpec("market_pulse", "market_pulse()", "Indices, breadth, VIX, FII/DII, top headlines (cached 30m)", page_cost=1),
-    ToolSpec("export_screener", "export_screener(key, filters)", "CSV export + pandas filter + applied/skipped report", page_cost=1),
-    ToolSpec("rank_candidates", "rank_candidates(preset)", "Deterministic quality|value|momentum weighted ranker", page_cost=0),
-    ToolSpec("scan_diff", "scan_diff()", "Spot NEW/SCORE_UP/DROPPED stocks vs previous run", page_cost=0),
-    ToolSpec("stock_overview", "stock_overview(top_n)", "DVM, technicals, ownership, triggers (<=2,500 chars/stock)", page_cost=1),
-    ToolSpec("upstox_technicals", "upstox_technicals(isin)", "Read-only OHLCV, 50/200 DMA, RSI, MACD, RS, vol ratio", page_cost=0),
-    ToolSpec("nse_announcements", "nse_announcements(ticker, bse_code)", "Finalist-only BSE/NSE filings, concall & risk alerts (6h cache)", page_cost=0),
-    ToolSpec("market_events", "market_events()", "Market insights, rapid results, concalls & news feed (2-6h cache)", page_cost=2),
-    ToolSpec("stock_section", "stock_section(url, section)", "shareholding|monthly_mf|financials|deals|buy_sell_zone|research_reports|corporate_actions", page_cost=1),
-    ToolSpec("superstars_feed", "superstars_feed()", "Tracked superstar recent buys/sells discovery (7d cache)", page_cost=1),
-    ToolSpec("check_red_flags", "check_red_flags()", "BFSI/YoY flags: pledge, rev/profit drop, falling knife", page_cost=0),
+    ToolSpec("market_pulse", "market_pulse()", "Indices, breadth, VIX, FII/DII (30m cache)", page_cost=1),
+    ToolSpec("external_sentiment", "external_sentiment()", "Tickertape MMI & CNN F&G (1h cache)", page_cost=0),
+    ToolSpec("export_screener", "export_screener(key, filters)", "CSV export + pandas filter", page_cost=1),
+    ToolSpec("rank_candidates", "rank_candidates(preset)", "quality|value|momentum ranker", page_cost=0),
+    ToolSpec("scan_diff", "scan_diff()", "NEW/SCORE_UP/DROPPED vs prior run", page_cost=0),
+    ToolSpec("stock_overview", "stock_overview(top_n)", "DVM, tech, ownership, triggers (<=2.5k chars)", page_cost=1),
+    ToolSpec("upstox_technicals", "upstox_technicals(isin)", "OHLCV, DMAs, RSI, MACD, RS, vol", page_cost=0),
+    ToolSpec("nse_announcements", "nse_announcements(t, bse)", "Finalist BSE/NSE filings (6h cache)", page_cost=0),
+    ToolSpec("market_events", "market_events()", "Insights, rapid results, concalls (2-6h)", page_cost=2),
+    ToolSpec("stock_section", "stock_section(url, sec)", "shareholding|mf|fin|deals|zone|reports|actions", page_cost=1),
+    ToolSpec("superstars_feed", "superstars_feed()", "Superstar buys/sells (7d cache)", page_cost=1),
+    ToolSpec("check_red_flags", "check_red_flags()", "BFSI/YoY pledge, drops, knife, priced-in", page_cost=0),
 )
 
 
