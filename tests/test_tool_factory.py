@@ -130,8 +130,11 @@ def test_load_param_catalog_respects_max_tier_and_preserves_exact_names(tmp_path
 def test_validate_spec_params_catches_unknown_and_tier_blocked_and_passes_presets(tmp_path: Path):
     import json
 
+    from screener_builder import FULL_PARAM_CATALOG_PATH, PARAM_CATALOG_PATH
+
+    cat_path = FULL_PARAM_CATALOG_PATH if FULL_PARAM_CATALOG_PATH.is_file() else PARAM_CATALOG_PATH
     for preset_name, spec in PRESET_SPECS.items():
-        res = validate_spec_params(spec, max_tier="Basic Plan")
+        res = validate_spec_params(spec, max_tier="Basic Plan", catalog_path=cat_path)
         assert res["valid"] is True, f"{preset_name} failed: {res['errors']}"
 
     # Default templates also use only verified names

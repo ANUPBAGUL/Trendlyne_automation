@@ -278,6 +278,115 @@ PRESET_SPECS: dict[str, SmartScreenerSpec] = {
         rank_preset="quality",
         page_size=50,
     ),
+    "rel_sector_compounders": SmartScreenerSpec(
+        name="rel_sector_compounders",
+        track="long_term",
+        description="Beats industry on profit growth, ROE, ROCE while cheaper than industry PE",
+        one_line_menu="Industry-beating compounders below industry PE",
+        trendlyne_query=(
+            "( Trendlyne Durability Score > 60 ) AND "
+            "( Net Profit Qtr Growth YoY % > Industry Net Profit Growth Qtr YoY % ) AND "
+            "( ROE Annual % > Industry Return on Equity ROE ) AND "
+            "( ROCE Annual % > Industry Return on Capital Employed ROCE ) AND "
+            "( PE TTM Price to Earnings < Industry PE TTM ) AND "
+            "( PE TTM Price to Earnings > 0 ) AND ( Piotroski Score >= 6 ) AND "
+            "( Total Debt to Total Equity Annual < 1 ) AND "
+            "( Promoter holding pledge percentage % Qtr < 5 ) AND "
+            "( Market Capitalization > 500 )"
+        ),
+        required_columns=[
+            "Stock", "NSE code", "BSE code", "ISIN", "Sector", "Industry",
+            "Current Price", "Market Capitalization",
+            "Trendlyne Durability Score", "Trendlyne Valuation Score", "Trendlyne Momentum Score",
+            "PE TTM Price to Earnings", "Industry PE TTM",
+            "ROE Annual %", "Industry Return on Equity ROE",
+            "ROCE Annual %", "Industry Return on Capital Employed ROCE",
+            "Net Profit Qtr Growth YoY %", "Industry Net Profit Growth Qtr YoY %",
+            "Piotroski Score", "Total Debt to Total Equity Annual",
+            "Promoter holding pledge percentage % Qtr",
+        ],
+        recommended_filters={"min_dvm_durability": 60, "min_market_cap": 500, "min_roe": 12},
+        rank_preset="long_term",
+        page_size=50,
+    ),
+    "rel_zulu_garp": SmartScreenerSpec(
+        name="rel_zulu_garp",
+        track="long_term",
+        description="Zulu Principle GARP: beats sector rev/PAT growth with PEG below industry",
+        one_line_menu="Relative GARP stocks with PEG below industry",
+        trendlyne_query=(
+            "( Trendlyne Durability Score > 60 ) AND "
+            "( Revenue Growth Qtr YoY % > Sector Revenue Growth Qtr YoY % ) AND "
+            "( Net Profit Qtr Growth YoY % > Sector Net Profit Growth Qtr YoY % ) AND "
+            "( PEG TTM PE to Growth > 0 ) AND ( PEG TTM PE to Growth < 1.5 ) AND "
+            "( PEG TTM PE to Growth < Industry PEG TTM ) AND "
+            "( ROE Annual % > 14 ) AND "
+            "( Promoter holding pledge percentage % Qtr < 5 ) AND "
+            "( Market Capitalization > 500 )"
+        ),
+        required_columns=[
+            "Stock", "NSE code", "BSE code", "ISIN", "Sector", "Industry",
+            "Current Price", "Market Capitalization",
+            "Trendlyne Durability Score", "Trendlyne Valuation Score", "Trendlyne Momentum Score",
+            "PEG TTM PE to Growth", "Industry PEG TTM",
+            "Revenue Growth Qtr YoY %", "Sector Revenue Growth Qtr YoY %",
+            "Net Profit Qtr Growth YoY %", "Sector Net Profit Growth Qtr YoY %",
+            "ROE Annual %", "Promoter holding pledge percentage % Qtr",
+        ],
+        recommended_filters={"min_dvm_durability": 60, "min_market_cap": 500, "min_roe": 14},
+        rank_preset="quality",
+        page_size=50,
+    ),
+    "rel_magic_quality": SmartScreenerSpec(
+        name="rel_magic_quality",
+        track="long_term",
+        description="Magic Formula inspired: high ROCE above sector, PE below sector, clean Sloan/Altman",
+        one_line_menu="Magic-style high ROCE below sector PE",
+        trendlyne_query=(
+            "( ROCE Annual % > 20 ) AND "
+            "( ROCE Annual % > Sector Return on Capital Employed ROCE ) AND "
+            "( PE TTM Price to Earnings > 0 ) AND ( PE TTM Price to Earnings < Sector PE TTM ) AND "
+            "( Trendlyne Durability Score > 60 ) AND ( Piotroski Score >= 6 ) AND "
+            "( Sloan Ratio >= -10 ) AND ( Sloan Ratio <= 10 ) AND "
+            "( Altman Zscore > 2.5 ) AND ( Market Capitalization > 500 )"
+        ),
+        required_columns=[
+            "Stock", "NSE code", "BSE code", "ISIN", "Sector", "Industry",
+            "Current Price", "Market Capitalization",
+            "Trendlyne Durability Score", "Trendlyne Valuation Score", "Trendlyne Momentum Score",
+            "ROCE Annual %", "Sector Return on Capital Employed ROCE",
+            "PE TTM Price to Earnings", "Sector PE TTM",
+            "Piotroski Score", "Sloan Ratio", "Altman Zscore",
+        ],
+        recommended_filters={"min_dvm_durability": 60, "min_market_cap": 500},
+        rank_preset="value",
+        page_size=50,
+    ),
+    "rel_momentum_leaders": SmartScreenerSpec(
+        name="rel_momentum_leaders",
+        track="swing",
+        description="Outperforms industry & sector 1M with rising momentum score and profit growth",
+        one_line_menu="Industry/sector RS momentum swing leaders",
+        trendlyne_query=(
+            "( Relative returns vs Industry month% > 3 ) AND "
+            "( Relative returns vs Sector month% > 3 ) AND "
+            "( Trendlyne Momentum Score > 60 ) AND "
+            "( Trendlyne Momentum Score > Prev Month Trendlyne Momentum Score ) AND "
+            "( Net Profit Qtr Growth YoY % > Industry Net Profit Growth Qtr YoY % ) AND "
+            "( Trendlyne Durability Score > 55 ) AND ( Market Capitalization > 500 )"
+        ),
+        required_columns=[
+            "Stock", "NSE code", "BSE code", "ISIN", "Sector", "Industry",
+            "Current Price", "Market Capitalization",
+            "Trendlyne Durability Score", "Trendlyne Valuation Score", "Trendlyne Momentum Score",
+            "Prev Month Trendlyne Momentum Score",
+            "Relative returns vs Industry month%", "Relative returns vs Sector month%",
+            "Net Profit Qtr Growth YoY %", "Industry Net Profit Growth Qtr YoY %",
+        ],
+        recommended_filters={"min_dvm_durability": 55, "min_market_cap": 500},
+        rank_preset="swing",
+        page_size=50,
+    ),
 }
 
 
@@ -526,8 +635,9 @@ def main() -> int:
         targets = [spec]
 
     all_ok = True
+    cat_path = FULL_PARAM_CATALOG_PATH if FULL_PARAM_CATALOG_PATH.is_file() else PARAM_CATALOG_PATH
     for spec in targets:
-        pcheck = validate_spec_params(spec, max_tier=args.max_tier)
+        pcheck = validate_spec_params(spec, max_tier=args.max_tier, catalog_path=cat_path)
         if not pcheck["valid"]:
             all_ok = False
             print(f"[screener_builder] Param validation FAILED for {spec.name} (max_tier={args.max_tier}):")
