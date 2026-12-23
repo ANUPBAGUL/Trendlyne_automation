@@ -1,0 +1,162 @@
+# System Architecture
+
+> [!NOTE]
+> **Implementation Status (2026-12-23)**:
+> - **v1 (Implemented & offline-tested, 16/16 `pytest` passing)**: `config.py`, `tools.py`, `graph.py`, `sprint1.py`, `run_scan.ps1`, `open_chrome.bat`, `tests/test_offline.py`.
+> - **v2 (Designed — see [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md))**: Market-first **Bounded Planner–Tool Orchestrator**, modular `tl_tools/` staged plugin factory (`core/` + `approved/` + `staging/`), TTL cache, deterministic pre-compute rules, zero-token hallucination guard, and offline `Platform Scout` / `Tool Builder` roles.
+
+## v2 Target Flow: Bounded Planner–Tool Orchestrator
+
+```mermaid
+flowchart TD
+    TRIG["Trigger: Manual CLI / Task Scheduler (run_scan.ps1)"] --> CHROME["Real Chrome (127.0.0.1:9222, chrome_profile)"]
+    TRIG --> CACHE["TTL Cache (data/cache.db)"]
+
+    subgraph DAILY["Daily Runtime (2–4 LLM calls, ~2.5k–5k tokens)"]
+        PULSE["1. Market Pulse + Regime Rules\n(0 LLM tokens; cached 30–60m)"]
+        ORCH["2. Orchestrator / Planner (LLM)\n1-line tool menu + regime -> ResearchPlan"]
+        RUN["3. Deterministic Tool Runner (tl_tools/approved/)\nBudget-capped + rank_candidates + scan_diff + check_red_flags"]
+        CHECK{"Evidence gap?\n(budget left & replans < 2)"}
+        REPLAN["Optional 1-Shot Re-Plan (LLM)"]
+        ANA["4. Honest Analyst + Critic (LLM)\nConcise capped output; NO_ACTION allowed"]
+        VER["5. Zero-Token Hallucination Guard\n(verifier.py: grounding, tags, contradictions, hard gate)"]
+        GATE["6. HITL Pause: interrupt_before=['executor'] (y/n)"]
+        EXEC["Executor (core: Watchlist Add + Honest Memo + Telegram)"]
+    end
+
+    subgraph OFFLINE["Offline / On-Demand Meta-Loop (0 daily tokens)"]
+        SCOUT["Platform Scout\nAudits checkpoints.db + exports/ + free web docs"]
+        BUILDER["Tool Builder\nWrites read-only tool into tl_tools/staging/"]
+        PROMOTE["AST Check + pytest + Human y/n\nPromotes staging/ -> approved/"]
+    end
+
+    PULSE --> ORCH --> RUN --> CHECK
+    CHECK -- "Yes" --> REPLAN --> RUN
+    CHECK -- "No" --> ANA --> VER --> GATE
+    GATE -- "y" --> EXEC
+    GATE -- "n" --> END["Log REVIEWED_DECLINED & Save Report"]
+
+    PULSE <--> CACHE
+    RUN <--> CACHE
+    PULSE <--> CHROME
+    RUN <--> CHROME
+    EXEC <--> CHROME
+    CHROME <--> TL["Trendlyne Web App"]
+    SCOUT -. "tool_gap memo" .-> BUILDER -.-> PROMOTE -.-> RUN
+```
+
+## v1 Current Flow (Implemented Today)
+
+```text
+START -> commander -> screener -> researcher -> analyst -> should_retry?
+  ├─ Pass 1 & not llm_fallback_used & <2 ADD_TO_WATCHLIST & distinct backup -> prepare_retry -> screener
+  └─ else -> [HITL PAUSE: interrupt_before=['executor']] -> y/n -> executor -> END
+```
+
+---
+
+## Core Architecture Rules
+
+1. **Zero-LLM Browser Extraction**: LLMs never inspect raw HTML, screenshots, or accessibility trees. Playwright + Chrome CDP handles every navigation, CSV download, autocomplete search, snapshot scrape, and button click deterministically.
+2. **Deterministic Math & Caching Before AI Reasoning**: `pandas`, TTL caching, pre-scoring (`rank_candidates`), delta filtering (`scan_diff`), and red-flag checks (`check_red_flags`) run in pure Python before any LLM sees data.
+3. **Compact 1-Line Tool Registry (No `bind_tools` Bloat)**: Never bind 20–30 full JSON tool schemas to every LLM call (~3k–6k wasted tokens/call). Expose tools as a static 1-line menu (~250 tokens total) inside the Orchestrator's Pydantic `ResearchPlan` prompt.
+4. **Zero-Token Hallucination Guard**: Every LLM evaluation passes deterministic numeric grounding, tool-source verification, contradiction rules, and hard action gates (`verifier.py`) before reaching human review.
+5. **Staged Tool Factory (Human-Gated Expansion)**: An offline Tool Builder agent may write new **read-only** tools only into `tl_tools/staging/`. Nothing enters `tl_tools/approved/` without passing `py_compile`, `pytest`, AST safety checks, and explicit `y/n` approval.
+6. **Human-in-the-Loop Execution Gate**: `SqliteSaver` + `interrupt_before=["executor"]` guarantees **zero** watchlist mutations or live outbound alerts occur without explicit `y` confirmation.
+
+---
+
+## Directory & File Structure
+
+All paths resolve relative to `BASE_DIR = Path(__file__).resolve().parent` (currently `d:\Projects\trendlyne_automation_researcher`; portable across directories).
+
+```text
+trendlyne_automation_researcher/
+├── README.md
+├── ARCHITECTURE.md
+├── AGENTS.md
+├── TRENDLYNE_AUTOMATION.md
+├── DATA_MODEL.md
+├── SCORING_FRAMEWORK.md
+├── IMPLEMENTATION_PLAN.md
+├── SECURITY_AND_COMPLIANCE.md
+├── .env                        # (Gitignored) GROQ_API_KEY, GOOGLE_API_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+├── .env.example                # Non-secret template
+├── .gitignore                  # Excludes chrome_profile/, exports/, data/, .env, *.db
+├── requirements.txt            # Pinned compatible package ranges
+├── config.py                   # SCREENERS, FILTERS, FILTER_BOUNDS, REQUIRED_FILTERS, SELECTORS, LIMITS, MODELS
+├── tools.py                    # v1 deterministic Playwright CDP + pandas + Telegram/report tools
+├── graph.py                    # LangGraph ResearchState, nodes, fallbacks, retry/merge, HITL CLI
+├── sprint1.py                  # Standalone Sprint 1 CSV export & column-header verifier
+├── open_chrome.bat             # One-click debug Chrome launcher (127.0.0.1:9222)
+├── run_scan.ps1                # Launches debug Chrome (if closed) and runs graph.py (-DryRun, -ReportOnly)
+├── tests/
+│   └── test_offline.py         # Offline unit & LangGraph integration tests (16 tests passing)
+├── tl_tools/                   # [v2 PLANNED] Modular tool & plugin factory (MCP-ready)
+│   ├── core/                   # Trusted, off-limits to Tool Builder (browser, cache, rules, verifier, watchlist)
+│   ├── approved/               # Live read-only tools discovered by registry.py
+│   ├── staging/                # Draft tools written by Tool Builder (NEVER auto-imported)
+│   └── registry.py             # Auto-discovers approved/ tools -> generates compact 1-line menu
+├── exports/                    # (Gitignored) Downloaded screener CSVs, reports & scout memos
+├── chrome_profile/             # (Gitignored) Dedicated signed-in Chrome user-data-dir
+└── data/                       # (Gitignored) checkpoints.db, cache.db, examples.json, playbook.json, screenshots/
+```
+
+---
+
+## Component Specifications
+
+### `config.py` (Centralized Configuration & Selectors)
+Isolating selectors and thresholds in one file means UI changes on Trendlyne require editing a single line instead of touching agent code:
+- **`SCREENERS`**: Strategy dictionary mapping `"quality_growth"`, `"momentum_breakout"`, and `"backup_value"` to saved Trendlyne screener URLs. Placeholder URLs are filtered out automatically before LLM routing.
+- **`FILTERS` / `FILTER_BOUNDS` / `REQUIRED_FILTERS`**: Hard `pandas` cutoffs mapped to verified CSV columns (`FILTER_COLUMNS`), with hardcoded min/max bounds and non-nullable required disqualifiers so LLMs cannot weaken safety caps.
+- **`SELECTORS`**: Verified Trendlyne locators (`EXPORT_DROPDOWN`, `EXPORT_THIS_TABLE_OPT`, `EXPORT_BTN`, `SEARCH_INPUT`, `WATCHLIST_BTN`, `WATCHLIST_MODAL_ITEM`, `WATCHLIST_SAVE_BTN`).
+- **`LIMITS`**: `max_filtered_rows=10`, `max_deep_snapshots=5`, `max_snapshot_chars=2500`, `delay_min_sec=2.0`, `delay_max_sec=3.0`, `min_conviction_for_action=7`, `min_opportunities_before_retry=2`.
+- **`MODELS`**: `commander="gemini-3.1-flash-lite"`, `analyst="openai/gpt-oss-120b"`, `analyst_fallback="gemini-3.1-flash-lite"`.
+
+### `tools.py` (v1) → `tl_tools/` (v2 Planned)
+Every browser function attaches to `http://127.0.0.1:9222` (`config.CDP_URL`) via `chromium.connect_over_cdp`, opens a temporary tab (reused across the `researcher` pass), executes with polite 2–3s delays, and closes cleanly:
+
+- **v1 Implemented**:
+  1. `export_and_filter_screener_with_meta(screener_url, filters, screener_key)` — CSV download + HTML-page validation + `applied_filters`/`skipped_filters` tracking.
+  2. `navigate_to_stock_by_ticker(page, ticker, stock_name=None)` — autocomplete navigation with `"Show only Indian results"`, BSE company-name fallback, and strict `/equity/<id>/` URL verification.
+  3. `inspect_stock_snapshot(ticker, stock_name=None)` / `_capture_snapshot_on_page` — compact snapshot strictly `<= 2,500` chars including `char_count`.
+  4. `add_to_trendlyne_watchlist(ticker, watchlist_name, dry_run, stock_name)` — idempotent add-only flow (still requires one live UI test).
+  5. `send_summary_alert(report_text, title, send_telegram)` — Markdown export + optional chunked Telegram push.
+- **v2 Planned** (in `tl_tools/`):
+  - `core/cache.py` — TTL SQLite/JSON cache (shareholding/financials `24h–7d`, market pulse `30–60m`, CSVs `4–12h`).
+  - `core/rules.py` — `compute_market_regime`, `rank_candidates`, `scan_diff`, `check_red_flags`.
+  - `core/verifier.py` — zero-token hallucination guard (numeric grounding, source tags, contradictions, hard action gate).
+  - `approved/market_pulse.py` — `/markets-today-loggedin/` regime digest (indices, breadth, VIX, FII/DII, sectors, top 3 headlines).
+  - `approved/stock_section.py` — targeted deep reads (`shareholding`, `financials`, `technicals`, `deals_news`) only for 2–3 finalists.
+  - `approved/sector_peers.py` — peer median valuation/DVM percentile check.
+  - `registry.py` + `tool_promoter.py` — 1-line menu generator + AST/pytest promotion gate from `staging/` to `approved/`.
+
+### `graph.py` (Multi-Agent State Machine)
+- **State**: `ResearchState` persisted via `SqliteSaver` (`data/checkpoints.db`).
+- **Commander (v1) → Orchestrator (v2)**: `gemini-3.1-flash-lite` picks screener + bounded filter overrides (v1), evolving to a market-aware `ResearchPlan` over the 1-line tool registry with `max_replans` budget (v2).
+- **Analyst / Critic**: `openai/gpt-oss-120b` wrapped with `.with_fallbacks([gemini-3.1-flash-lite])`; concise capped Pydantic outputs, explicit `NO_ACTION` support, hallucination guard verification, and Pass 1+2 winner merging.
+- **Future MCP Exposure**: Keeping `tl_tools/approved/` + `registry.py` standalone allows wrapping the exact same approved read-only tools as a local MCP server later with zero tool rewrites.
+
+---
+
+## Risk Mitigation Matrix
+
+| Risk | Built-In Mitigation |
+| --- | --- |
+| Trendlyne anti-bot / account flag | Real signed-in Chrome (`chrome_profile`), 2–3s polite delays, single reused tab per pass, strict page-load budget, TTL caching |
+| Wrong-page scraping (e.g., BSE codes) | Strict `/equity/<id>/` URL + symbol/name verification; raises error instead of returning homepage |
+| LLM hallucinations / spin | Zero-token `verifier.py` (ticker allowlist, numeric grounding, source tags, contradiction checks, hard action gate) |
+| Free API quota exhaustion (429) | Deterministic tools + TTL cache + `scan_diff` + 1-line tool menu + concise output caps + Groq/Gemini fallback |
+| Unreviewed AI-written tools | Tool Builder writes only to `tl_tools/staging/`; AST check + `pytest` + human `y/n` required before promotion to `approved/` |
+| Accidental un-watchlisting | Add-only v1, inspects button state before clicking; skips already-listed stocks |
+| Unintended actions | `SqliteSaver` + `interrupt_before=["executor"]` blocks mutations without explicit `y` |
+| Selector drift | All locators centralized in `config.py` with clear failure screenshots |
+
+---
+
+## Local Environment Status (Verified 2026-12-23)
+
+- **Python**: `3.12.6`
+- **Chrome**: `C:\Program Files\Google\Chrome\Application\chrome.exe` (present)
+- **Installed dependencies**: pinned compatible ranges in `requirements.txt` (`playwright`, `pandas`, `langgraph`, `langgraph-checkpoint-sqlite`, `langchain-groq`, `langchain-google-genai`, `python-dotenv`, `requests`, `pytest`).

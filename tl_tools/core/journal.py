@@ -1,0 +1,154 @@
+"""Persistent multi-horizon Research Journal (data/journal.db) for thesis calibration."""
+
+from __future__ import annotations
+
+import sqlite3
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import config
+
+DEFAULT_JOURNAL_DB = config.DATA_DIR / "journal.db"
+
+
+class ResearchJournal:
+    """Tracks every analyzed call, user decision, revisit trigger, and multi-horizon review."""
+
+    def __init__(self, db_path: Path | str | None = None) -> None:
+        self.db_path = Path(db_path) if db_path is not None else DEFAULT_JOURNAL_DB
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._ensure_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path))
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _ensure_schema(self) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS journal_entries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    thread_id TEXT NOT NULL,
+                    run_date TEXT NOT NULL,
+                    ticker TEXT NOT NULL,
+                    stock_name TEXT DEFAULT '',
+                    sector TEXT DEFAULT '',
+                    is_bfsi INTEGER DEFAULT 0,
+                    track TEXT DEFAULT 'long_term',
+                    regime TEXT DEFAULT 'NEUTRAL',
+                    ltp_at_call REAL,
+                    quality_grade TEXT DEFAULT '',
+                    entry_timing TEXT DEFAULT '',
+                    conviction_score INTEGER,
+                    action TEXT NOT NULL,
+                    thesis TEXT DEFAULT '',
+                    biggest_risk TEXT DEFAULT '',
+                    revisit_trigger TEXT DEFAULT '',
+                    critic_verdict TEXT DEFAULT '',
+                    critic_is_value_trap INTEGER DEFAULT 0,
+                    user_decision TEXT DEFAULT 'pending'
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_journal_thread ON journal_entries(thread_id)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_journal_ticker ON journal_entries(ticker)"
+            )
+            conn.commit()
+
+    def log_entries(self, thread_id: str, entries: list[dict[str, Any]]) -> int:
+        if not entries:
+            return 0
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        with self._connect() as conn:
+            for e in entries:
+                conn.execute(
+                    """
+                    INSERT INTO journal_entries (
+                        thread_id, run_date, ticker, stock_name, sector, is_bfsi,
+                        track, regime, ltp_at_call, quality_grade, entry_timing,
+                        conviction_score, action, thesis, biggest_risk, revisit_trigger,
+                        critic_verdict, critic_is_value_trap, user_decision
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        thread_id,
+                        str(e.get("run_date") or now_iso),
+                        str(e.get("ticker", "")).upper(),
+                        str(e.get("stock_name", "")),
+                        str(e.get("sector", "")),
+                        1 if e.get("is_bfsi") else 0,
+                        str(e.get("track", "long_term")),
+                        str(e.get("regime", "NEUTRAL")),
+                        e.get("ltp_at_call"),
+                        str(e.get("quality_grade", "")),
+                        str(e.get("entry_timing", "")),
+                        e.get("conviction_score"),
+                        str(e.get("action", "NO_ACTION")),
+                        str(e.get("thesis", "")),
+                        str(e.get("biggest_risk", "")),
+                        str(e.get("revisit_trigger", "")),
+                        str(e.get("critic_verdict", "")),
+                        1 if e.get("critic_is_value_trap") else 0,
+                        str(e.get("user_decision", "pending")),
+                    ),
+                )
+            conn.commit()
+        return len(entries)
+
+    def record_user_decision(self, thread_id: str, decision: str) -> int:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE journal_entries SET user_decision = ? WHERE thread_id = ?",
+                (decision, thread_id),
+            )
+            conn.commit()
+            return int(cur.rowcount)
+
+    def get_open_radar_triggers(self, limit: int = 10) -> list[dict[str, Any]]:
+        """Return latest TRACK_WAIT_FOR_ENTRY / VERIFY_GAP entries with revisit triggers."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT ticker, stock_name, track, action, revisit_trigger, run_date
+                FROM journal_entries
+                WHERE action IN ('TRACK_WAIT_FOR_ENTRY', 'VERIFY_GAP')
+                  AND revisit_trigger != ''
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        seen: set[str] = set()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            t = r["ticker"]
+            if t in seen:
+                continue
+            seen.add(t)
+            out.append(dict(r))
+        return out
+
+    def list_due_reviews(
+        self,
+        horizon_days: int = 90,
+        as_of: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return entries old enough for a 30/90/180/365-day outcome & thesis review."""
+        ref = as_of or datetime.now()
+        cutoff = (ref - timedelta(days=horizon_days)).isoformat(timespec="seconds")
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM journal_entries
+                WHERE run_date <= ?
+                ORDER BY run_date ASC
+                """,
+                (cutoff,),
+            ).fetchall()
+        return [dict(r) for r in rows]

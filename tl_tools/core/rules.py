@@ -1,0 +1,566 @@
+"""Deterministic zero-token rules: regime, ranking, scan diff, BFSI/YoY red flags, and timing."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+# Factor weights for rank_candidates (missing columns simply skipped & weights re-normalized)
+RANK_PRESETS: dict[str, dict[str, tuple[str, float, bool]]] = {
+    # metric_key: (column_name, weight, higher_is_better)
+    "quality": {
+        "durability": ("Durability Score", 0.45, True),
+        "valuation": ("Valuation Score", 0.25, True),
+        "profit_growth": ("Net Profit YoY Growth %", 0.15, True),
+        "revenue_growth": ("Revenue YoY Growth %", 0.15, True),
+    },
+    "long_term": {
+        "durability": ("Durability Score", 0.35, True),
+        "roe": ("ROE Annual %", 0.20, True),
+        "valuation": ("Valuation Score", 0.20, True),
+        "profit_yoy": ("Net Profit YoY Growth %", 0.15, True),
+        "revenue_yoy": ("Revenue YoY Growth %", 0.10, True),
+    },
+    "swing": {
+        "momentum": ("Momentum Score", 0.45, True),
+        "volume": ("Day volume multiple of week", 0.20, True),
+        "durability": ("Durability Score", 0.15, True),
+        "profit_yoy": ("Net Profit YoY Growth %", 0.10, True),
+        "revenue_yoy": ("Revenue YoY Growth %", 0.10, True),
+    },
+    "value": {
+        "valuation": ("Valuation Score", 0.45, True),
+        "pe": ("PE TTM", 0.25, False),
+        "pbv": ("PBV Adjusted", 0.15, False),
+        "durability": ("Durability Score", 0.15, True),
+    },
+    "momentum": {
+        "momentum": ("Momentum Score", 0.50, True),
+        "durability": ("Durability Score", 0.20, True),
+        "profit_growth": ("Net Profit QoQ Growth %", 0.15, True),
+        "revenue_growth": ("Revenue QoQ Growth %", 0.15, True),
+    },
+}
+
+_PCT_RE = re.compile(r"([+-]?\d+(?:\.\d+)?)")
+
+_BFSI_KEYWORDS_RE = re.compile(
+    r"\b(?:bank|banking|banks|nbfc|housing\s+finance|home\s+finance|finserv|financial\s+services|"
+    r"insurance|life\s+insurance|general\s+insurance|reinsurance|mutual\s+fund|amc|"
+    r"capital\s+markets|brokerage|securities|microfinance|credit|leasing|fincorp|finance\s+ltd)\b",
+    re.I,
+)
+
+
+def _to_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    s = str(value).strip().replace(",", "").replace("₹", "").replace("%", "")
+    if not s or s.lower() in ("nan", "none", "-", "--", "na", "n/a"):
+        return None
+    match = _PCT_RE.search(s)
+    return float(match.group(1)) if match else None
+
+
+def is_bfsi_company(metrics: dict[str, Any] | None, snapshot: dict[str, Any] | None = None) -> bool:
+    """Detect Banks / NBFCs / Insurers / AMC / Broking so D/E & CFO/PAT rules are skipped."""
+    m = metrics or {}
+    s = snapshot or {}
+    blob = " ".join(
+        str(x)
+        for x in (
+            m.get("Sector", ""),
+            m.get("Industry", ""),
+            m.get("stock_name", ""),
+            m.get("Stock", ""),
+            s.get("url", ""),
+        )
+        if x
+    )
+    return bool(_BFSI_KEYWORDS_RE.search(blob))
+
+
+def compute_market_regime(pulse: dict[str, Any] | None) -> dict[str, Any]:
+    """Classify market stance deterministically from a compact MarketPulse dict.
+
+    Returns {stance, score, reasons, data_quality}. Missing fields never fabricate scores.
+    """
+    if not pulse:
+        return {
+            "stance": "NEUTRAL",
+            "score": 0.0,
+            "reasons": ["Market pulse unavailable; defaulting to cautious NEUTRAL stance."],
+            "data_quality": "missing",
+        }
+
+    score = 0.0
+    signals = 0
+    reasons: list[str] = []
+
+    indices = pulse.get("indices") or {}
+    nifty_move = _to_float(indices.get("NIFTY50") or indices.get("NIFTY 50") or indices.get("NIFTY"))
+    if nifty_move is not None:
+        signals += 1
+        if nifty_move >= 0.5:
+            score += 1.0
+            reasons.append(f"NIFTY50 strong ({nifty_move:+.2f}%)")
+        elif nifty_move <= -0.5:
+            score -= 1.0
+            reasons.append(f"NIFTY50 weak ({nifty_move:+.2f}%)")
+        else:
+            reasons.append(f"NIFTY50 flat ({nifty_move:+.2f}%)")
+
+    breadth = pulse.get("breadth") or {}
+    ratio = _to_float(breadth.get("ratio"))
+    if ratio is None:
+        adv = _to_float(breadth.get("advances"))
+        dec = _to_float(breadth.get("declines"))
+        if adv is not None and dec is not None and dec > 0:
+            ratio = adv / dec
+    if ratio is not None:
+        signals += 1
+        if ratio >= 1.3:
+            score += 1.0
+            reasons.append(f"Breadth positive (A/D {ratio:.2f})")
+        elif ratio <= 0.75:
+            score -= 1.0
+            reasons.append(f"Breadth weak (A/D {ratio:.2f})")
+        else:
+            reasons.append(f"Breadth mixed (A/D {ratio:.2f})")
+
+    vix = _to_float(pulse.get("india_vix"))
+    if vix is not None:
+        signals += 1
+        if vix >= 20.0:
+            score -= 1.0
+            reasons.append(f"Elevated India VIX ({vix:.1f})")
+        elif vix <= 14.0:
+            score += 0.5
+            reasons.append(f"Calm India VIX ({vix:.1f})")
+        else:
+            reasons.append(f"Moderate India VIX ({vix:.1f})")
+
+    flows = pulse.get("fii_dii_net_cr") or {}
+    fii = _to_float(flows.get("fii"))
+    dii = _to_float(flows.get("dii"))
+    if fii is not None or dii is not None:
+        signals += 1
+        net = (fii or 0.0) + (dii or 0.0)
+        if fii is not None and fii <= -1500:
+            score -= 0.75
+            reasons.append(f"Heavy FII outflow ({fii:+.0f} Cr)")
+        elif fii is not None and fii >= 1000:
+            score += 0.75
+            reasons.append(f"Strong FII inflow ({fii:+.0f} Cr)")
+        else:
+            reasons.append(f"Institutional net flow ({net:+.0f} Cr)")
+
+    # Multi-week index trend from Upstox OHLCV (swing & long-term context)
+    nifty_trend = pulse.get("nifty_trend") or {}
+    vs_50 = _to_float(nifty_trend.get("pct_vs_dma50"))
+    vs_200 = _to_float(nifty_trend.get("pct_vs_dma200"))
+    if vs_50 is not None and vs_200 is not None:
+        signals += 1
+        if vs_50 > 0 and vs_200 > 0:
+            score += 1.0
+            reasons.append(f"NIFTY above 50/200 DMA ({vs_50:+.1f}% / {vs_200:+.1f}%)")
+        elif vs_50 < 0 and vs_200 < 0:
+            score -= 1.0
+            reasons.append(f"NIFTY below 50/200 DMA ({vs_50:+.1f}% / {vs_200:+.1f}%)")
+        else:
+            reasons.append(f"NIFTY mixed vs DMAs (50D {vs_50:+.1f}%, 200D {vs_200:+.1f}%)")
+
+    if signals == 0:
+        return {
+            "stance": "NEUTRAL",
+            "score": 0.0,
+            "reasons": ["No usable numeric regime signals in market pulse."],
+            "data_quality": "empty",
+        }
+
+    if score >= 1.25:
+        stance = "RISK_ON"
+    elif score <= -1.25:
+        stance = "RISK_OFF"
+    else:
+        stance = "NEUTRAL"
+
+    return {
+        "stance": stance,
+        "score": round(score, 2),
+        "reasons": reasons,
+        "data_quality": "complete" if signals >= 3 else "partial",
+    }
+
+
+def rank_candidates(
+    rows: list[dict[str, Any]],
+    preset: str = "quality",
+    top_n: int | None = None,
+) -> list[dict[str, Any]]:
+    """Deterministically score & sort rows using min-max normalized factor weights."""
+    if not rows:
+        return []
+    weights = RANK_PRESETS.get(preset, RANK_PRESETS["quality"])
+
+    col_vals: dict[str, list[float | None]] = {}
+    col_bounds: dict[str, tuple[float, float]] = {}
+    for key, (col, _w, _hi) in weights.items():
+        vals = [_to_float(r.get(col)) for r in rows]
+        nums = [v for v in vals if v is not None]
+        # Fall back to QoQ column only when YoY column is absent across the batch
+        if not nums and "YoY" in col:
+            qoq_col = col.replace("YoY", "QoQ")
+            vals = [_to_float(r.get(qoq_col)) for r in rows]
+            nums = [v for v in vals if v is not None]
+        if nums:
+            col_vals[key] = vals
+            col_bounds[key] = (min(nums), max(nums))
+
+    scored: list[dict[str, Any]] = []
+    for idx, row in enumerate(rows):
+        total_w = 0.0
+        weighted_sum = 0.0
+        for key, (_col, weight, higher_is_better) in weights.items():
+            if key not in col_vals:
+                continue
+            val = col_vals[key][idx]
+            if val is None:
+                continue
+            lo, hi = col_bounds[key]
+            norm = 0.5 if hi == lo else (val - lo) / (hi - lo)
+            if not higher_is_better:
+                norm = 1.0 - norm
+            weighted_sum += norm * weight
+            total_w += weight
+
+        item = dict(row)
+        item["rank_score"] = round((weighted_sum / total_w) * 100.0, 2) if total_w > 0 else 0.0
+        item["rank_preset"] = preset if preset in RANK_PRESETS else "quality"
+        scored.append(item)
+
+    scored.sort(key=lambda r: (float(r.get("rank_score", 0.0)), str(r.get("ticker", ""))), reverse=True)
+    return scored[:top_n] if top_n is not None else scored
+
+
+def scan_diff(
+    today_rows: list[dict[str, Any]],
+    previous_rows: list[dict[str, Any]],
+    score_field: str = "Durability Score",
+    min_delta: float = 1.0,
+) -> dict[str, Any]:
+    """Compare today's shortlist against a previous run to spotlight deltas."""
+    prev_map: dict[str, dict[str, Any]] = {
+        str(r.get("ticker", "")).strip().upper(): r
+        for r in previous_rows
+        if str(r.get("ticker", "")).strip()
+    }
+    today_tickers: set[str] = set()
+    annotated: list[dict[str, Any]] = []
+
+    for row in today_rows:
+        ticker = str(row.get("ticker", "")).strip().upper()
+        if not ticker:
+            continue
+        today_tickers.add(ticker)
+        item = dict(row)
+        prev = prev_map.get(ticker)
+        if prev is None:
+            item["scan_diff_status"] = "NEW"
+            item["score_delta"] = None
+        else:
+            cur_s = _to_float(row.get(score_field))
+            prev_s = _to_float(prev.get(score_field))
+            if cur_s is not None and prev_s is not None:
+                delta = round(cur_s - prev_s, 2)
+                item["score_delta"] = delta
+                if delta >= min_delta:
+                    item["scan_diff_status"] = "SCORE_UP"
+                elif delta <= -min_delta:
+                    item["scan_diff_status"] = "SCORE_DOWN"
+                else:
+                    item["scan_diff_status"] = "UNCHANGED"
+            else:
+                item["score_delta"] = None
+                item["scan_diff_status"] = "UNCHANGED"
+        annotated.append(item)
+
+    dropped = sorted(t for t in prev_map if t not in today_tickers)
+    counts = {
+        "NEW": sum(1 for r in annotated if r["scan_diff_status"] == "NEW"),
+        "SCORE_UP": sum(1 for r in annotated if r["scan_diff_status"] == "SCORE_UP"),
+        "SCORE_DOWN": sum(1 for r in annotated if r["scan_diff_status"] == "SCORE_DOWN"),
+        "UNCHANGED": sum(1 for r in annotated if r["scan_diff_status"] == "UNCHANGED"),
+        "DROPPED": len(dropped),
+    }
+    return {"rows": annotated, "dropped_tickers": dropped, "counts": counts}
+
+
+def _extract_rsi_macd(tech_txt: str) -> tuple[float | None, float | None, float | None]:
+    rsi = macd = fall_52w = None
+    rsi_m = re.search(r"rsi[^0-9]{0,10}(\d{1,2}(?:\.\d+)?)", tech_txt, re.I)
+    if rsi_m:
+        rsi = float(rsi_m.group(1))
+    macd_m = re.search(r"macd[^0-9+-]{0,8}([+-]?\d+(?:\.\d+)?)", tech_txt, re.I)
+    if macd_m:
+        macd = float(macd_m.group(1))
+    fall_m = re.search(r"(\d+(?:\.\d+)?)\s*%\s*fall\s*from\s*52w", tech_txt, re.I)
+    if fall_m:
+        fall_52w = float(fall_m.group(1))
+    return rsi, macd, fall_52w
+
+
+def check_red_flags(bundle: dict[str, Any]) -> list[dict[str, str]]:
+    """Run deterministic BFSI-aware, YoY-first red-flag checks on a stock evidence bundle.
+
+    Each returned item is {"code": ..., "severity": "critical"|"warning"|"info", "detail": ...}.
+    """
+    flags: list[dict[str, str]] = []
+    metrics = bundle.get("metrics") or {}
+    snapshot = bundle.get("snapshot") or {}
+    shareholding = bundle.get("shareholding") or {}
+    financials = bundle.get("financials") or {}
+    peers = bundle.get("peers") or {}
+    bfsi = is_bfsi_company(metrics, snapshot)
+
+    snap_url = str(snapshot.get("url", ""))
+    if not snap_url or not re.search(r"/equity/\d+/", snap_url, re.I):
+        flags.append(
+            {
+                "code": "MISSING_VERIFIED_SNAPSHOT",
+                "severity": "critical",
+                "detail": "No verified Trendlyne /equity/<id>/ snapshot available.",
+            }
+        )
+
+    # YoY-first earnings & revenue checks (avoids false alarms on Indian seasonal QoQ swings)
+    rev_yoy = _to_float(metrics.get("Revenue YoY Growth %") or financials.get("revenue_yoy_pct"))
+    np_yoy = _to_float(metrics.get("Net Profit YoY Growth %") or financials.get("pat_yoy_pct"))
+    rev_qoq = _to_float(metrics.get("Revenue QoQ Growth %"))
+    np_qoq = _to_float(metrics.get("Net Profit QoQ Growth %"))
+
+    if rev_yoy is not None and np_yoy is not None:
+        if rev_yoy <= -10.0 and np_yoy >= 10.0:
+            flags.append(
+                {
+                    "code": "REVENUE_PROFIT_DIVERGENCE",
+                    "severity": "warning",
+                    "detail": f"YoY divergence: Rev YoY {rev_yoy:+.2f}% vs PAT YoY {np_yoy:+.2f}% (check other income/one-offs).",
+                }
+            )
+    elif rev_qoq is not None and np_qoq is not None and rev_qoq <= -15.0 and np_qoq >= 15.0:
+        flags.append(
+            {
+                "code": "SEASONAL_NOTE",
+                "severity": "info",
+                "detail": f"QoQ divergence only (Rev {rev_qoq:+.2f}% vs PAT {np_qoq:+.2f}%); verify YoY seasonality.",
+            }
+        )
+
+    if rev_yoy is not None:
+        if rev_yoy <= -15.0:
+            flags.append(
+                {
+                    "code": "SHARP_REVENUE_DROP",
+                    "severity": "warning",
+                    "detail": f"Revenue YoY fell {rev_yoy:.2f}%.",
+                }
+            )
+    elif rev_qoq is not None and rev_qoq <= -25.0:
+        flags.append(
+            {
+                "code": "SHARP_REVENUE_DROP",
+                "severity": "warning",
+                "detail": f"Revenue QoQ fell {rev_qoq:.2f}% (YoY missing; check seasonality).",
+            }
+        )
+
+    if np_yoy is not None:
+        if np_yoy <= -20.0:
+            flags.append(
+                {
+                    "code": "SHARP_PROFIT_DROP",
+                    "severity": "critical",
+                    "detail": f"Net Profit YoY fell {np_yoy:.2f}%.",
+                }
+            )
+    elif np_qoq is not None and np_qoq <= -25.0:
+        flags.append(
+            {
+                "code": "SHARP_PROFIT_DROP",
+                "severity": "warning",
+                "detail": f"Net Profit QoQ fell {np_qoq:.2f}% (YoY missing; check seasonality).",
+            }
+        )
+
+    # Non-BFSI balance sheet & cash-flow checks (explicitly excluded for Banks/NBFCs/Insurers)
+    if bfsi:
+        pbv = _to_float(metrics.get("PBV Adjusted"))
+        roe = _to_float(metrics.get("ROE Annual %"))
+        if pbv is not None and roe is not None and roe > 0 and pbv > 3.5 and roe < 14.0:
+            flags.append(
+                {
+                    "code": "BFSI_RICH_PB_VS_ROE",
+                    "severity": "warning",
+                    "detail": f"BFSI valuation rich: PBV {pbv:.2f} with ROE {roe:.1f}%.",
+                }
+            )
+    else:
+        cfo = _to_float(financials.get("cfo_annual") or metrics.get("CFO Annual"))
+        pat = _to_float(financials.get("pat_annual") or metrics.get("Net Profit Annual"))
+        if cfo is not None and pat is not None and pat > 0 and cfo < 0.7 * pat:
+            flags.append(
+                {
+                    "code": "EARNINGS_QUALITY_LOW",
+                    "severity": "critical",
+                    "detail": f"CFO ({cfo:.1f}) is <70% of PAT ({pat:.1f}).",
+                }
+            )
+        de = _to_float(financials.get("debt_to_equity") or metrics.get("Debt to Equity"))
+        if de is not None and de >= 1.5:
+            flags.append(
+                {
+                    "code": "HIGH_DEBT",
+                    "severity": "warning",
+                    "detail": f"Debt/Equity is elevated ({de:.2f}).",
+                }
+            )
+
+    mom = _to_float(metrics.get("Momentum Score"))
+    if mom is not None and mom < 35.0:
+        flags.append(
+            {
+                "code": "BEARISH_MOMENTUM",
+                "severity": "warning",
+                "detail": f"Momentum Score is weak ({mom:.2f}).",
+            }
+        )
+
+    # Shareholding & institutional exit checks
+    pledge = _to_float(shareholding.get("promoter_pledge_pct"))
+    pledge_delta = _to_float(shareholding.get("promoter_pledge_qoq_change"))
+    if pledge is not None and pledge >= 25.0:
+        flags.append(
+            {
+                "code": "HIGH_PROMOTER_PLEDGE",
+                "severity": "critical",
+                "detail": f"Promoter pledge is high ({pledge:.1f}%).",
+            }
+        )
+    elif pledge_delta is not None and pledge_delta >= 3.0:
+        flags.append(
+            {
+                "code": "RISING_PROMOTER_PLEDGE",
+                "severity": "warning",
+                "detail": f"Promoter pledge rose {pledge_delta:+.1f}% QoQ.",
+            }
+        )
+
+    fii_chg = _to_float(shareholding.get("fii_qoq_change"))
+    mf_chg = _to_float(shareholding.get("mf_qoq_change"))
+    if fii_chg is not None and mf_chg is not None and fii_chg < -0.2 and mf_chg < -0.2:
+        flags.append(
+            {
+                "code": "INSTITUTIONAL_EXIT",
+                "severity": "warning",
+                "detail": f"Both FII ({fii_chg:+.2f}%) and MF ({mf_chg:+.2f}%) trimmed stake QoQ.",
+            }
+        )
+
+    # Peer valuation sanity check
+    pe = _to_float(metrics.get("PE TTM"))
+    peer_pe = _to_float(peers.get("median_pe"))
+    if pe is not None and peer_pe is not None and peer_pe > 0 and pe > peer_pe * 1.5:
+        flags.append(
+            {
+                "code": "RICH_VS_PEERS",
+                "severity": "warning",
+                "detail": f"PE TTM ({pe:.2f}) is >1.5x peer median ({peer_pe:.2f}).",
+            }
+        )
+
+    # Technical timing checks (RSI / MACD / 52W fall -> FALLING_KNIFE)
+    tech_txt = str(snapshot.get("technicals_summary", ""))
+    rsi, macd, fall_52w = _extract_rsi_macd(tech_txt)
+    if rsi is not None and rsi >= 78.0:
+        flags.append(
+            {
+                "code": "OVERBOUGHT_RSI",
+                "severity": "warning",
+                "detail": f"Day RSI is overbought ({rsi:.1f}).",
+            }
+        )
+    elif rsi is not None and rsi <= 25.0:
+        flags.append(
+            {
+                "code": "OVERSOLD_RSI",
+                "severity": "warning",
+                "detail": f"Day RSI is deeply oversold ({rsi:.1f}).",
+            }
+        )
+    if rsi is not None and macd is not None and rsi < 35.0 and macd < 0:
+        if fall_52w is None or fall_52w >= 20.0:
+            flags.append(
+                {
+                    "code": "FALLING_KNIFE",
+                    "severity": "warning",
+                    "detail": (
+                        f"Weak entry timing: RSI {rsi:.1f}, MACD {macd:.1f}"
+                        + (f", {fall_52w:.1f}% below 52W high" if fall_52w is not None else "")
+                        + "."
+                    ),
+                }
+            )
+
+    return flags
+
+
+def classify_quality_and_timing(
+    bundle: dict[str, Any],
+    red_flags: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Decouple business quality, entry timing, and best-fit track (long_term vs swing)."""
+    metrics = bundle.get("metrics") or {}
+    snapshot = bundle.get("snapshot") or {}
+    flags = red_flags if red_flags is not None else check_red_flags(bundle)
+    codes = {f["code"] for f in flags}
+    critical_codes = {f["code"] for f in flags if f.get("severity") == "critical"}
+
+    dur = _to_float(metrics.get("Durability Score")) or 0.0
+    val = _to_float(metrics.get("Valuation Score")) or 0.0
+    mom = _to_float(metrics.get("Momentum Score")) or 0.0
+
+    # Quality grade A/B/C
+    if dur >= 75 and not (critical_codes & {"EARNINGS_QUALITY_LOW", "HIGH_PROMOTER_PLEDGE", "SHARP_PROFIT_DROP"}):
+        quality_grade = "A"
+    elif dur >= 55 and "HIGH_PROMOTER_PLEDGE" not in critical_codes:
+        quality_grade = "B"
+    else:
+        quality_grade = "C"
+
+    # Entry timing READY / WAIT / FALLING_KNIFE
+    if "FALLING_KNIFE" in codes:
+        entry_timing = "FALLING_KNIFE"
+    elif "OVERBOUGHT_RSI" in codes or "BEARISH_MOMENTUM" in codes or mom < 45.0:
+        entry_timing = "WAIT"
+    else:
+        entry_timing = "READY"
+
+    # Suggest natural strategy track
+    if entry_timing == "READY" and mom >= 60.0:
+        track = "swing"
+    elif quality_grade == "A" and val >= 50.0:
+        track = "long_term"
+    elif mom >= 55.0:
+        track = "swing"
+    else:
+        track = "long_term"
+
+    return {
+        "is_bfsi": is_bfsi_company(metrics, snapshot),
+        "quality_grade": quality_grade,
+        "entry_timing": entry_timing,
+        "track": track,
+    }

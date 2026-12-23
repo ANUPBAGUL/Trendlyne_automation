@@ -1,0 +1,321 @@
+"""Strictly READ-ONLY Upstox V3 market-data tool (historical daily candles & technical math).
+
+Security contract:
+- ONLY issues HTTP GET requests to https://api.upstox.com/v3/historical-candle/...
+- ZERO order, trading, or portfolio-mutation endpoints exist in this module.
+- Never logs or prints UPSTOX_ACCESS_TOKEN.
+- Gracefully degrades when token is missing or daily-expired (HTTP 401).
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from datetime import date, timedelta
+from typing import Any, Callable
+from urllib.parse import quote
+
+import requests
+
+from tl_tools.core.cache import TTLCache
+
+UPSTOX_TOKEN_ENV = "UPSTOX_ACCESS_TOKEN"
+UPSTOX_BASE_URL = "https://api.upstox.com/v3/historical-candle"
+TTL_DAILY_CANDLES_SEC = 6 * 60 * 60  # 6 hours
+
+NIFTY50_KEY = "NSE_INDEX|Nifty 50"
+NIFTY500_KEY = "NSE_INDEX|Nifty 500"
+
+_ISIN_RE = re.compile(r"^[A-Z]{2}[A-Z0-9]{9}\d$")
+
+
+def get_upstox_token() -> str:
+    """Return configured read-only Upstox access token or empty string."""
+    return os.getenv(UPSTOX_TOKEN_ENV, "").strip()
+
+
+def resolve_instrument_key(
+    ticker: str,
+    isin: str | None = None,
+    instrument_map: dict[str, str] | None = None,
+) -> str | None:
+    """Resolve an NSE equity or index symbol to an Upstox instrument_key without external lookup."""
+    clean = (ticker or "").strip().upper()
+    if clean in ("NIFTY50", "NIFTY 50", "NIFTY"):
+        return NIFTY50_KEY
+    if clean in ("NIFTY500", "NIFTY 500"):
+        return NIFTY500_KEY
+    if instrument_map and clean in instrument_map:
+        return instrument_map[clean]
+    if isin:
+        clean_isin = str(isin).strip().upper()
+        if _ISIN_RE.match(clean_isin):
+            return f"NSE_EQ|{clean_isin}"
+    return None
+
+
+def _normalize_candles(raw_candles: list[list[Any]]) -> list[dict[str, Any]]:
+    """Convert Upstox candle arrays [ts, o, h, l, c, v, oi] into ascending normalized dicts."""
+    out: list[dict[str, Any]] = []
+    for row in raw_candles or []:
+        if not isinstance(row, (list, tuple)) or len(row) < 6:
+            continue
+        ts = str(row[0])[:10]
+        try:
+            out.append(
+                {
+                    "date": ts,
+                    "open": float(row[1]),
+                    "high": float(row[2]),
+                    "low": float(row[3]),
+                    "close": float(row[4]),
+                    "volume": float(row[5]),
+                }
+            )
+        except (TypeError, ValueError):
+            continue
+    out.sort(key=lambda c: c["date"])
+    return out
+
+
+def fetch_daily_candles(
+    instrument_key: str,
+    *,
+    days: int = 365,
+    to_date: date | None = None,
+    cache: TTLCache | None = None,
+    http_get: Callable[..., Any] | None = None,
+    token: str | None = None,
+) -> tuple[list[dict[str, Any]], str]:
+    """Fetch read-only daily candles from Upstox V3 API.
+
+    Returns (candles, status) where status is 'ok' | 'cache_hit' | 'no_token' | 'auth_expired' | 'error'.
+    """
+    if not instrument_key:
+        return [], "missing_key"
+
+    end_d = to_date or date.today()
+    start_d = end_d - timedelta(days=int(days))
+    cache_key = f"upstox:daily:{instrument_key}:{end_d.isoformat()}:{days}"
+
+    if cache is not None:
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return cached, "cache_hit"
+
+    access_token = (get_upstox_token() if token is None else token).strip()
+    if not access_token:
+        return [], "no_token"
+
+    encoded_key = quote(instrument_key, safe="")
+    url = f"{UPSTOX_BASE_URL}/{encoded_key}/days/1/{end_d.isoformat()}/{start_d.isoformat()}"
+    headers = {"Accept": "application/json", "Authorization": f"Bearer {access_token}"}
+    getter = http_get or requests.get
+
+    try:
+        resp = getter(url, headers=headers, timeout=15)
+        status_code = int(getattr(resp, "status_code", 0))
+        if status_code == 401:
+            return [], "auth_expired"
+        if status_code == 429:
+            return [], "rate_limited"
+        if status_code != 200:
+            return [], f"http_{status_code}"
+        payload = resp.json() or {}
+        raw = ((payload.get("data") or {}).get("candles")) or []
+        candles = _normalize_candles(raw)
+        if candles and cache is not None:
+            cache.set(cache_key, candles, ttl_sec=TTL_DAILY_CANDLES_SEC)
+        return candles, "ok" if candles else "empty"
+    except Exception:
+        # Never leak authorization headers or token details
+        return [], "error"
+
+
+def _ema_series(values: list[float], period: int) -> list[float]:
+    if not values:
+        return []
+    k = 2.0 / (period + 1.0)
+    out = [values[0]]
+    for val in values[1:]:
+        out.append(val * k + out[-1] * (1.0 - k))
+    return out
+
+
+def _wilder_rsi(closes: list[float], period: int = 14) -> float | None:
+    if len(closes) < period + 1:
+        return None
+    gains = [max(closes[i] - closes[i - 1], 0.0) for i in range(1, period + 1)]
+    losses = [max(closes[i - 1] - closes[i], 0.0) for i in range(1, period + 1)]
+    avg_gain = sum(gains) / period
+    avg_loss = sum(losses) / period
+    for i in range(period + 1, len(closes)):
+        delta = closes[i] - closes[i - 1]
+        gain = max(delta, 0.0)
+        loss = max(-delta, 0.0)
+        avg_gain = (avg_gain * (period - 1) + gain) / period
+        avg_loss = (avg_loss * (period - 1) + loss) / period
+    if avg_loss == 0:
+        return 100.0
+    rs = avg_gain / avg_loss
+    return round(100.0 - (100.0 / (1.0 + rs)), 2)
+
+
+def _period_return(closes: list[float], bars_back: int) -> float | None:
+    if len(closes) <= bars_back or closes[-bars_back - 1] == 0:
+        return None
+    return round(((closes[-1] - closes[-bars_back - 1]) / closes[-bars_back - 1]) * 100.0, 2)
+
+
+def compute_technicals_from_candles(
+    candles: list[dict[str, Any]],
+    benchmark_candles: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Compute exact swing & long-term technical indicators from OHLCV candles (0 LLM tokens)."""
+    if not candles:
+        return {"status": "empty", "technicals_summary": "No OHLCV data"}
+
+    closes = [float(c["close"]) for c in candles]
+    highs = [float(c["high"]) for c in candles]
+    lows = [float(c["low"]) for c in candles]
+    vols = [float(c["volume"]) for c in candles]
+    ltp = closes[-1]
+
+    dma_20 = round(sum(closes[-20:]) / 20.0, 2) if len(closes) >= 20 else None
+    dma_50 = round(sum(closes[-50:]) / 50.0, 2) if len(closes) >= 50 else None
+    dma_200 = round(sum(closes[-200:]) / 200.0, 2) if len(closes) >= 200 else None
+
+    pct_vs_dma50 = round(((ltp - dma_50) / dma_50) * 100.0, 2) if dma_50 else None
+    pct_vs_dma200 = round(((ltp - dma_200) / dma_200) * 100.0, 2) if dma_200 else None
+
+    rsi_14 = _wilder_rsi(closes, 14)
+
+    macd = macd_signal = None
+    if len(closes) >= 35:
+        ema12 = _ema_series(closes, 12)
+        ema26 = _ema_series(closes, 26)
+        macd_line = [a - b for a, b in zip(ema12, ema26)]
+        sig_line = _ema_series(macd_line, 9)
+        macd = round(macd_line[-1], 2)
+        macd_signal = round(sig_line[-1], 2)
+
+    lookback_52w = min(len(highs), 252)
+    high_52w = round(max(highs[-lookback_52w:]), 2)
+    low_52w = round(min(lows[-lookback_52w:]), 2)
+    fall_from_52w = round(((high_52w - ltp) / high_52w) * 100.0, 2) if high_52w > 0 else None
+
+    vol_ratio_20d = None
+    if len(vols) >= 21:
+        avg_vol = sum(vols[-21:-1]) / 20.0
+        if avg_vol > 0:
+            vol_ratio_20d = round(vols[-1] / avg_vol, 2)
+
+    ret_1w = _period_return(closes, 5)
+    ret_1m = _period_return(closes, 21)
+    ret_3m = _period_return(closes, 63)
+
+    rs_1m = rs_3m = None
+    if benchmark_candles:
+        b_closes = [float(c["close"]) for c in benchmark_candles]
+        b_1m = _period_return(b_closes, 21)
+        b_3m = _period_return(b_closes, 63)
+        if ret_1m is not None and b_1m is not None:
+            rs_1m = round(ret_1m - b_1m, 2)
+        if ret_3m is not None and b_3m is not None:
+            rs_3m = round(ret_3m - b_3m, 2)
+
+    # Swing setup classification
+    if rsi_14 is not None and macd is not None and rsi_14 < 35.0 and macd < 0 and (fall_from_52w or 0) >= 20.0:
+        swing_signal = "FALLING_KNIFE"
+    elif pct_vs_dma50 is not None and pct_vs_dma50 >= 18.0:
+        swing_signal = "EXTENDED"
+    elif dma_50 is not None and ltp > dma_50 and (vol_ratio_20d or 0) >= 1.8 and (fall_from_52w or 100) <= 10.0:
+        swing_signal = "BREAKOUT_VOLUME"
+    elif dma_50 is not None and dma_200 is not None and ltp > dma_200 and abs(pct_vs_dma50 or 99) <= 5.0:
+        swing_signal = "UPTREND_PULLBACK"
+    else:
+        swing_signal = "CONSOLIDATION"
+
+    parts = []
+    if fall_from_52w is not None:
+        parts.append(f"{fall_from_52w:.2f}% Fall from 52W High")
+    if dma_50 is not None:
+        parts.append(f"50 DMA: {dma_50:.2f} ({pct_vs_dma50:+.1f}%)")
+    if dma_200 is not None:
+        parts.append(f"200 DMA: {dma_200:.2f} ({pct_vs_dma200:+.1f}%)")
+    if rsi_14 is not None:
+        parts.append(f"Day RSI: {rsi_14:.1f}")
+    if macd is not None:
+        parts.append(f"Day MACD: {macd:.2f}")
+    if vol_ratio_20d is not None:
+        parts.append(f"Vol20d: {vol_ratio_20d:.2f}x")
+    if rs_1m is not None:
+        parts.append(f"RS1M: {rs_1m:+.1f}%")
+
+    return {
+        "status": "ok",
+        "as_of": candles[-1]["date"],
+        "ltp": ltp,
+        "dma_20": dma_20,
+        "dma_50": dma_50,
+        "dma_200": dma_200,
+        "pct_vs_dma50": pct_vs_dma50,
+        "pct_vs_dma200": pct_vs_dma200,
+        "rsi_14": rsi_14,
+        "macd": macd,
+        "macd_signal": macd_signal,
+        "high_52w": high_52w,
+        "low_52w": low_52w,
+        "fall_from_52w_high_pct": fall_from_52w,
+        "vol_ratio_20d": vol_ratio_20d,
+        "ret_1w_pct": ret_1w,
+        "ret_1m_pct": ret_1m,
+        "ret_3m_pct": ret_3m,
+        "rs_vs_nifty_1m": rs_1m,
+        "rs_vs_nifty_3m": rs_3m,
+        "swing_signal": swing_signal,
+        "technicals_summary": " | ".join(parts),
+    }
+
+
+def check_radar_price_triggers(
+    radar_entries: list[dict[str, Any]],
+    technicals_by_ticker: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Deterministically detect which AI_Research_Radar revisit triggers fired today."""
+    fired: list[dict[str, Any]] = []
+    for entry in radar_entries:
+        ticker = str(entry.get("ticker", "")).strip().upper()
+        trigger = str(entry.get("revisit_trigger", "")).strip()
+        tech = technicals_by_ticker.get(ticker)
+        if not ticker or not trigger or not tech or tech.get("status") != "ok":
+            continue
+        low = trigger.lower()
+        ltp = tech.get("ltp")
+        reasons: list[str] = []
+
+        if ("50 dma" in low or "50dma" in low) and tech.get("dma_50") is not None and ltp is not None:
+            if any(k in low for k in ("above", "reclaim", "cross", "close over")) and ltp > tech["dma_50"]:
+                reasons.append(f"LTP {ltp:.2f} reclaimed 50 DMA {tech['dma_50']:.2f}")
+        if ("200 dma" in low or "200dma" in low) and tech.get("dma_200") is not None and ltp is not None:
+            if any(k in low for k in ("above", "reclaim", "cross")) and ltp > tech["dma_200"]:
+                reasons.append(f"LTP {ltp:.2f} above 200 DMA {tech['dma_200']:.2f}")
+        if "rsi" in low and tech.get("rsi_14") is not None:
+            m = re.search(r"rsi\s*(?:above|over|>|>=)\s*(\d{1,2}(?:\.\d+)?)", low)
+            if m and tech["rsi_14"] >= float(m.group(1)):
+                reasons.append(f"RSI {tech['rsi_14']:.1f} >= {m.group(1)}")
+        if ltp is not None:
+            m_above = re.search(r"(?:above|over|>|>=)\s*₹?\s*(\d[\d,]*(?:\.\d+)?)", low)
+            m_below = re.search(r"(?:below|under|<|<=)\s*₹?\s*(\d[\d,]*(?:\.\d+)?)", low)
+            if m_above and "dma" not in low and "rsi" not in low:
+                lvl = float(m_above.group(1).replace(",", ""))
+                if ltp >= lvl:
+                    reasons.append(f"LTP {ltp:.2f} >= {lvl:.2f}")
+            if m_below and "dma" not in low and "rsi" not in low:
+                lvl = float(m_below.group(1).replace(",", ""))
+                if ltp <= lvl:
+                    reasons.append(f"LTP {ltp:.2f} <= {lvl:.2f}")
+
+        if reasons:
+            fired.append({"ticker": ticker, "trigger": trigger, "reasons": reasons})
+    return fired

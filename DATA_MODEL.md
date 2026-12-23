@@ -1,0 +1,145 @@
+# Data Model & Artifacts
+
+This lightweight architecture uses **flat CSV exports**, **JSON-serializable LangGraph state**, **SQLite checkpointing (`SqliteSaver`)**, and **Markdown reports**—no heavy database migrations needed.
+
+---
+
+## 1. `ResearchState` (LangGraph + `SqliteSaver`)
+
+Persisted automatically to `data/checkpoints.db` keyed by `thread_id` (e.g., `scan_20261221_1600`):
+
+### v1 Fields (Implemented)
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `user_goal` | `str` | Natural-language prompt for the scan |
+| `attempt` | `int` | `1` (primary screener) or `2` (`backup_value`) |
+| `selected_screener` | `str` | Key in `config.SCREENERS` |
+| `active_filters` | `dict[str, Any]` | Bounded `pandas` cutoffs requested by Commander |
+| `applied_filters` | `dict[str, Any]` | Cutoffs actually enforced (column existed in CSV) |
+| `skipped_filters` | `list[str]` | Filters skipped because column was missing from CSV |
+| `filtered_candidates` | `list[dict]` | Top 8–10 rows after numeric filtering |
+| `deep_snapshots` | `list[dict]` | 3–5 compact snapshots (strictly ≤ 2,500 chars each) |
+| `needs_retry` | `bool` | Whether Pass 1 triggered Pass 2 |
+| `llm_fallback_used` | `bool` | Whether Analyst fell back to deterministic mode (skips Pass 2) |
+| `evaluations` | `list[dict]` | Full structured evaluations (merged across passes) |
+| `proposed_actions` | `list[dict]` | Ranked recommendations awaiting `y/n` approval |
+| `execution_logs` | `list[str]` | Status log for watchlist adds, reports, alerts |
+| `auth_paused` | `bool` | True if login/CAPTCHA halted the run |
+| `dry_run` | `bool` | True to skip watchlist clicks and live Telegram pushes |
+
+### v2 Additional Fields (Planned)
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `market_pulse` | `dict` | Compact `/markets-today-loggedin/` snapshot (≤ 2,500 chars) |
+| `market_regime` | `dict` | Deterministic `{stance, score, reasons}` (`RISK_ON` \| `NEUTRAL` \| `RISK_OFF`) |
+| `research_plan` | `dict` | Bounded `ResearchPlan` chosen by Orchestrator |
+| `replan_count` | `int` | Number of re-plan loops executed (capped at `<= 1` or `2`) |
+| `page_loads_used` | `int` | Counter enforced against session `max_page_loads` |
+| `evidence_bundles` | `list[dict]` | Per-stock combined metrics, sections, peer rank, `red_flags`, `scan_diff_status` |
+| `verification_results` | `list[dict]` | Output of zero-token `verifier.py` hallucination guard |
+| `data_gaps` | `list[str]` | Missing columns, failed pages, or unavailable sections |
+| `tool_gaps` | `list[str]` | Missing capabilities logged for offline Platform Scout / Tool Builder |
+
+---
+
+## 2. Compact Stock Snapshot (`deep_snapshots[i]`)
+
+```json
+{
+  "ticker": "INFY",
+  "url": "https://trendlyne.com/equity/...",
+  "captured_at": "2026-12-21T16:05:12+05:30",
+  "dvm_summary": "D: 74 | V: 52 | M: 68 (Strong Performer)",
+  "technicals_summary": "Above 50 & 200 DMA, RSI 58, Moderate bullish",
+  "ownership_summary": "Promoter 14.6% (stable, 0% pledge), FII +0.4% QoQ, DII +0.2% QoQ",
+  "recent_triggers": [
+    "2026-12-18: Announced ...",
+    "2026-12-10: Deal win ...",
+    "2026-11-28: Board update ..."
+  ],
+  "char_count": 640
+}
+```
+
+---
+
+## 3. Proposed Action (`proposed_actions[i]`)
+
+```json
+{
+  "ticker": "INFY",
+  "stock_name": "Infosys Ltd",
+  "action": "ADD_TO_WATCHLIST",
+  "watchlist": "AI_Research_Shortlist",
+  "conviction_score": 8,
+  "thesis": "High durability compounder with improving institutional flow.",
+  "risks": "IT discretionary spend slowdown ..."
+}
+```
+
+---
+
+## 4. v2 Planned Schemas (`ResearchPlan`, `MarketPulse`, `VerificationResult`, Memory)
+
+### `MarketPulse` (`market_pulse`)
+```json
+{
+  "captured_at": "2026-12-23T09:30:00+05:30",
+  "indices": {"NIFTY50": "-0.45%", "BANKNIFTY": "-0.80%", "MIDCAP100": "+0.20%"},
+  "breadth": {"advances": 1120, "declines": 1340, "ratio": 0.84},
+  "india_vix": 14.8,
+  "fii_dii_net_cr": {"fii": -1250.4, "dii": 1680.2},
+  "top_sectors": ["Pharma", "IT"],
+  "weak_sectors": ["Realty", "PSU Bank"],
+  "top_headlines": ["...", "..."],
+  "char_count": 620
+}
+```
+
+### `ResearchPlan` (`research_plan`)
+```json
+{
+  "market_stance": "NEUTRAL",
+  "plan_summary": "Defensive quality scan; verify shareholding on top 2 finalists.",
+  "steps": [
+    {"tool": "export_screener", "args": {"key": "quality_growth"}},
+    {"tool": "stock_section", "args": {"ticker": "TOP_2", "section": "shareholding"}}
+  ],
+  "stop_condition": "Conclude with NO_ACTION if breadth < 0.7 and no finalist passes red-flag check."
+}
+```
+
+### `VerificationResult` (`verification_results[i]`)
+```json
+{
+  "ticker": "VISAKAIND",
+  "passed": true,
+  "unverified_numbers": [],
+  "invalid_sources": [],
+  "contradictions": [],
+  "action_downgraded": false
+}
+```
+
+### `tl_tools/staging/<tool_name>/` Bundle (Tool Builder Output)
+- `tool.py` — read-only function obeying compact JSON (`<= 2,500 chars`) & cache-key contract.
+- `test_tool.py` — offline `pytest` unit test using a local fixture.
+- `SPEC.md` — 1-line registry entry, cache TTL, page-load cost, and token-savings rationale.
+
+---
+
+## 5. Saved Local Files
+
+| Path | Contents | Gitignored? |
+| --- | --- | --- |
+| `exports/<screener>_<ts>.csv` | Raw Trendlyne CSV exports | Yes |
+| `exports/report_<ts>.md` | Timestamped Markdown summary report / honest memo | Yes |
+| `exports/scout_memo_<ts>.md` | [v2] Platform Scout improvement proposals | Yes |
+| `data/checkpoints.db` | LangGraph `SqliteSaver` run history & paused states | Yes |
+| `data/cache.db` | [v2] TTL cache (market pulse, CSVs, financials, shareholding) | Yes |
+| `data/examples.json` | [v2] 2–3 compact golden few-shot JSON examples | Optional |
+| `data/playbook.json` | [v2] Distilled 1-line lessons injected into Orchestrator | Yes |
+| `data/screenshots/*.png` | Watchlist confirmation & auth/error screenshots | Yes |
+| `chrome_profile/` | Dedicated signed-in Chrome profile | Yes |

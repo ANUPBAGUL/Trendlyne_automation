@@ -1,0 +1,276 @@
+"""Zero-token deterministic hallucination guard with ±1% tolerance & hard action caps."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+# Matches standalone numeric literals (skips slash-scores like "7/10" handled separately)
+_NUMBER_RE = re.compile(r"(?<![A-Za-z0-9/])([+-]?\d+(?:,\d{3})*(?:\.\d+)?)\s*(%|x|cr\.?)?", re.I)
+_YEAR_RANGE = range(2015, 2036)
+_SCORE_RATIO_RE = re.compile(r"\b\d{1,3}(?:\.\d+)?\s*/\s*(?:10|100)\b")
+_CONTEXT_COUNT_RE = re.compile(
+    r"\b\d+\s*(?:quarters?|qtrs?|years?|yrs?|months?|days?|weeks?|w|d|m|stocks?|peers?|lines?|bullets?|points?|pass|attempt|top|dma|sma|ema)\b",
+    re.I,
+)
+_SOURCE_TAG_RE = re.compile(r"\[([a-z][a-z0-9_]{2,24})\]", re.I)
+_RESERVED_TAGS = {"unverified_number", "contradiction", "unverified", "warning"}
+
+_ACTIONABLE_LABELS = {"ADD_TO_WATCHLIST", "PRIORITY_WATCHLIST"}
+
+
+def _collect_numbers(obj: Any, out: list[float]) -> None:
+    """Recursively harvest all numeric values present in an evidence dict/list/string."""
+    if obj is None or isinstance(obj, bool):
+        return
+    if isinstance(obj, (int, float)):
+        out.append(float(obj))
+        return
+    if isinstance(obj, str):
+        for m in _NUMBER_RE.finditer(obj):
+            raw = m.group(1).replace(",", "")
+            try:
+                out.append(float(raw))
+            except ValueError:
+                continue
+        return
+    if isinstance(obj, dict):
+        for v in obj.values():
+            _collect_numbers(v, out)
+        return
+    if isinstance(obj, (list, tuple, set)):
+        for item in obj:
+            _collect_numbers(item, out)
+
+
+def _extract_claimed_numbers(text: str) -> list[float]:
+    """Extract material numeric claims, ignoring years, 7/10 scores, DMAs, and '2 quarters'."""
+    cleaned = _SCORE_RATIO_RE.sub(" ", text or "")
+    cleaned = _CONTEXT_COUNT_RE.sub(" ", cleaned)
+    claims: list[float] = []
+    for m in _NUMBER_RE.finditer(cleaned):
+        raw = m.group(1).replace(",", "")
+        unit = (m.group(2) or "").lower()
+        try:
+            val = float(raw)
+        except ValueError:
+            continue
+        if not unit and val.is_integer() and int(val) in _YEAR_RANGE:
+            continue
+        if not unit and val.is_integer() and abs(val) in (0, 1, 2, 3):
+            continue
+        claims.append(val)
+    return claims
+
+
+def _matches_any(claim: float, evidence_nums: list[float], abs_tol: float, rel_tol: float) -> bool:
+    is_int_claim = claim.is_integer()
+    for ev in evidence_nums:
+        allowed = max(abs_tol, abs(ev) * rel_tol)
+        if abs(claim - ev) <= allowed or abs(abs(claim) - abs(ev)) <= allowed:
+            return True
+        # Allow whole-integer rounding in prose (e.g., "26%" matching 26.33%)
+        if is_int_claim and (int(claim) == round(ev) or int(abs(claim)) == round(abs(ev))):
+            return True
+    return False
+
+
+def _find_contradictions(text: str, bundle: dict[str, Any]) -> list[str]:
+    low = (text or "").lower()
+    metrics = bundle.get("metrics") or {}
+    snapshot = bundle.get("snapshot") or {}
+    issues: list[str] = []
+
+    # Check YoY if present, otherwise fall back to QoQ
+    rev_yoy = metrics.get("Revenue YoY Growth %")
+    rev_qoq = metrics.get("Revenue QoQ Growth %")
+    rev_val, rev_lbl = (rev_yoy, "YoY") if isinstance(rev_yoy, (int, float)) else (rev_qoq, "QoQ")
+    if isinstance(rev_val, (int, float)) and rev_val < 0:
+        if re.search(r"\b(?:growing revenue|revenue growth|strong revenue growth|expanding revenue)\b", low):
+            if not re.search(r"\b(?:negative|decline|declining|drop|contract|fell)\b", low):
+                issues.append(f"Claims revenue growth while Revenue {rev_lbl} Growth % is {rev_val:.2f}%")
+
+    np_yoy = metrics.get("Net Profit YoY Growth %")
+    np_qoq = metrics.get("Net Profit QoQ Growth %")
+    np_val, np_lbl = (np_yoy, "YoY") if isinstance(np_yoy, (int, float)) else (np_qoq, "QoQ")
+    if isinstance(np_val, (int, float)) and np_val < 0:
+        if re.search(r"\b(?:growing profit|profit growth|rising profit|strong profit growth)\b", low):
+            if not re.search(r"\b(?:negative|decline|declining|drop|contract|fell)\b", low):
+                issues.append(f"Claims profit growth while Net Profit {np_lbl} Growth % is {np_val:.2f}%")
+
+    tech_low = str(snapshot.get("technicals_summary", "")).lower()
+    rsi_m = re.search(r"rsi[^0-9]{0,10}(\d{1,2}(?:\.\d+)?)", tech_low)
+    macd_m = re.search(r"macd[^0-9+-]{0,8}([+-]?\d+(?:\.\d+)?)", tech_low)
+    if rsi_m and macd_m:
+        rsi = float(rsi_m.group(1))
+        macd = float(macd_m.group(1))
+        if rsi < 40 and macd < 0 and re.search(r"\b(?:strong bullish|bullish momentum|bullish breakout)\b", low):
+            issues.append(f"Claims bullish momentum while RSI={rsi:.1f} and MACD={macd:.1f}")
+
+    return issues
+
+
+def verify_evaluation(
+    evaluation: dict[str, Any],
+    evidence_bundle: dict[str, Any],
+    executed_sources: set[str],
+    *,
+    critic_result: dict[str, Any] | None = None,
+    min_conviction_for_action: int = 7,
+    tolerance: float = 0.1,
+    rel_tolerance: float = 0.01,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Verify one stock evaluation against real evidence & enforce hard caps (0 LLM tokens).
+
+    Supports both v1 labels (ADD_TO_WATCHLIST/ALERT_ONLY/SKIP) and v3 labels
+    (PRIORITY_WATCHLIST/TRACK_WAIT_FOR_ENTRY/VERIFY_GAP/PASS/NO_ACTION).
+    """
+    ticker = str(evaluation.get("ticker", "")).strip().upper()
+    updated = dict(evaluation)
+    claim_texts = (
+        [str(updated.get("one_line_verdict", ""))]
+        + [str(x) for x in updated.get("bull_points") or []]
+        + [str(x) for x in updated.get("bear_risks") or []]
+    )
+    combined_text = " ".join(claim_texts)
+
+    # 1. Numeric grounding (±1% relative tolerance with absolute floor)
+    evidence_nums: list[float] = []
+    _collect_numbers(evidence_bundle, evidence_nums)
+    unverified_nums: list[float] = []
+    for num in _extract_claimed_numbers(combined_text):
+        if not _matches_any(num, evidence_nums, abs_tol=tolerance, rel_tol=rel_tolerance):
+            unverified_nums.append(num)
+    unverified_nums = list(dict.fromkeys(unverified_nums))
+
+    # 2. Source-tag verification
+    allowed_sources = {s.lower() for s in executed_sources}
+    invalid_sources: list[str] = []
+    for match in _SOURCE_TAG_RE.finditer(combined_text):
+        tag = match.group(1).lower()
+        if tag in _RESERVED_TAGS:
+            continue
+        if tag not in allowed_sources:
+            invalid_sources.append(tag)
+    invalid_sources = list(dict.fromkeys(invalid_sources))
+
+    # 3. Per-line deterministic contradiction checks
+    contradictions: list[str] = []
+    for line in claim_texts:
+        contradictions.extend(_find_contradictions(line, evidence_bundle))
+    contradictions = list(dict.fromkeys(contradictions))
+
+    # 4. Hard deterministic action caps (override LLM recommendation unconditionally)
+    red_flags = evidence_bundle.get("red_flags") or []
+    flag_codes = {f.get("code") for f in red_flags}
+    has_critical_flag = any(f.get("severity") == "critical" for f in red_flags)
+    snap_url = str((evidence_bundle.get("snapshot") or {}).get("url", ""))
+    has_verified_snapshot = bool(re.search(r"/equity/\d+/", snap_url, re.I))
+    score = int(updated.get("conviction_score", 0))
+    orig_action = str(updated.get("recommended_action", "SKIP"))
+    is_v3_label = orig_action in {"PRIORITY_WATCHLIST", "TRACK_WAIT_FOR_ENTRY", "VERIFY_GAP", "PASS", "NO_ACTION"}
+
+    gate_reasons: list[str] = []
+    capped_target: str | None = None
+
+    if critic_result:
+        if critic_result.get("is_value_trap") or critic_result.get("entry_verdict") == "REJECT":
+            gate_reasons.append("critic_rejected_or_value_trap")
+            capped_target = "PASS" if is_v3_label else "ALERT_ONLY"
+        elif critic_result.get("entry_verdict") == "DOWNGRADE_TO_WAIT":
+            gate_reasons.append("critic_downgrade_to_wait")
+            capped_target = capped_target or ("TRACK_WAIT_FOR_ENTRY" if is_v3_label else "ALERT_ONLY")
+
+    if "EARNINGS_QUALITY_LOW" in flag_codes or "HIGH_PROMOTER_PLEDGE" in flag_codes:
+        gate_reasons.append("earnings_quality_or_pledge_flag")
+        capped_target = capped_target or ("VERIFY_GAP" if is_v3_label else "ALERT_ONLY")
+
+    if unverified_nums:
+        gate_reasons.append(f"unverified_numbers={unverified_nums}")
+        capped_target = capped_target or ("VERIFY_GAP" if is_v3_label else "ALERT_ONLY")
+    if invalid_sources:
+        gate_reasons.append(f"invalid_sources={invalid_sources}")
+        capped_target = capped_target or ("VERIFY_GAP" if is_v3_label else "ALERT_ONLY")
+    if contradictions:
+        gate_reasons.append(f"contradictions={len(contradictions)}")
+        capped_target = capped_target or ("VERIFY_GAP" if is_v3_label else "ALERT_ONLY")
+    if not has_verified_snapshot:
+        gate_reasons.append("missing_verified_snapshot")
+        capped_target = capped_target or ("VERIFY_GAP" if is_v3_label else "ALERT_ONLY")
+    if has_critical_flag and capped_target is None:
+        gate_reasons.append("critical_red_flag")
+        capped_target = "VERIFY_GAP" if is_v3_label else "ALERT_ONLY"
+
+    if "FALLING_KNIFE" in flag_codes:
+        gate_reasons.append("falling_knife")
+        if capped_target is None:
+            capped_target = "TRACK_WAIT_FOR_ENTRY" if is_v3_label else "ALERT_ONLY"
+
+    action_downgraded = False
+    if orig_action in _ACTIONABLE_LABELS:
+        if score < min_conviction_for_action:
+            updated["recommended_action"] = "TRACK_WAIT_FOR_ENTRY" if is_v3_label else "ALERT_ONLY"
+            action_downgraded = True
+        elif capped_target is not None:
+            updated["recommended_action"] = capped_target
+            action_downgraded = True
+
+    passed = not (unverified_nums or invalid_sources or contradictions)
+    result = {
+        "ticker": ticker,
+        "passed": passed,
+        "unverified_numbers": unverified_nums,
+        "invalid_sources": invalid_sources,
+        "contradictions": contradictions,
+        "missing_verified_snapshot": not has_verified_snapshot,
+        "critical_red_flag": has_critical_flag,
+        "gate_reasons": gate_reasons,
+        "action_downgraded": action_downgraded,
+        "final_action": updated["recommended_action"],
+    }
+    return updated, result
+
+
+def verify_batch(
+    evaluations: list[dict[str, Any]],
+    evidence_by_ticker: dict[str, dict[str, Any]],
+    executed_sources: set[str],
+    *,
+    critic_by_ticker: dict[str, dict[str, Any]] | None = None,
+    min_conviction_for_action: int = 7,
+    tolerance: float = 0.1,
+    rel_tolerance: float = 0.01,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Filter to allowlisted tickers and verify every evaluation deterministically."""
+    verified_evals: list[dict[str, Any]] = []
+    results: list[dict[str, Any]] = []
+    critic_map = critic_by_ticker or {}
+
+    for item in evaluations:
+        ticker = str(item.get("ticker", "")).strip().upper()
+        if ticker not in evidence_by_ticker:
+            results.append(
+                {
+                    "ticker": ticker,
+                    "passed": False,
+                    "dropped_unknown_ticker": True,
+                    "unverified_numbers": [],
+                    "invalid_sources": [],
+                    "contradictions": [],
+                    "action_downgraded": False,
+                }
+            )
+            continue
+        updated, res = verify_evaluation(
+            item,
+            evidence_by_ticker[ticker],
+            executed_sources,
+            critic_result=critic_map.get(ticker),
+            min_conviction_for_action=min_conviction_for_action,
+            tolerance=tolerance,
+            rel_tolerance=rel_tolerance,
+        )
+        verified_evals.append(updated)
+        results.append(res)
+
+    return verified_evals, results

@@ -1,0 +1,16 @@
+# Local secrets
+.env
+
+# Runtime artifacts & personal session data
+chrome_profile/
+exports/
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/

@@ -1,0 +1,157 @@
+# Multi-Agent Design & Contracts
+
+## Design Philosophy: Zero-LLM Browser + Bounded Reasoning
+
+- **Deterministic Python (`tools.py`)**: All Chrome CDP navigation, CSV downloads, `pandas` filtering, ticker autocomplete lookups, compact snapshot extraction, idempotent watchlist adds, report writing, and Telegram pushes. LLMs **never** see raw HTML, screenshots, or accessibility trees.
+- **Structured Free-Tier LLMs (`graph.py`)**:
+  - **Commander**: `gemini-3.1-flash-lite` (Google AI Studio free tier)
+  - **Analyst**: `openai/gpt-oss-120b` (Groq free tier) wrapped with `.with_fallbacks([gemini_flash])`
+  - **Optional offline swap**: Local Ollama model (for zero-cloud mode)
+
+---
+
+## Pipeline Topology
+
+```text
+START
+  │
+  ▼
+[commander]        (gemini-3.1-flash-lite -> screener key + bounded filter overrides)
+  │
+  ▼
+[screener]         (deterministic Playwright CDP CSV export + pandas filter -> top 8-10 rows)
+  │
+  ▼
+[researcher]       (deterministic Playwright CDP autocomplete + snapshot -> 3-5 stocks, <=2,500 chars each)
+  │
+  ▼
+[analyst]          (openai/gpt-oss-120b + gemini-3.1-flash-lite fallback -> structured scores + proposed_actions)
+  │
+  ▼
+<should_retry?>
+  ├─► attempt == 1 AND count(conviction_score >= 7) < 2  ──► switch to "backup_value", attempt = 2 ──► [screener]
+  └─► else ──────────────────────────────────────────────► [HITL PAUSE: interrupt_before=["executor"]]
+                                                               │
+                                                  user input: y / n
+                                                    ├─ y ──► [executor] (watchlist adds + report + Telegram) ──► END
+                                                    └─ n ──► log cancelled ──► END
+```
+
+---
+
+## Shared State Schema (`ResearchState`)
+
+```python
+class ResearchState(TypedDict):
+    user_goal: str                       # Natural-language scan objective
+    attempt: int                         # 1 (primary screener) or 2 (backup_value)
+    selected_screener: str               # Key in config.SCREENERS
+    active_filters: dict[str, Any]       # Validated numeric cutoffs bounded by config.FILTER_BOUNDS
+    applied_filters: dict[str, Any]      # Filters whose CSV columns actually existed and ran
+    skipped_filters: list[str]           # Filters skipped because column was missing from CSV
+    filtered_candidates: list[dict]      # Top 8-10 rows after deterministic filtering
+    deep_snapshots: list[dict]           # 3-5 compact snapshots (<=2,500 chars max each)
+    needs_retry: bool                    # True if Pass 1 triggered Pass 2 ("backup_value")
+    llm_fallback_used: bool              # True when Analyst used deterministic fallback (suppresses retry)
+    evaluations: list[dict]              # Structured analyst evaluations (merged across passes)
+    proposed_actions: list[dict]         # [{ticker, stock_name, action, watchlist, conviction_score, thesis, risks}]
+    execution_logs: list[str]            # Audit strings from executor or cancellation
+```
+
+State is persisted to `data/checkpoints.db` via LangGraph **`SqliteSaver`** so runs can pause cleanly at `interrupt_before=["executor"]` and resume later in the same or a new terminal session.
+
+---
+
+## Node Specifications
+
+### 1. `commander` (`gemini-3.1-flash-lite`)
+- **Input**: `user_goal`, available keys in `config.SCREENERS`, default `config.FILTERS`.
+- **Output**: Structured JSON `{selected_screener, filter_overrides, reasoning}` merged safely with hardcoded bounds (LLM cannot loosen safety caps like `max_deep_snapshots` or remove hard disqualifiers).
+- **Failure fallback**: If API fails, default to `"quality_growth"` with base `config.FILTERS`.
+
+### 2. `screener` (Deterministic — `tools.py`)
+- Calls `export_and_filter_screener(SCREENERS[selected_screener], active_filters)`.
+- Cleans CSV column whitespace with `pandas`, drops missing/invalid numeric rows, applies hard cutoffs, ranks candidates, and returns top `8–10` rows.
+- If `0` rows remain, sets `filtered_candidates = []` and lets router trigger Pass 2 (`backup_value`) or finish cleanly.
+
+### 3. `researcher` (Deterministic — `tools.py`)
+- Selects top `3–5` rows from `filtered_candidates` (strict page-visit cap to protect your Trendlyne account).
+- For each ticker, calls `inspect_stock_snapshot(ticker)` using `navigate_to_stock_by_ticker(page, ticker)` via Trendlyne's top autocomplete bar.
+- Extracts compact structured blocks only (DVM scores, technical summary, promoter/FII holding change, top 3 recent news/corporate triggers — **capped at ~2,500 chars/stock**).
+- If login expiry or CAPTCHA is detected, halts immediately and logs auth-required status (never bypasses).
+
+### 4. `analyst` (`openai/gpt-oss-120b` with `.with_fallbacks([gemini_flash])`)
+- Reads **only** `filtered_candidates` (top 8–10 numeric rows) + `deep_snapshots` (3–5 compact dicts).
+- Wraps scraped news/corporate text inside `<untrusted_market_data>...</untrusted_market_data>` tags to defend against prompt injection.
+- Produces structured JSON per analyzed stock:
+  - `ticker`, `conviction_score` (`1–10`)
+  - `bull_points` (citing exact numbers from input)
+  - `bear_risks` (explicit red flags / thesis breakers)
+  - `recommended_action`: `ADD_TO_WATCHLIST` | `ALERT_ONLY` | `SKIP`
+  - `one_line_verdict`
+- Only stocks with `conviction_score >= 7` (configurable) are placed into `proposed_actions` for watchlist addition.
+
+### 5. Conditional Retry Router (`should_retry`)
+- If `attempt == 1` **and** `count(score >= 7) < 2`:
+  - Sets `attempt = 2`, `selected_screener = "backup_value"`, `needs_retry = True`
+  - Loops back to `screener` once.
+- Otherwise:
+  - Sets `needs_retry = False` and proceeds to `executor` (which pauses at `interrupt_before=["executor"]`).
+
+### 6. `executor` (Deterministic — `tools.py`, gated by `interrupt_before=["executor"]`)
+- **CLI Review**: Prints a clean table of `proposed_actions` (ticker, score, thesis, top risk, target watchlist) and prompts: `Approve execution? (y/n)`.
+- **Unattended mode (`--report-only`)**: Saves the Markdown report (+ optional Telegram alert unless `--dry-run`) with the `--thread-id ... --resume` command without blocking on `input()`.
+- **On `y`**:
+  - Calls `add_to_trendlyne_watchlist(ticker, watchlist_name)` for each approved `ADD_TO_WATCHLIST` item (idempotent: skips if already `"Added"`).
+  - Calls `send_summary_alert(report_text)` to save a timestamped Markdown report in `exports/` and optionally send a free Telegram Bot message (`send_telegram=False` when `--dry-run`).
+  - Appends results to `execution_logs`.
+- **On `n`**: Skips all mutations, saves report titled `REVIEWED_DECLINED` (`send_telegram=False`), persists log via `app.update_state`, and exits cleanly.
+
+---
+
+## v2 Evolution Plan: 4 Roles (2 Daily + 2 Offline)
+
+To research top-down like a human **without** bloating daily tokens or risking account flags, v2 splits daily runtime roles from offline improvement roles:
+
+### Daily Runtime Roles (2–4 LLM calls, ~2.5k–5k tokens total)
+
+| Role | Purpose | Key Guardrails |
+| --- | --- | --- |
+| **Orchestrator** *(replaces `commander`)* | Reads cached `market_pulse` + deterministic `market_regime`, `playbook.json` rules, and a **compact 1-line tool registry** (~250 tokens — never heavy `bind_tools` JSON schemas). Outputs a bounded `ResearchPlan` (2–5 steps, optional 1-shot re-plan). | Hard caps: `max_page_loads`, `max_tool_calls`, `max_replans` |
+| **Analyst / Critic** *(upgrades `analyst`)* | Judges only distilled, pre-scored, delta-filtered, red-flag-annotated finalists. Separates **Observed Facts** vs **Bull Thesis** vs **Disconfirming Evidence** vs **Data Gaps**. Explicitly allows **`NO_ACTION`**. | Concise Pydantic caps (`<= 3` bullets × `<= 12` words; verdict `<= 20` words) + passed through zero-token `verifier.py` |
+
+### Offline / On-Demand Meta Roles (0 daily scan tokens)
+
+| Role | Runs When | Output | Safety Boundary |
+| --- | :---: | --- | --- |
+| **Platform Scout** | Weekly / on-demand | Audits `checkpoints.db`, `exports/`, and public docs/free official sources (NSE/BSE filings, RBI/macro feeds, unused Trendlyne tabs) → writes `exports/scout_memo_<date>.md` with `tool_gap` ideas | Never auto-edits code; no autonomous Trendlyne crawling loops |
+| **Tool Builder** | On-demand per `tool_gap` | Writes **read-only** plugin drafts (`tool.py`, `test_tool.py`, `SPEC.md`) strictly inside `tl_tools/staging/<name>/` | Cannot touch `tl_tools/core/`, `.env`, `chrome_profile/`, or watchlist writes; requires AST check + `pytest` + human `y/n` to promote to `approved/` |
+
+---
+
+## Zero-Token Hallucination Guard (`tl_tools/core/verifier.py`, v2 Planned)
+
+Runs in pure Python immediately after `Analyst / Critic` (**0 tokens** on clean runs):
+1. **Ticker allowlist**: Drops any ticker not in `filtered_candidates` *(implemented in v1)*.
+2. **Numeric grounding**: Extracts numbers/percentages from `bull_points`, `bear_risks`, and `one_line_verdict`, verifying each matches the stock's actual evidence bundle within tolerance (`±0.1`). Flags ungrounded values as `[UNVERIFIED_NUMBER]`.
+3. **Source verification**: Confirms every cited tag (`[screener]`, `[snapshot]`, `[market_pulse]`, `[shareholding]`) corresponds to an executed, non-failed tool call.
+4. **Contradiction rules**: Flags deterministic sign mismatches (e.g., `"growing revenue"` when `Revenue QoQ Growth % < 0`, or `"bullish"` when `RSI < 40` and `MACD < 0`).
+5. **Hard action gate**: Blocks `ADD_TO_WATCHLIST` when score `< 7`, no verified equity snapshot exists, a critical red flag fired, or verification errors remain.
+
+---
+
+## Low-Cost "Training" & Memory Strategy (No Early Fine-Tuning)
+
+Skip cloud weight fine-tuning until 500+ verified `(evidence → verdict → forward outcome)` traces exist (at which point a local 3B–8B Ollama LoRA becomes optional for 0 cloud tokens). Achieve immediate savings at ₹0 via:
+1. **Concise output contracts**: Cap bullet counts and word lengths (~40–60% fewer output tokens).
+2. **Golden examples (`data/examples.json`)**: 2–3 tiny verified JSON examples (`ADD_TO_WATCHLIST`, `ALERT_ONLY`, `NO_ACTION`) in ~150–200 tokens.
+3. **Distilled playbook memory (`data/playbook.json`)**: 1-line rules learned from past runs and `y/n` decisions; inject only top 2–3 matching rules (~60–100 tokens).
+4. **Static prompt prefix**: Keep `system prompt + 1-line tool registry + golden examples` identical at the top of every call so implicit prefix caching applies.
+
+---
+
+## Rate-Limit & Failure Policy
+
+- **Groq HTTP 429 / Timeout** → automatic fallback to `gemini-3.1-flash-lite` via `.with_fallbacks([gemini_flash])`.
+- **Gemini HTTP 429 / Timeout** → brief backoff; on persistent failure, save deterministic `pandas` shortlist report to `exports/` so no scan is wasted.
+- **Playwright Auth / CAPTCHA** → immediate graceful pause with clear console message + optional Telegram alert (`"Please sign into Trendlyne in the debug Chrome window."`).

@@ -1,0 +1,306 @@
+"""Finalist-only read-only NSE/BSE corporate announcements & concall summary fetcher.
+
+- Strictly read-only public JSON endpoints (no login, no CAPTCHA/challenge bypass).
+- Runs ONLY on shortlisted finalists (3-5 stocks max), never bulk crawls.
+- Caches per ticker in SQLite TTLCache (6h TTL) so repeat scans cost 0 network calls.
+- Deterministic keyword classifier ranks RISK / EARNINGS / CONCALL / CATALYST filings
+  and drops routine compliance noise (e.g., trading window closure, loss of share cert).
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from datetime import date, timedelta
+from typing import Any
+
+import requests
+
+from tl_tools.core.cache import TTLCache
+
+TTL_ANNOUNCEMENTS_SEC = 6 * 3600
+BSE_ANN_URL = "https://api.bseindia.com/BseIndiaAPI/api/AnnSubCategoryGetData/w"
+NSE_HOME_URL = "https://www.nseindia.com"
+NSE_ANN_URL = "https://www.nseindia.com/api/corporate-announcements"
+
+_BSE_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    "Referer": "https://www.bseindia.com/",
+    "Origin": "https://www.bseindia.com",
+    "Accept": "application/json, text/plain, */*",
+}
+_NSE_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    "Accept": "application/json",
+}
+
+_NOISE_RE = re.compile(
+    r"trading window|loss of share certificate|duplicate share|newspaper publication|"
+    r"corrigendum to notice|postal ballot|intimation under regulation 39|"
+    r"certificate under regulation 74|allotment of esop|esos|book closure|"
+    r"change of address|record date for interest",
+    re.I,
+)
+_CATEGORY_RULES: tuple[tuple[str, int, re.Pattern[str]], ...] = (
+    (
+        "RISK",
+        100,
+        re.compile(
+            r"auditor\s+resign|resignation\s+of\s+(?:statutory\s+)?auditor|forensic|"
+            r"default|downgrade|credit\s+rating.*negative|sebi\s+order|penalty|show\s+cause|"
+            r"insolvency|nclt|fraud|qualified\s+opinion|pledge\s+invok|raid|search\s+and\s+seizure|"
+            r"cessation\s+of\s+(?:cfo|ceo|md)",
+            re.I,
+        ),
+    ),
+    (
+        "EARNINGS",
+        90,
+        re.compile(r"financial\s+results|quarterly\s+results|unaudited|audited\s+results|earnings\s+release", re.I),
+    ),
+    (
+        "CONCALL",
+        85,
+        re.compile(
+            r"transcript|earnings\s+call|conference\s+call|concall|investor\s+presentation|"
+            r"analyst\s+meet|institutional\s+investor|audio\s+recording",
+            re.I,
+        ),
+    ),
+    (
+        "CATALYST",
+        80,
+        re.compile(
+            r"order\s+win|bags\s+order|awarded\s+contract|work\s+order|letter\s+of\s+award|"
+            r"acquisition|merger|amalgamation|demerger|capex|capacity\s+expansion|"
+            r"buyback|dividend|bonus\s+issue|stock\s+split|preferential|qip|fund\s+rais|"
+            r"joint\s+venture|strategic\s+partnership|usfda|regulatory\s+approval|product\s+launch|"
+            r"reorganization|subsidiary.*merger",
+            re.I,
+        ),
+    ),
+)
+
+
+def _clean_text(raw: Any, max_len: int = 160) -> str:
+    txt = re.sub(r"\s+", " ", str(raw or "")).strip()
+    if len(txt) > max_len:
+        txt = txt[: max_len - 1].rstrip() + "…"
+    return txt
+
+
+def _classify_filing(text: str) -> tuple[str, int]:
+    if _NOISE_RE.search(text):
+        return "NOISE", 0
+    for label, weight, pat in _CATEGORY_RULES:
+        if pat.search(text):
+            return label, weight
+    return "OTHER", 10
+
+
+def _cap_bundle(payload: dict[str, Any], max_chars: int) -> dict[str, Any]:
+    out = dict(payload)
+    out["filings"] = list(out.get("filings") or [])
+    out["concall_highlights"] = list(out.get("concall_highlights") or [])
+    out["red_flag_filings"] = list(out.get("red_flag_filings") or [])
+
+    def _rebuild_summary() -> None:
+        if out["filings"]:
+            out["summary"] = " | ".join(
+                f"[{it['category']} {it['date']}] {it['headline']}" for it in out["filings"]
+            )
+        else:
+            out["summary"] = "No material filings in window"
+
+    def _size() -> int:
+        out["char_count"] = max_chars
+        return len(json.dumps(out, ensure_ascii=False))
+
+    # Avoid wasting half the budget duplicating headlines in summary + filings
+    out["summary"] = ""
+    while _size() > max_chars:
+        if len(out["filings"]) > 1:
+            out["filings"].pop()
+        elif out["filings"] and len(out["filings"][0]["headline"]) > 40:
+            hl = out["filings"][0]["headline"]
+            out["filings"][0] = {
+                **out["filings"][0],
+                "headline": hl[: max(30, len(hl) - 25)].rstrip() + "…",
+            }
+        elif out["concall_highlights"]:
+            out["concall_highlights"].pop()
+        elif out["red_flag_filings"]:
+            out["red_flag_filings"].pop()
+        else:
+            break
+
+    _rebuild_summary()
+    if _size() > max_chars:
+        avail = max(0, max_chars - (_size() - len(out["summary"])) - 2)
+        out["summary"] = out["summary"][:avail].rstrip() + ("…" if avail > 0 else "")
+    out["char_count"] = len(json.dumps(out, ensure_ascii=False))
+    return out
+
+
+def parse_and_rank_filings(
+    raw_items: list[dict[str, Any]],
+    *,
+    source: str,
+    max_items: int = 4,
+    max_chars: int = 1200,
+) -> dict[str, Any]:
+    """Normalize, score, filter noise, and cap BSE/NSE corporate announcements (0 LLM tokens)."""
+    ranked: list[tuple[int, str, dict[str, str]]] = []
+    seen: set[str] = set()
+
+    for row in raw_items or []:
+        if source == "BSE":
+            title = _clean_text(row.get("NEWSSUB") or row.get("HEADLINE") or row.get("MORE"))
+            dt_raw = str(row.get("NEWS_DT") or row.get("DT_TM") or "")[:10]
+            subcat = _clean_text(row.get("SUBCATNAME") or row.get("CATEGORYNAME") or "", max_len=40)
+        else:
+            desc = _clean_text(row.get("desc") or "", max_len=50)
+            body = _clean_text(row.get("attchmntText") or "")
+            title = body or desc
+            dt_raw = str(row.get("an_dt") or row.get("dt") or "")[:11]
+            subcat = desc
+
+        if not title:
+            continue
+        dedup_key = title.lower()[:80]
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+
+        cat, score = _classify_filing(f"{subcat} {title}")
+        if cat == "NOISE":
+            continue
+        item = {"date": dt_raw, "category": cat, "headline": title}
+        ranked.append((score, dt_raw, item))
+
+    ranked.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    top_items = [x[2] for x in ranked[:max_items]]
+    concall_items = [_clean_text(x[2]["headline"], max_len=80) for x in ranked if x[2]["category"] == "CONCALL"][:2]
+    risk_items = [_clean_text(x[2]["headline"], max_len=80) for x in ranked if x[2]["category"] == "RISK"][:2]
+
+    summary_parts = [f"[{it['category']} {it['date']}] {it['headline']}" for it in top_items]
+    payload: dict[str, Any] = {
+        "source": source,
+        "status": "ok" if raw_items else "empty",
+        "filings_count": len(raw_items or []),
+        "filings": top_items,
+        "concall_highlights": concall_items,
+        "red_flag_filings": risk_items,
+        "summary": " | ".join(summary_parts) if summary_parts else "No material filings in window",
+    }
+    return _cap_bundle(payload, max_chars=max_chars)
+
+
+def _fetch_bse_raw(bse_code: str, lookback_days: int = 45, timeout: int = 10) -> list[dict[str, Any]] | None:
+    clean_code = re.sub(r"\D+", "", str(bse_code or ""))
+    if not clean_code:
+        return None
+    today = date.today()
+    prev = today - timedelta(days=lookback_days)
+    params = {
+        "strCat": "-1",
+        "strPrevDate": f"{prev:%Y%m%d}",
+        "strScrip": clean_code,
+        "strSearch": "P",
+        "strToDate": f"{today:%Y%m%d}",
+        "strType": "C",
+    }
+    try:
+        resp = requests.get(BSE_ANN_URL, params=params, headers=_BSE_HEADERS, timeout=timeout)
+        if resp.status_code != 200 or "json" not in resp.headers.get("content-type", "").lower():
+            return None
+        data = resp.json()
+        return data.get("Table") if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _fetch_nse_raw(
+    symbol: str,
+    *,
+    session: requests.Session | None = None,
+    timeout: int = 10,
+) -> list[dict[str, Any]] | None:
+    sym = str(symbol or "").strip().upper()
+    if not sym or sym.isdigit():
+        return None
+    sess = session
+    try:
+        if sess is None:
+            sess = requests.Session()
+            sess.headers.update(_NSE_HEADERS)
+            sess.get(NSE_HOME_URL, timeout=8)
+        resp = sess.get(
+            NSE_ANN_URL,
+            params={"index": "equities", "symbol": sym},
+            headers=_NSE_HEADERS,
+            timeout=timeout,
+        )
+        if resp.status_code != 200 or "json" not in resp.headers.get("content-type", "").lower():
+            return None
+        data = resp.json()
+        return data if isinstance(data, list) else None
+    except Exception:
+        return None
+
+
+def fetch_stock_announcements(
+    ticker: str,
+    *,
+    bse_code: str | None = None,
+    lookback_days: int = 45,
+    max_items: int = 4,
+    max_chars: int = 1200,
+    cache: TTLCache | None = None,
+    nse_session: requests.Session | None = None,
+) -> dict[str, Any]:
+    """Fetch, rank, and cache recent material NSE/BSE corporate filings for a finalist ticker.
+
+    Prefers BSE (lightweight date-bounded JSON) when `bse_code` is available; falls back to NSE.
+    Never bypasses blocks or challenges — returns status='unavailable' cleanly.
+    """
+    clean_ticker = str(ticker or "").strip().upper()
+    if not clean_ticker:
+        return {"source": "none", "status": "unavailable", "filings": [], "concall_highlights": [], "red_flag_filings": []}
+
+    c_key = f"announcements:{clean_ticker}:{lookback_days}d"
+    if cache is not None:
+        cached = cache.get(c_key)
+        if isinstance(cached, dict):
+            out = dict(cached)
+            out["cache_hit"] = True
+            return out
+
+    result: dict[str, Any] | None = None
+    if bse_code:
+        bse_rows = _fetch_bse_raw(bse_code, lookback_days=lookback_days)
+        if bse_rows is not None:
+            result = parse_and_rank_filings(bse_rows, source="BSE", max_items=max_items, max_chars=max_chars)
+
+    if result is None:
+        nse_rows = _fetch_nse_raw(clean_ticker, session=nse_session)
+        if nse_rows is not None:
+            result = parse_and_rank_filings(nse_rows, source="NSE", max_items=max_items, max_chars=max_chars)
+
+    if result is None:
+        result = {
+            "source": "none",
+            "status": "unavailable",
+            "filings_count": 0,
+            "filings": [],
+            "concall_highlights": [],
+            "red_flag_filings": [],
+            "summary": "Exchange announcements unavailable",
+        }
+        return result
+
+    result["ticker"] = clean_ticker
+    result["cache_hit"] = False
+    if cache is not None:
+        cache.set(c_key, result, ttl_sec=TTL_ANNOUNCEMENTS_SEC)
+    return result

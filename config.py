@@ -1,0 +1,177 @@
+"""Centralized configuration, selectors, and thresholds for Trendlyne automation.
+
+Edit selectors and thresholds here instead of inside tools.py or graph.py.
+Exact CSV column names in FILTER_COLUMNS should be locked in after running sprint1.py.
+"""
+
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+# Portable project paths (works here or if moved to C:\StockLangGraph)
+BASE_DIR = Path(__file__).resolve().parent
+EXPORTS_DIR = BASE_DIR / "exports"
+DATA_DIR = BASE_DIR / "data"
+SCREENSHOTS_DIR = DATA_DIR / "screenshots"
+CHROME_PROFILE_DIR = BASE_DIR / "chrome_profile"
+CHECKPOINTS_DB = DATA_DIR / "checkpoints.db"
+
+for _dir in (EXPORTS_DIR, DATA_DIR, SCREENSHOTS_DIR, CHROME_PROFILE_DIR):
+    _dir.mkdir(parents=True, exist_ok=True)
+
+# Load .env keys if present (GOOGLE_API_KEY, GROQ_API_KEY, TELEGRAM_*)
+load_dotenv(BASE_DIR / ".env")
+
+# Browser connection mode:
+#   "cdp"             -> attach to debug Chrome at CDP_URL (dedicated chrome_profile; stays open alongside normal Chrome)
+#   "default_profile" -> launch real Chrome with your default User Data folder (close all Chrome windows first)
+BROWSER_MODE = "cdp"
+CDP_URL = "http://127.0.0.1:9222"
+CHROME_EXE = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+DEFAULT_CHROME_USER_DATA = Path.home() / "AppData" / "Local" / "Google" / "Chrome" / "User Data"
+CHROME_PROFILE_NAME = "Default"  # or "Profile 1", "Profile 2", etc.
+TRENDLYNE_HOME = "https://trendlyne.com/"
+
+# Replace placeholders with your actual saved Trendlyne screener URLs
+SCREENERS: dict[str, str] = {
+    "quality_growth": "https://trendlyne.com/fundamentals/stock-screener/865818/under-valued-stocks/others/stocks-plus-indices/",
+    "momentum_breakout": "https://trendlyne.com/equity/screeners/REPLACE_WITH_MOMENTUM_URL/",
+    "backup_value": "https://trendlyne.com/fundamentals/stock-screener/865818/under-valued-stocks/others/stocks-plus-indices/",
+}
+
+# Target watchlist names (split actionable setups from wait-for-entry radar)
+DEFAULT_WATCHLIST = "AI_Research_Shortlist"
+WATCHLISTS: dict[str, str] = {
+    "PRIORITY_WATCHLIST": "AI_Research_Shortlist",
+    "LONG_TERM": "AI_LongTerm_Core",
+    "SWING": "AI_Swing_Setups",
+    "TRACK_WAIT_FOR_ENTRY": "AI_Research_Radar",
+}
+
+# Hard pandas numeric filters (thresholds tuned to your strategy & actual Trendlyne CSV columns)
+FILTERS: dict[str, float | int | None] = {
+    "min_dvm_durability": 55,
+    "min_valuation_score": 50,
+    "max_pe": 45.0,
+    "min_market_cap": 100.0,  # Cr
+    "min_roe": None,          # Not in default screener export; enable if added to screener table
+    "min_volume_shock": None,
+}
+
+# Hard safety bounds enforced when merging LLM filter overrides (prevents loosening disqualifiers)
+FILTER_BOUNDS: dict[str, tuple[float | None, float | None]] = {
+    "min_dvm_durability": (30.0, 95.0),
+    "min_valuation_score": (25.0, 95.0),
+    "max_pe": (5.0, 100.0),
+    "min_market_cap": (50.0, 500000.0),
+    "min_roe": (5.0, 60.0),
+    "min_volume_shock": (0.5, 20.0),
+}
+
+# Filters that LLMs are NOT allowed to disable (set to None)
+REQUIRED_FILTERS: set[str] = {
+    "min_dvm_durability",
+    "min_valuation_score",
+    "max_pe",
+    "min_market_cap",
+}
+
+# Comparison operator per filter key ("ge" means >=, "le" means <=)
+FILTER_OPS: dict[str, str] = {
+    "min_dvm_durability": "ge",
+    "min_valuation_score": "ge",
+    "max_pe": "le",
+    "min_market_cap": "ge",
+    "min_roe": "ge",
+    "min_volume_shock": "ge",
+}
+
+# Exact CSV column headers VERIFIED live via Sprint 1 (2026-12-21)
+FILTER_COLUMNS: dict[str, str] = {
+    "ticker": "NSE Code",
+    "ticker_fallback": "Stock",
+    "bse_code": "BSE Code",
+    "name": "Stock",
+    "min_dvm_durability": "Durability Score",
+    "min_valuation_score": "Valuation Score",
+    "max_pe": "PE TTM",
+    "min_market_cap": "Market Cap",
+    "min_roe": "ROE Annual %",
+    "min_volume_shock": "Day volume multiple of week",
+}
+
+# Preferred column name to rank candidates descending before slicing top rows
+RANK_BY_COLUMN = "Durability Score"
+
+# Centralized UI locators (VERIFIED live against Trendlyne 2026-12-21)
+SELECTORS: dict[str, list[str]] = {
+    # React-Select dropdown trigger below the "Export" label (avoids matching "Buy on STARFLIO")
+    "EXPORT_DROPDOWN": [
+        "#exportOptionContainer .react__select__control",
+    ],
+    "EXPORT_THIS_TABLE_OPT": [
+        "#exportOptionContainer .export-custom-option:has-text('This Table')",
+        ".export-custom-option:has-text('This Table')",
+    ],
+    "EXPORT_BTN": [
+        "#exportOptionContainer .export-custom-option:has-text('This Table')",
+        "button:has-text('Export CSV')",
+        "a:has-text('Export CSV')",
+    ],
+    "SEARCH_INPUT": [
+        "input[placeholder*='Search Stock, IPO, MF' i]",
+        "input[placeholder*='Search for a stock' i]",
+        "input[placeholder*='Search' i]",
+        "input[type='search']",
+    ],
+    "SEARCH_RESULT_LINK": [
+        "a[href*='/equity/']",
+        ".ui-menu-item a",
+        "[role='option']",
+    ],
+    "WATCHLIST_BTN": [
+        "button[title='Add to watchlist']",
+        "button[aria-label='Add to watchlist']",
+        "button:has-text('Add to WL')",
+        "main button:has-text('Watchlist')",
+        "main button:has-text('Added')",
+        "button:has-text('Watchlist')",
+        "button:has-text('Added')",
+    ],
+    "WATCHLIST_MODAL_ITEM": [
+        "label:has-text('{watchlist_name}')",
+        "li:has-text('{watchlist_name}')",
+        "div[role='menuitem']:has-text('{watchlist_name}')",
+        "a:has-text('{watchlist_name}')",
+    ],
+    "WATCHLIST_SAVE_BTN": [
+        "button:has-text('Save')",
+        "button:has-text('Done')",
+        "button:has-text('Apply')",
+    ],
+}
+
+# Guardrails & polite pacing limits
+LIMITS: dict[str, float | int] = {
+    "delay_min_sec": 2.0,
+    "delay_max_sec": 3.0,
+    "max_filtered_rows": 10,
+    "max_deep_snapshots": 5,
+    "max_snapshot_chars": 2500,
+    "max_page_loads": 12,
+    "min_conviction_for_action": 7,
+    "critic_min_score": 7,
+    "min_opportunities_before_retry": 2,
+    "download_timeout_ms": 30000,
+    "page_timeout_ms": 45000,
+    "telegram_chunk_size": 3800,
+}
+
+# Free-tier LLM models (gemini-3.1-flash-lite & openai/gpt-oss-120b verified active 2026-12-23)
+MODELS: dict[str, str] = {
+    "commander": "gemini-3.1-flash-lite",
+    "analyst": "openai/gpt-oss-120b",
+    "analyst_fallback": "gemini-3.1-flash-lite",
+    "critic": "gemini-3.1-flash-lite",
+    "critic_fallback": "openai/gpt-oss-120b",
+}
