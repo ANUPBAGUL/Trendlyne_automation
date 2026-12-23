@@ -153,15 +153,16 @@ async function renderStoryView() {
     sel.appendChild(el("option", { value: r.thread_id, text: lbl, selected: r.thread_id === state.activeThreadId ? "selected" : null }));
   }
   actions.appendChild(sel);
-  actions.appendChild(el("button", {
+  const toggleBtn = el("button", {
     class: "ghost-btn",
     text: state.storyMode === "story" ? "Table View" : "Story View",
     onclick: () => {
       state.storyMode = state.storyMode === "story" ? "table" : "story";
+      toggleBtn.textContent = state.storyMode === "story" ? "Table View" : "Story View";
       renderStoryContent();
-      switchView("story");
     },
-  }));
+  });
+  actions.appendChild(toggleBtn);
   actions.appendChild(el("button", {
     class: "ghost-btn",
     text: "Refresh",
@@ -722,6 +723,10 @@ async function renderCuriosityView() {
   const data = await api("/api/curiosity");
   const memo = data.latest_memo;
   const mpct = memo?.audit?.metrics_pct || {};
+  if (memo?.timestamp) {
+    document.getElementById("view-subtitle").textContent =
+      `Snapshot memo: ${memo.timestamp} (click Run Scout to refresh against latest DBs)`;
+  }
 
   host.appendChild(el("div", { class: "grid-4" }, [
     makeStat("Full Catalog Coverage", `${mpct.full_catalog_coverage_pct ?? 0}%`, `${memo?.audit?.coverage?.used_param_count ?? 0}/${memo?.audit?.coverage?.full_catalog_size ?? 1373} eligible`, mpct.full_catalog_coverage_pct || 0),

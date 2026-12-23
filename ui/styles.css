@@ -123,7 +123,7 @@ button, select, input, textarea { font-family: inherit; font-size: 13px; }
 }
 .icon-btn:hover { color: var(--text); background: var(--bg-soft); }
 
-select, input[type="text"], input[type="search"], textarea {
+select, input[type="text"], input[type="search"], input[type="number"], textarea {
   background: var(--bg-soft); color: var(--text);
   border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
 }
