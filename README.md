@@ -47,6 +47,7 @@ A **₹0**, local-first multi-agent system on **Windows 10/11** that autonomousl
 | [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) | Build status (**77/77 tests passing**), live checks, and remaining manual/optional steps |
 | [TESTING_STRATEGY.md](TESTING_STRATEGY.md) | **5-tier honest testing strategy** for future coding agents (offline, security, live read-only, UI/SSE audit, forward edge) |
 | [SYSTEM_BRIEF.md](SYSTEM_BRIEF.md) | Standalone executive overview, Mermaid diagram, live URLs, and command cheat sheet |
+| [USER_GUIDE.md](USER_GUIDE.md) | **Operator handbook**: pre-flight checks, daily routine, UI tabs, all 9 live screeners, tool promotion, and troubleshooting |
 | [SECURITY_AND_COMPLIANCE.md](SECURITY_AND_COMPLIANCE.md) | Zero-bypass rules, Chrome profile safety, `.env` hygiene, read-only Upstox/BSE/NSE bounds, staged tool factory |
 
 ---
