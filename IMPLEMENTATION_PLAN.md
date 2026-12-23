@@ -1,18 +1,24 @@
 # Implementation Plan & v2 Upgrade Roadmap
 
-## v1 Status (Completed & Offline-Tested, 16/16 `pytest` Passing)
+## Current Status (2026-12-23 — `58/58 pytest` Passing, Git Commit `a5f710d`)
 
 - **Sprint 1 — Screener Export Verification** ✅: `config.py`, `sprint1.py`, live CSV export verified (10 rows at `Page Size: 10`).
-- **Sprint 2 — Deterministic Tools** ✅ (except live watchlist verification): `tools.py` implements CSV validation + applied/skipped filter tracking, fail-fast autocomplete navigation (with Indian-only checkbox & BSE name fallback), strict `<=2,500` char snapshots, trigger header filtering, single-tab reuse, and safe Telegram chunking.
-- **Sprint 3 — LangGraph Orchestration** ✅: `graph.py` implements `SqliteSaver`, bounded `FILTER_BOUNDS`/`REQUIRED_FILTERS`, placeholder screener filtering, LLM fallback retry suppression, Pass 1+2 winner merging, hallucination ticker dropping, `--report-only`, and `REVIEWED_DECLINED` persistence.
-- **Sprint 4 — Windows Automation** ✅: `open_chrome.bat` and `run_scan.ps1` (loopback-only CDP bind, `.venv` detection, `-DryRun -ReportOnly` Task Scheduler setup).
+- **Sprint 2 — Deterministic Tools** ✅: `tools.py` implements CSV validation + applied/skipped filter tracking, fail-fast autocomplete navigation, strict `<=2,500` char snapshots (`VISAKAIND` live-verified), single-tab reuse, `.dropdown-menu.wldd` visible-only watchlist detection (`INFY` live-verified returning `FAILED_MODAL_TARGET_NOT_FOUND` cleanly), and safe Telegram chunking.
+- **Sprint 3 — LangGraph v3 Orchestration** ✅: `graph.py` implements `SqliteSaver`, `market_pulse` + Upstox NIFTY DMA, `commander`, `screener` (`rank_candidates` + `scan_diff`), `researcher` (Upstox OHLCV + finalist BSE/NSE filings + Radar triggers), `analyst` (YoY-first, BFSI track), conditional cross-model `critic`, zero-token `verifier.py` hard caps, backoff retries, split watchlists, `--report-only`, and `REVIEWED_DECLINED` persistence.
+- **Sprint 4 — Windows Automation** ✅: `open_chrome.bat`, `run_scan.ps1`, and `run_scout.ps1` (loopback-only CDP bind, `.venv` detection, Task Scheduler helpers).
+- **Phase 1–5 (v2/v3 Core, Factory & Curiosity Loop)** ✅:
+  - `tl_tools/core/` (`cache.py`, `rules.py`, `verifier.py`, `journal.py`, `memory.py`) + `journal_review.py`
+  - `tl_tools/approved/` (`market_pulse.py`, `upstox_data.py`, `nse_announcements.py`) — all 3 live-verified
+  - `tl_tools/registry.py`, `tool_promoter.py`, `screener_builder.py` (116 verbatim verified Trendlyne India params in `data/trendlyne_params_india.json`)
+  - `platform_scout.py` + `data/curiosity_backlog.json` — first live memo saved (`exports/scout_memo_20261223_171750.md`), `pe_pbv_buy_zone_quality` auto-staged & passed
+  - 4 core presets + 5 curiosity queries all live-previewed on Trendlyne (`11–25+` results each)
+  - `git init` completed with clean `.gitignore` (commit `a5f710d`)
 
-### Immediate Live Checks (User Action in Chrome)
-1. Confirm `Durability Score` extraction: `python tools.py --snapshot --ticker VISAKAIND`
-2. Verify watchlist flow once: `python tools.py --add-watchlist --ticker INFY`
-3. Configure distinct URLs for `momentum_breakout` and `backup_value` in `config.SCREENERS` and raise `Page Size` on saved screeners if >10 rows are desired.
-4. Add `GROQ_API_KEY` (and optional `TELEGRAM_*`) in `.env` for cross-provider 429 fallback.
-5. Run `git init` so `.gitignore` protects `.env`, `chrome_profile/`, `exports/`, and `data/`.
+### Remaining Manual / Optional Steps
+1. Create the 4 target watchlists in Trendlyne (`AI_Research_Shortlist`, `AI_LongTerm_Core`, `AI_Swing_Setups`, `AI_Research_Radar`), then re-run `python tools.py --add-watchlist --ticker INFY`.
+2. Save your chosen Trendlyne screeners (**set `Page Size: 50`**) and paste their URLs into `config.SCREENERS`.
+3. Promote any reviewed staged tool via `python tool_promoter.py --promote <name>`.
+4. Optional: schedule weekly Scout (`.\run_scout.ps1 -RegisterWeeklyTask`), configure `TELEGRAM_*` in `.env`, add `stock_section.py` (`shareholding`/`financials`) or `sector_peers.py` after one live screenshot each, and update git `user.name`/`user.email`.
 
 ---
 

@@ -124,19 +124,27 @@ To research top-down like a human **without** bloating daily tokens or risking a
 
 | Role | Runs When | Output | Safety Boundary |
 | --- | :---: | --- | --- |
-| **Platform Scout** | Weekly / on-demand | Audits `checkpoints.db`, `exports/`, and public docs/free official sources (NSE/BSE filings, RBI/macro feeds, unused Trendlyne tabs) → writes `exports/scout_memo_<date>.md` with `tool_gap` ideas | Never auto-edits code; no autonomous Trendlyne crawling loops |
-| **Tool Builder** | On-demand per `tool_gap` | Writes **read-only** plugin drafts (`tool.py`, `test_tool.py`, `SPEC.md`) strictly inside `tl_tools/staging/<name>/` | Cannot touch `tl_tools/core/`, `.env`, `chrome_profile/`, or watchlist writes; requires AST check + `pytest` + human `y/n` to promote to `approved/` |
+| **Platform Scout** (`platform_scout.py`, `run_scout.ps1` — *Implemented*) | Weekly / on-demand | Audits `journal.db`, `exports/`, `cache.db`, `playbook.json`, and `trendlyne_params_india.json` → writes `exports/scout_memo_<date>.md`, updates `data/curiosity_backlog.json`, optionally auto-stages validated drafts via `--stage-top N` | Never auto-edits core code or `playbook.json`; never auto-promotes; no autonomous Trendlyne crawling loops |
+| **Tool Builder** (`screener_builder.py`, `tool_promoter.py` — *Implemented*) | On-demand per preset/gap | Validates against `data/trendlyne_params_india.json` (`116` verbatim params) and writes **read-only** plugin drafts (`tool.py`, `test_tool.py`, `SPEC.md`) strictly inside `tl_tools/staging/<name>/` | Cannot touch `tl_tools/core/`, `.env`, `chrome_profile/`, or watchlist writes; requires AST check + `py_compile` + `pytest` + human `y/n` to promote to `approved/` |
 
 ---
 
-## Zero-Token Hallucination Guard (`tl_tools/core/verifier.py`, v2 Planned)
+## Zero-Token Hallucination Guard (`tl_tools/core/verifier.py`, *Implemented*)
 
 Runs in pure Python immediately after `Analyst / Critic` (**0 tokens** on clean runs):
-1. **Ticker allowlist**: Drops any ticker not in `filtered_candidates` *(implemented in v1)*.
-2. **Numeric grounding**: Extracts numbers/percentages from `bull_points`, `bear_risks`, and `one_line_verdict`, verifying each matches the stock's actual evidence bundle within tolerance (`±0.1`). Flags ungrounded values as `[UNVERIFIED_NUMBER]`.
-3. **Source verification**: Confirms every cited tag (`[screener]`, `[snapshot]`, `[market_pulse]`, `[shareholding]`) corresponds to an executed, non-failed tool call.
-4. **Contradiction rules**: Flags deterministic sign mismatches (e.g., `"growing revenue"` when `Revenue QoQ Growth % < 0`, or `"bullish"` when `RSI < 40` and `MACD < 0`).
-5. **Hard action gate**: Blocks `ADD_TO_WATCHLIST` when score `< 7`, no verified equity snapshot exists, a critical red flag fired, or verification errors remain.
+1. **Ticker allowlist**: Drops any ticker not in `filtered_candidates`.
+2. **Numeric grounding**: Extracts numbers/percentages from `bull_points`, `bear_risks`, and `one_line_verdict`, verifying each matches the stock's actual evidence bundle within tolerance (`±1%` relative with `0.1` floor; allows whole-integer rounding and strips contextual `52W`/`20d`/`1m`/`3m` labels). Flags ungrounded values as `[UNVERIFIED_NUMBER]`.
+3. **Source verification**: Confirms every cited tag (`[screener]`, `[snapshot]`, `[market_pulse]`, `[upstox]`, `[filings]`, `[announcements]`, `[red_flag]`) corresponds to an executed, non-failed tool call.
+4. **Contradiction rules**: Flags deterministic per-line sign mismatches (e.g., `"growing revenue"` when YoY/QoQ growth `< 0`, or `"bullish"` when `RSI < 40` and `MACD < 0`).
+5. **Hard action gate**: Overrides `ADD_TO_WATCHLIST` / `PRIORITY_WATCHLIST` when score `< 7`, no verified equity snapshot exists, a critical red flag fired (`FALLING_KNIFE`, `EARNINGS_QUALITY_LOW`, `HIGH_PROMOTER_PLEDGE`), Critic rejected/downgraded, or verification errors remain.
+
+---
+
+## Active Read-Only Data Modules (`tl_tools/approved/`)
+
+- `market_pulse.py`: Live-verified `/markets-today-loggedin/` parser (`30m` TTL cache).
+- `upstox_data.py`: Live-verified strictly read-only Upstox V3 daily candles, DMA/RSI/MACD/RS, and Radar triggers (`6h` TTL cache).
+- `nse_announcements.py`: Live-verified finalist-only BSE/NSE corporate announcements & concall/risk alerts (`6h` TTL cache; zero bypass).
 
 ---
 

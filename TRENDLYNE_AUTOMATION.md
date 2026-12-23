@@ -67,35 +67,40 @@ Cap deep-dive visits at **3–5 stocks per run** and strictly enforce **`<= 2,50
 
 ---
 
-## 5. Planned v2 Trendlyne Tools & TTL Cache Windows
+## 5. Live Read-Only Tools & TTL Cache Windows
 
-| Tool | Page / Tab | Default Cache TTL | Purpose |
+| Tool | Source / Page | Default Cache TTL | Status |
 | --- | --- | :---: | --- |
-| `market_pulse()` | `/markets-today-loggedin/` | `30–60m` | Indices, breadth, VIX, FII/DII, sectors, top 3 headlines |
-| `stock_section(ticker, "shareholding")` | Shareholding tab | `24h–7d` | Promoter/pledge/FII/DII/MF QoQ trend (finalists only) |
-| `stock_section(ticker, "financials")` | Financials tab | `7d` | Revenue/profit/margin/ROE/debt trend (finalists only) |
-| `stock_section(ticker, "deals_news")` | Deals / News tab | `4–12h` | Bulk/block deals & real corporate announcements |
-| `sector_peers(ticker)` | Peers / Industry table | `24h` | Peer median PE/PBV/DVM percentile check |
+| `market_pulse()` | `/markets-today-loggedin/` | `30m` | Live-verified |
+| `upstox_technicals(isin)` | Upstox V3 historical candles (`GET`) | `6h` | Live-verified |
+| `nse_announcements(ticker, bse_code)` | BSE public JSON (45d) → NSE fallback | `6h` | Live-verified (finalists only) |
+| `stock_section(ticker, "shareholding")` | Shareholding tab | `24h–7d` | Planned |
+| `stock_section(ticker, "financials")` | Financials tab | `7d` | Planned |
+| `sector_peers(ticker)` | Peers / Industry table | `24h` | Planned |
 
-*Note: Lock exact selectors from one live screenshot per page/tab before enabling each new tool.*
+### Live Custom Screener Creator Notes (`create-screener/1/`, Verified 2026-12-23)
+- **DOM**: `#manual-mode`, `textarea.editor`, `#parameter-search-field`, `button.run-query-btn` (`PREVIEW RESULTS`), `button.tl-btn-green` (`SAVE SCREENER`).
+- **Syntax**: Use uppercase `AND` / `OR` and single `=` for equality.
+- **Null gotcha**: Avoid `GSM stage = 0` or `ASM Long term stage = 0` inside Trendlyne query strings — clean stocks are stored as `NULL`, so `= 0` wipes out results (`6` and `0` matches). Export them as CSV columns instead.
+- **Exact upstream spellings**: Preserve verbatim spellings from `data/trendlyne_params_india.json` (e.g., `Operting Profit Margin Annual %`, `MF holding change 3Month%`).
+- **Live-verified queries**: All 4 core presets (`lt_compounders`, `lt_bfsi_quality`, `swing_breakouts`, `smart_money_accumulation`) and all 5 Scout curiosity queries (`pe_pbv_buy_zone_quality`, `cashflow_margin_expanders`, `insider_mf_early_conviction`, `broker_upgrade_rs_leaders`, `golden_cross_delivery_swing`) returned `11–25+` preview results cleanly.
 
 ---
 
-## 5. Idempotent Watchlist Addition (`add_to_trendlyne_watchlist`)
+## 6. Idempotent Watchlist Addition (`add_to_trendlyne_watchlist`)
 
 Prevents accidentally **un-watchlisting** a stock you already track:
 
 1. Open a temp tab and navigate via `navigate_to_stock_by_ticker(page, ticker)`.
-2. Inspect `SELECTORS["WATCHLIST_BTN"]` text / ARIA state / active class:
-   - If already showing `"Added"` / `"In Watchlist"` (or target watchlist already checked inside modal) → **do NOT toggle off**; log `ALREADY_PRESENT` and close tab.
-3. Click `SELECTORS["WATCHLIST_BTN"]`.
-4. If a watchlist selection modal appears, click `SELECTORS["WATCHLIST_MODAL_ITEM"]` matching `watchlist_name`.
-5. Wait `1–2s` and verify confirmation toast or updated button state (`"Added"`).
-6. Save optional screenshot to `data/screenshots/wl_<TICKER>_<YYYYMMDD_HHMMSS>.png`, close tab, and return status (`ADDED` | `ALREADY_PRESENT` | `FAILED`).
+2. Click `button[title='Add to watchlist']` (verified: exactly 1 visible button on `INFY` and `VISAKAIND`).
+3. Inspect the **visible** `.dropdown-menu.wldd` popover (using `_any_visible_locator()` to skip hidden mobile duplicate nodes in DOM order) or `[role='dialog']`/`.modal.show`.
+4. If the target watchlist is found inside the popover/modal, check whether it's already checked; otherwise click it and verify toast/button state.
+5. If the popover opens but `watchlist_name` does not exist yet → press `Escape`, save screenshot, and return `FAILED_MODAL_TARGET_NOT_FOUND` (verified live on `INFY` 2026-12-23 when only `Default Watchlist` existed).
+6. Save optional screenshot to `data/screenshots/wl_*.png`, close tab, and return status.
 
 ---
 
-## 6. Polite Pacing & Auth/CAPTCHA Pause Protocol
+## 7. Polite Pacing & Auth/CAPTCHA Pause Protocol
 
 | Guardrail | Setting |
 | --- | --- |
@@ -107,7 +112,7 @@ Prevents accidentally **un-watchlisting** a stock you already track:
 
 ---
 
-## 7. Centralized Selectors (`config.py`)
+## 8. Centralized Selectors (`config.py`)
 
 All CSS/role/text locators live exclusively inside `SELECTORS` in `config.py`:
 - `EXPORT_BTN`

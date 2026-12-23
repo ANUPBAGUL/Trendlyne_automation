@@ -38,3 +38,5 @@
 - **Add-Only v1**: Never automate removing stocks or altering Trendlyne account settings.
 - **Personal Research Only**: Not SEBI-registered investment advice and zero automated order/trade execution. Do not redistribute or publicly mirror Trendlyne data.
 - **Read-Only Upstox Boundary**: `tl_tools/approved/upstox_data.py` permits ONLY `GET` requests to Upstox V3 historical candle endpoints (`UPSTOX_ACCESS_TOKEN`). Zero order, trading, or account-mutation endpoints may ever be added, and auth headers/tokens are never logged.
+- **Read-Only Exchange Filings Boundary**: `tl_tools/approved/nse_announcements.py` queries public BSE/NSE JSON feeds strictly for shortlisted finalists (`6h` TTL cache, no login, no CAPTCHA/challenge bypass). If blocked or unavailable, it returns `status="unavailable"` cleanly.
+- **Platform Scout Boundary**: `platform_scout.py` audits local artifacts (`journal.db`, `exports/`, `cache.db`, `playbook.json`, catalog JSON) and stages validated read-only drafts solely in `tl_tools/staging/`. It never edits `tl_tools/core/`, `playbook.json`, or `tl_tools/approved/`.

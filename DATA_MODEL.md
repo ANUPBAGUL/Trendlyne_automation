@@ -138,8 +138,13 @@ Persisted automatically to `data/checkpoints.db` keyed by `thread_id` (e.g., `sc
 | `exports/report_<ts>.md` | Timestamped Markdown summary report / honest memo | Yes |
 | `exports/scout_memo_<ts>.md` | [v2] Platform Scout improvement proposals | Yes |
 | `data/checkpoints.db` | LangGraph `SqliteSaver` run history & paused states | Yes |
-| `data/cache.db` | [v2] TTL cache (market pulse, CSVs, financials, shareholding) | Yes |
-| `data/examples.json` | [v2] 2–3 compact golden few-shot JSON examples | Optional |
-| `data/playbook.json` | [v2] Distilled 1-line lessons injected into Orchestrator | Yes |
+| `data/cache.db` | SQLite TTL cache (market pulse, Upstox candles, BSE/NSE filings, shortlists) | Yes |
+| `data/journal.db` | Multi-horizon Research Journal (`journal_entries`, open Radar triggers) | Yes |
+| `data/examples.json` | 2–3 compact golden few-shot JSON examples | Yes |
+| `data/playbook.json` | Distilled 1-line YoY-first regime rules | Yes |
+| `data/trendlyne_params_india.json` | 116 verbatim verified Trendlyne India parameters (`No` / `Basic Plan`) | Yes |
+| `data/screener_specs/*.json` | Saved `SmartScreenerSpec` JSON specs for presets & Scout drafts | Yes |
+| `data/curiosity_backlog.json` | Platform Scout hypothesis lifecycle tracker (`proposed` / `staged` / `promoted` / `retired`) | Yes |
+| `data/scout_memos/*.json` | Structured weekly Platform Scout archive | Yes |
 | `data/screenshots/*.png` | Watchlist confirmation & auth/error screenshots | Yes |
 | `chrome_profile/` | Dedicated signed-in Chrome profile | Yes |

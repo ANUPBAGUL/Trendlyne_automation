@@ -29,6 +29,7 @@ A **₹0**, local-first multi-agent system on **Windows 10/11** that autonomousl
 | Commander LLM | `gemini-3.1-flash-lite` (Google AI Studio free tier) | ₹0 |
 | Analyst LLM | `openai/gpt-oss-120b` (Groq free tier) + `.with_fallbacks([gemini-3.1-flash-lite])` | ₹0 |
 | Optional Offline LLM | Ollama (local weights, if zero cloud calls are desired) | ₹0 |
+| Market Data (Read-Only) | Upstox V3 historical candles + BSE/NSE public corporate announcements JSON | ₹0 extra |
 | Alerts | Timestamped Markdown reports in `exports/` + optional Telegram Bot API | ₹0 |
 | Trendlyne Access | Existing standard web subscription | ₹0 extra |
 
@@ -38,25 +39,36 @@ A **₹0**, local-first multi-agent system on **Windows 10/11** that autonomousl
 
 | Document | Purpose |
 | --- | --- |
-| [ARCHITECTURE.md](ARCHITECTURE.md) | System diagram, directory structure, component specs (`config.py`, `tools.py`, `graph.py`) |
-| [AGENTS.md](AGENTS.md) | LangGraph `ResearchState`, node specs, Gemini/Groq fallback, 2-pass retry loop, HITL gate |
-| [TRENDLYNE_AUTOMATION.md](TRENDLYNE_AUTOMATION.md) | Chrome CDP (`9222`), CSV export workflow, autocomplete ticker lookup, watchlist idempotency |
-| [DATA_MODEL.md](DATA_MODEL.md) | `ResearchState` fields, CSV/snapshot payloads, `SqliteSaver` checkpointing, Markdown report format |
-| [SCORING_FRAMEWORK.md](SCORING_FRAMEWORK.md) | Deterministic `pandas` pre-filters + Analyst `conviction_score` (1–10) & Pass 2 retry rule |
-| [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) | **4-Sprint Build Schedule (~2.5 Hours)** with acceptance criteria |
-| [SECURITY_AND_COMPLIANCE.md](SECURITY_AND_COMPLIANCE.md) | Zero-bypass rules, Chrome profile safety, `.env` hygiene, prompt-injection defense |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | System diagram, directory structure, component specs (`config.py`, `tools.py`, `graph.py`, `tl_tools/`, `platform_scout.py`) |
+| [AGENTS.md](AGENTS.md) | LangGraph `ResearchState`, node specs, Gemini/Groq fallback, Critic, 2-pass retry loop, HITL gate |
+| [TRENDLYNE_AUTOMATION.md](TRENDLYNE_AUTOMATION.md) | Chrome CDP (`9222`), CSV export workflow, autocomplete ticker lookup, `.dropdown-menu.wldd` watchlist flow, live query gotchas |
+| [DATA_MODEL.md](DATA_MODEL.md) | `ResearchState` fields, CSV/snapshot/filings payloads, `journal.db`, `cache.db`, `SqliteSaver`, Scout memos |
+| [SCORING_FRAMEWORK.md](SCORING_FRAMEWORK.md) | Deterministic filters, `rank_candidates`, `check_red_flags`, `verifier.py`, Critic, and 5-state action taxonomy |
+| [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) | Build status (**58/58 tests passing**), live checks, and remaining manual/optional steps |
+| [SECURITY_AND_COMPLIANCE.md](SECURITY_AND_COMPLIANCE.md) | Zero-bypass rules, Chrome profile safety, `.env` hygiene, read-only Upstox/BSE/NSE bounds, staged tool factory |
 
 ---
 
-## Current Status
+## Current Status (2026-12-23)
 
-**Workspace**: `d:\Projects\trendlyne_automation_researcher` (all paths resolve from `BASE_DIR`).
+**Workspace**: `d:\Projects\trendlyne_automation_researcher` (git initialized; initial commit `a5f710d`; all paths resolve from `BASE_DIR`).
 
-- **v1 Implemented & offline-tested (16/16 `pytest` passing)**: `config.py`, `sprint1.py`, `tools.py`, `graph.py`, `run_scan.ps1`, `open_chrome.bat`, and `tests/test_offline.py`.
-- **v2 Documented & ready to build**: See [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) for the phased build of `tl_tools/` (`core/`, `approved/`, `staging/`), TTL cache, deterministic rules, zero-token hallucination guard, market-first Orchestrator, and offline `Platform Scout` / `Tool Builder`.
-- **Remaining live checks**:
-  1. Re-verify `Durability Score` extraction (`python tools.py --snapshot --ticker VISAKAIND`).
-  2. Verify `add_to_trendlyne_watchlist` once on a single test ticker (`python tools.py --add-watchlist --ticker INFY`).
-  3. Configure distinct URLs for `momentum_breakout` and `backup_value` in `config.SCREENERS`, and raise `Page Size` on saved screeners if >10 rows are desired.
-  4. Set `GROQ_API_KEY` in `.env` to enable cross-provider 429 fallback (and optional `TELEGRAM_*` for alerts).
-  5. Initialize git (`git init`) so `.gitignore` protects `.env`, `chrome_profile/`, `exports/`, and `data/`.
+- **Implemented & Verified (`58/58 pytest` passing)**:
+  - **Core v1–v3 Pipeline**: `config.py`, `sprint1.py`, `tools.py`, `graph.py`, `journal_review.py`, `run_scan.ps1`, `open_chrome.bat`, `pytest.ini`.
+  - **Deterministic Core (`tl_tools/core/`)**: `cache.py` (SQLite TTL cache), `rules.py` (market regime w/ Upstox NIFTY DMA, YoY-first seasonality, BFSI track, `rank_candidates`, `scan_diff`, `check_red_flags`, `classify_quality_and_timing`), `verifier.py` (zero-token hallucination guard + hard caps), `journal.py` (`data/journal.db`), `memory.py` (`examples.json`, `playbook.json`).
+  - **Approved Read-Only Tools (`tl_tools/approved/`)**:
+    - `market_pulse.py` — live-verified on `/markets-today-loggedin/`.
+    - `upstox_data.py` — live-verified read-only Upstox V3 daily candles, DMA/RSI/MACD/RS, Radar triggers.
+    - `nse_announcements.py` — live-verified finalist-only BSE/NSE corporate announcements & concall/risk alerts (`6h` TTL cache).
+  - **Catalog-Validated Screener Factory & Staged Tools**:
+    - `data/trendlyne_params_india.json` (**116/116** params verified verbatim against `All parameter - India`, tier col G, backtest col H).
+    - `screener_builder.py` (`--preset all`, `--max-tier "Basic Plan"`) + `tool_promoter.py` (AST audit + `py_compile` + `pytest` + human `y/n`).
+    - 4 preset screeners (`lt_compounders`, `lt_bfsi_quality`, `swing_breakouts`, `smart_money_accumulation`) live-previewed on Trendlyne (**18–25+ results each**).
+  - **Offline Curiosity & Audit Loop**:
+    - `platform_scout.py` + `run_scout.ps1` (`-RegisterWeeklyTask`) audits `journal.db`, `exports/`, `cache.db`, `playbook.json`, and unused catalog categories; maintains `data/curiosity_backlog.json`; auto-stages validated drafts to `tl_tools/staging/` (`pe_pbv_buy_zone_quality` staged & passed).
+    - All **5 curiosity hypotheses** live-previewed on Trendlyne (**11–25+ results each**).
+- **Remaining Manual / Next Steps**:
+  1. Create the 4 target watchlists in Trendlyne (`AI_Research_Shortlist`, `AI_LongTerm_Core`, `AI_Swing_Setups`, `AI_Research_Radar`), then re-run `python tools.py --add-watchlist --ticker INFY` to confirm end-to-end add. *(Live check confirmed `.dropdown-menu.wldd` detection cleanly returns `FAILED_MODAL_TARGET_NOT_FOUND` until those watchlists exist.)*
+  2. Save your chosen Trendlyne screeners (**set `Page Size: 50`** before exporting CSVs) and paste their URLs into `config.SCREENERS`.
+  3. Promote desired staged bundles via `python tool_promoter.py --promote <name>`.
+  4. Optional: schedule weekly Scout (`.\run_scout.ps1 -RegisterWeeklyTask`), add `TELEGRAM_*` in `.env`, and update placeholder git identity (`user.name` / `user.email`).

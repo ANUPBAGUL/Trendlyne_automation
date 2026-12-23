@@ -2,8 +2,8 @@
 
 > [!NOTE]
 > **Implementation Status (2026-12-23)**:
-> - **v1 (Implemented & offline-tested, 16/16 `pytest` passing)**: `config.py`, `tools.py`, `graph.py`, `sprint1.py`, `run_scan.ps1`, `open_chrome.bat`, `tests/test_offline.py`.
-> - **v2 (Designed — see [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md))**: Market-first **Bounded Planner–Tool Orchestrator**, modular `tl_tools/` staged plugin factory (`core/` + `approved/` + `staging/`), TTL cache, deterministic pre-compute rules, zero-token hallucination guard, and offline `Platform Scout` / `Tool Builder` roles.
+> - **Implemented & Tested (`58/58 pytest` passing, git commit `a5f710d`)**: Full v1–v3 daily pipeline (`market_pulse` + Upstox NIFTY DMA -> `commander` -> `screener` -> `researcher` + Upstox OHLCV + BSE/NSE filings -> `analyst` -> conditional cross-model `critic` + `verifier.py` -> HITL `executor`), `tl_tools/core/`, `tl_tools/approved/`, `screener_builder.py` (catalog-validated), `tool_promoter.py`, `journal_review.py`, and offline `platform_scout.py` + `run_scout.ps1`.
+> - **Manual UI Setup Pending**: Creating the 4 target watchlists in Trendlyne and saving custom screener URLs (`Page Size: 50`) into `config.SCREENERS`.
 
 ## v2 Target Flow: Bounded Planner–Tool Orchestrator
 
@@ -90,16 +90,30 @@ trendlyne_automation_researcher/
 ├── sprint1.py                  # Standalone Sprint 1 CSV export & column-header verifier
 ├── open_chrome.bat             # One-click debug Chrome launcher (127.0.0.1:9222)
 ├── run_scan.ps1                # Launches debug Chrome (if closed) and runs graph.py (-DryRun, -ReportOnly)
-├── tests/
-│   └── test_offline.py         # Offline unit & LangGraph integration tests (16 tests passing)
-├── tl_tools/                   # [v2 PLANNED] Modular tool & plugin factory (MCP-ready)
-│   ├── core/                   # Trusted, off-limits to Tool Builder (browser, cache, rules, verifier, watchlist)
-│   ├── approved/               # Live read-only tools discovered by registry.py
-│   ├── staging/                # Draft tools written by Tool Builder (NEVER auto-imported)
-│   └── registry.py             # Auto-discovers approved/ tools -> generates compact 1-line menu
-├── exports/                    # (Gitignored) Downloaded screener CSVs, reports & scout memos
+├── run_scout.ps1               # Runs offline Platform Scout weekly (-Offline, -StageTop, -RegisterWeeklyTask)
+├── platform_scout.py           # Offline curiosity, gap-finder & cost auditor (stages drafts to staging/)
+├── screener_builder.py         # Catalog-validated custom Trendlyne screener & staged tool generator
+├── tool_promoter.py            # AST security audit + py_compile + pytest + human y/n promoter
+├── journal_review.py           # 0-token multi-horizon (30/90/180/365d) excess return reviewer vs NIFTY 50
+├── pytest.ini                  # testpaths=tests + --import-mode=importlib (isolates staging/ tests)
+├── tests/                      # 58 offline unit & integration tests passing
+│   ├── test_offline.py
+│   ├── test_v2_core.py
+│   ├── test_v2_stage2.py
+│   ├── test_v3_researcher.py
+│   ├── test_tool_factory.py
+│   ├── test_upstox_and_journal.py
+│   ├── test_nse_announcements.py
+│   └── test_platform_scout.py
+├── tl_tools/                   # Modular read-only tool & plugin factory (MCP-ready)
+│   ├── core/                   # Trusted: cache.py, rules.py, verifier.py, journal.py, memory.py
+│   ├── approved/               # Live read-only tools: market_pulse.py, upstox_data.py, nse_announcements.py
+│   ├── staging/                # Draft tools (5 validated screeners staged; NEVER auto-imported)
+│   └── registry.py             # Compact 1-line menu generator (strictly ignores staging/)
+├── exports/                    # (Gitignored) Downloaded CSVs, report_*.md & scout_memo_*.md
 ├── chrome_profile/             # (Gitignored) Dedicated signed-in Chrome user-data-dir
-└── data/                       # (Gitignored) checkpoints.db, cache.db, examples.json, playbook.json, screenshots/
+└── data/                       # (Gitignored) checkpoints.db, cache.db, journal.db, examples.json, playbook.json,
+                                #   trendlyne_params_india.json, screener_specs/, curiosity_backlog.json, scout_memos/, screenshots/
 ```
 
 ---
