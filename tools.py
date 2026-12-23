@@ -798,6 +798,15 @@ def add_to_trendlyne_watchlist(
         )
 
         if modal_item is not None:
+            # Trendlyne .dropdown-menu.wldd rows use data-myaction="/relationships/remove/..." when already added
+            try:
+                item_html = modal_item.evaluate("el => el.outerHTML") or ""
+            except Exception:
+                item_html = ""
+            if "/relationships/remove/" in item_html or "unwatch from this" in item_html.lower():
+                page.keyboard.press("Escape")
+                return f"ALREADY_PRESENT: {clean_ticker} already in '{target_wl}'"
+
             checkbox = modal_item.locator("input[type='checkbox']").first
             try:
                 if checkbox.count() > 0 and checkbox.is_checked():
@@ -805,8 +814,15 @@ def add_to_trendlyne_watchlist(
                     return f"ALREADY_PRESENT: {clean_ticker} already checked in '{target_wl}'"
             except Exception:
                 pass
-            modal_item.click()
-            _polite_pause(0.8, 1.5)
+            add_target = modal_item.locator("[data-myaction*='/relationships/add/']").first
+            try:
+                if add_target.count() > 0 and add_target.is_visible():
+                    add_target.click()
+                else:
+                    modal_item.click()
+            except Exception:
+                modal_item.click()
+            _polite_pause(1.0, 1.8)
 
             _, save_btn = _first_visible(page, config.SELECTORS["WATCHLIST_SAVE_BTN"])
             if save_btn is not None:

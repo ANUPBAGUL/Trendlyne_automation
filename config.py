@@ -32,11 +32,13 @@ DEFAULT_CHROME_USER_DATA = Path.home() / "AppData" / "Local" / "Google" / "Chrom
 CHROME_PROFILE_NAME = "Default"  # or "Profile 1", "Profile 2", etc.
 TRENDLYNE_HOME = "https://trendlyne.com/"
 
-# Replace placeholders with your actual saved Trendlyne screener URLs
+# Live-saved Trendlyne custom screener URLs (verified 2026-12-23, Page Size: 25 default)
 SCREENERS: dict[str, str] = {
-    "quality_growth": "https://trendlyne.com/fundamentals/stock-screener/865818/under-valued-stocks/others/stocks-plus-indices/",
-    "momentum_breakout": "https://trendlyne.com/equity/screeners/REPLACE_WITH_MOMENTUM_URL/",
-    "backup_value": "https://trendlyne.com/fundamentals/stock-screener/865818/under-valued-stocks/others/stocks-plus-indices/",
+    "quality_growth": "https://trendlyne.com/fundamentals/stock-screener/904152/ai-lt-compounders/",
+    "momentum_breakout": "https://trendlyne.com/fundamentals/stock-screener/904153/ai-swing-breakouts/",
+    "backup_value": "https://trendlyne.com/fundamentals/stock-screener/904156/ai-lt-bfsi-quality/",
+    "smart_money": "https://trendlyne.com/fundamentals/stock-screener/904154/ai-smart-money-accumulation/",
+    "under_valued": "https://trendlyne.com/fundamentals/stock-screener/865818/under-valued-stocks/others/stocks-plus-indices/",
 }
 
 # Target watchlist names (split actionable setups from wait-for-entry radar)

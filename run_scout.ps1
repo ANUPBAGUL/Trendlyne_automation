@@ -33,6 +33,7 @@ if ($RegisterWeeklyTask) {
     $ScriptPath = Join-Path $ProjectRoot "run_scout.ps1"
     $ArgStr = "-NoProfile -ExecutionPolicy Bypass -File `"$ScriptPath`" -StageTop $StageTop"
     if ($Offline) { $ArgStr += " -Offline" }
+    if ($Dynamic) { $ArgStr += " -Dynamic" }
     $Action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $ArgStr -WorkingDirectory $ProjectRoot
     $Trigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Sunday -At $WeeklyTime
     $Settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
