@@ -917,6 +917,25 @@ def check_red_flags(bundle: dict[str, Any]) -> list[dict[str, str]]:
             }
         )
 
+    # Upcoming binary corporate event guard (official NSE event calendar: <= 7 days away)
+    upcoming = bundle.get("upcoming_events") or []
+    soon_bin = [
+        e for e in upcoming
+        if isinstance(e, dict) and e.get("is_binary", True) and 0 <= int(e.get("days_away", 99)) <= 7
+    ]
+    if soon_bin:
+        ev = soon_bin[0]
+        flags.append(
+            {
+                "code": "BINARY_EVENT_NEAR",
+                "severity": "warning",
+                "detail": (
+                    f"Upcoming {ev.get('purpose') or 'Board Meeting'} on {ev.get('date')} "
+                    f"(in {ev.get('days_away')}d); binary gap risk on fresh entries."
+                ),
+            }
+        )
+
     return flags
 
 
@@ -1113,7 +1132,7 @@ def compute_position_sizing_cap(
         max_tier = cap_size_tier(max_tier, "STARTER")
         reasons.append("LOW_LIQUIDITY")
 
-    for warn_code in ("SECTOR_HEADWIND", "SECTOR_CROWDING", "CYCLICAL_PEAK_RISK", "EXTREME_VOLATILITY"):
+    for warn_code in ("SECTOR_HEADWIND", "SECTOR_CROWDING", "CYCLICAL_PEAK_RISK", "EXTREME_VOLATILITY", "BINARY_EVENT_NEAR"):
         if warn_code in by_code:
             max_tier = cap_size_tier(max_tier, "HALF")
             reasons.append(warn_code)
