@@ -146,6 +146,86 @@ def _avg_traded_value_cr(candles: list[dict[str, Any]], window: int = 20) -> flo
     return round((sum(vals) / len(vals)) / 1e7, 2)
 
 
+def evaluate_trigger_rule(
+    rule: dict[str, Any] | None,
+    tech: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Evaluate a structured agent trigger_rule deterministically against Upstox V3 technicals.
+
+    Supported kinds (0 LLM tokens, 0 extra API calls):
+      - price_above: {kind, value, min_vol_ratio?}
+      - price_below: {kind, value}
+      - dma_reclaim: {kind, dma: 20|50|200, min_vol_ratio?}
+      - rsi_above / rsi_below: {kind, value}
+      - macd_positive: {kind} (macd > 0 or macd > macd_signal)
+      - vol_ratio_above: {kind, value}
+      - rs_1m_positive: {kind}
+      - manual_fundamental: {kind, note?} -> never fakes auto-check
+    """
+    if not rule or not isinstance(rule, dict):
+        return {"status": "none", "fired": False, "detail": ""}
+    kind = str(rule.get("kind") or "").strip().lower()
+    if not kind:
+        return {"status": "none", "fired": False, "detail": ""}
+    if kind == "manual_fundamental":
+        return {"status": "manual", "fired": False, "detail": f"Manual/audit check: {rule.get('note') or 'fundamental condition'}"}
+    if not tech:
+        return {"status": "no_data", "fired": False, "detail": ""}
+
+    ltp = tech.get("ltp")
+    vol_r = tech.get("vol_ratio_20d")
+    min_vr = rule.get("min_vol_ratio")
+    vol_ok = True
+    if min_vr is not None:
+        vol_ok = vol_r is not None and float(vol_r) >= float(min_vr)
+
+    if kind == "price_above":
+        val = rule.get("value")
+        if val is not None and ltp is not None and float(ltp) >= float(val) and vol_ok:
+            return {"status": "fired", "fired": True, "detail": f"LTP ₹{float(ltp):.2f} >= ₹{float(val):.2f}" + (f" (vol {float(vol_r):.2f}x)" if min_vr is not None and vol_r is not None else "")}
+        return {"status": "pending", "fired": False, "detail": f"Waiting LTP >= ₹{val}"}
+    if kind == "price_below":
+        val = rule.get("value")
+        if val is not None and ltp is not None and float(ltp) <= float(val):
+            return {"status": "fired", "fired": True, "detail": f"Pullback hit: LTP ₹{float(ltp):.2f} <= ₹{float(val):.2f}"}
+        return {"status": "pending", "fired": False, "detail": f"Waiting LTP <= ₹{val}"}
+    if kind == "dma_reclaim":
+        dma_n = int(rule.get("dma") or 50)
+        dma_val = tech.get("dma_20" if dma_n == 20 else ("dma_200" if dma_n == 200 else "dma_50"))
+        if dma_val is not None and ltp is not None and float(ltp) > float(dma_val) and vol_ok:
+            return {"status": "fired", "fired": True, "detail": f"Reclaimed {dma_n}DMA (₹{float(ltp):.2f} > ₹{float(dma_val):.2f})" + (f" vol {float(vol_r):.2f}x" if min_vr is not None and vol_r is not None else "")}
+        return {"status": "pending", "fired": False, "detail": f"Waiting reclaim of {dma_n}DMA"}
+    if kind == "rsi_above":
+        val = rule.get("value")
+        rsi = tech.get("rsi_14")
+        if val is not None and rsi is not None and float(rsi) >= float(val):
+            return {"status": "fired", "fired": True, "detail": f"RSI {float(rsi):.1f} >= {float(val):.1f}"}
+        return {"status": "pending", "fired": False, "detail": f"Waiting RSI >= {val}"}
+    if kind == "rsi_below":
+        val = rule.get("value")
+        rsi = tech.get("rsi_14")
+        if val is not None and rsi is not None and float(rsi) <= float(val):
+            return {"status": "fired", "fired": True, "detail": f"RSI {float(rsi):.1f} <= {float(val):.1f}"}
+        return {"status": "pending", "fired": False, "detail": f"Waiting RSI <= {val}"}
+    if kind == "macd_positive":
+        macd = tech.get("macd")
+        sig = tech.get("macd_signal")
+        if macd is not None and (float(macd) > 0.0 or (sig is not None and float(macd) > float(sig))):
+            return {"status": "fired", "fired": True, "detail": f"MACD turned positive ({float(macd):.2f})"}
+        return {"status": "pending", "fired": False, "detail": "Waiting MACD > 0 or above signal"}
+    if kind == "vol_ratio_above":
+        val = rule.get("value")
+        if val is not None and vol_r is not None and float(vol_r) >= float(val):
+            return {"status": "fired", "fired": True, "detail": f"Volume {float(vol_r):.2f}x >= {float(val):.2f}x"}
+        return {"status": "pending", "fired": False, "detail": f"Waiting vol >= {val}x"}
+    if kind == "rs_1m_positive":
+        rs1 = tech.get("rs_vs_nifty_1m")
+        if rs1 is not None and float(rs1) >= 0.0:
+            return {"status": "fired", "fired": True, "detail": f"RS1M vs NIFTY turned positive ({float(rs1):+.1f}%)"}
+        return {"status": "pending", "fired": False, "detail": "Waiting RS1M >= 0%"}
+    return {"status": "unsupported", "fired": False, "detail": f"Unsupported trigger kind: {kind}"}
+
+
 def _peak_since(candles: list[dict[str, Any]], entry_date: str | None) -> float | None:
     if not candles or not entry_date:
         return None
@@ -191,7 +271,7 @@ def evaluate_position_state(
     dma200 = tech.get("dma_200")
     rsi = tech.get("rsi_14")
     vol_ratio = tech.get("vol_ratio_20d")
-    rs_1m = tech.get("rs_1m_pct")
+    rs_1m = tech.get("rs_vs_nifty_1m")
     last_eod_date = eod_candles[-1]["date"]
 
     avg_tv_cr = _avg_traded_value_cr(eod_candles, 20)
@@ -205,6 +285,24 @@ def evaluate_position_state(
     audit_dt = _parse_date(position.get("last_fundamental_audit_date") or position.get("first_called_date"))
     if audit_dt is not None and (today - audit_dt).days > int(rules["fundamental_stale_days"]):
         flags.append("REVERIFY_FUNDAMENTALS_REQUIRED")
+
+    # Evaluate agent's exact structured trigger_rule (if present) using the same Upstox EOD tech
+    trigger_rule_raw = position.get("trigger_rule_json")
+    trigger_rule: dict[str, Any] | None = None
+    if isinstance(position.get("trigger_rule"), dict):
+        trigger_rule = position["trigger_rule"]
+    elif isinstance(trigger_rule_raw, str) and trigger_rule_raw.strip():
+        try:
+            parsed = json.loads(trigger_rule_raw)
+            if isinstance(parsed, dict):
+                trigger_rule = parsed
+        except Exception:
+            trigger_rule = None
+    trigger_eval = evaluate_trigger_rule(trigger_rule, tech)
+    if trigger_eval["status"] == "fired":
+        flags.append("CUSTOM_TRIGGER_FIRED")
+    elif trigger_eval["status"] == "manual":
+        flags.append("MANUAL_TRIGGER_NEEDS_AUDIT")
 
     if jump_pct is not None:
         flags.append(f"JUMP_{jump_pct:+.1f}%_CHECK_CORP_ACTION")
@@ -320,18 +418,27 @@ def evaluate_position_state(
     alert_eligible = False
 
     if candidate != cur_state:
+        same_bar = bool(position.get("last_eod_date")) and str(position.get("last_eod_date")) == str(last_eod_date)
         required_streak = 1 if (immediate_risk or candidate == "STALE_REVIEW") else 2
-        if prev_pending == candidate:
-            streak = prev_streak + 1
+        if same_bar and required_streak > 1:
+            # Never double-count the same trading day's candle when checked twice
+            new_pending = prev_pending
+            new_streak = prev_streak
         else:
-            streak = 1
-        if streak >= required_streak:
-            new_state = candidate
-            transitioned = True
-            alert_eligible = (not in_cooldown) or immediate_risk
-        else:
-            new_pending = candidate
-            new_streak = streak
+            if prev_pending == candidate:
+                streak = prev_streak + 1
+            else:
+                streak = 1
+            if streak >= required_streak:
+                new_state = candidate
+                transitioned = True
+                alert_eligible = (not in_cooldown) or immediate_risk
+            else:
+                new_pending = candidate
+                new_streak = streak
+
+    if trigger_eval["status"] == "fired" and trigger_eval["detail"]:
+        detail = f"{detail} | Trigger: {trigger_eval['detail']}" if detail else f"Trigger: {trigger_eval['detail']}"
 
     return {
         "bench_state": new_state,
@@ -339,6 +446,7 @@ def evaluate_position_state(
         "pending_streak": new_streak,
         "transitioned": transitioned,
         "alert_eligible": alert_eligible,
+        "trigger_eval": trigger_eval,
         "data_status": "PARTIAL_INTRADAY" if dropped_partial else "OK",
         "last_eod_date": last_eod_date,
         "last_ltp": ltp,
@@ -402,11 +510,15 @@ class BenchTracker:
                     thesis TEXT DEFAULT '',
                     biggest_risk TEXT DEFAULT '',
                     revisit_trigger TEXT DEFAULT '',
+                    trigger_rule_json TEXT DEFAULT '',
                     user_note TEXT DEFAULT '',
                     updated_at TEXT DEFAULT ''
                 )
                 """
             )
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(tracked_positions)").fetchall()}
+            if "trigger_rule_json" not in cols:
+                conn.execute("ALTER TABLE tracked_positions ADD COLUMN trigger_rule_json TEXT DEFAULT ''")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS position_events (
@@ -493,12 +605,15 @@ class BenchTracker:
                         continue
                     # Refresh thesis/trigger/audit date only if newer scan
                     if run_dt > str(existing["last_fundamental_audit_date"] or ""):
+                        tr_json = str(r["trigger_rule_json"] or "") if "trigger_rule_json" in r.keys() else ""
                         conn.execute(
                             """
                             UPDATE tracked_positions
                             SET stock_name = ?, sector = ?, is_cyclical = ?, quality_grade = ?,
                                 source_action = ?, last_fundamental_audit_date = ?, thesis = ?,
-                                biggest_risk = ?, revisit_trigger = ?, updated_at = ?
+                                biggest_risk = ?, revisit_trigger = ?,
+                                trigger_rule_json = COALESCE(NULLIF(?, ''), trigger_rule_json),
+                                updated_at = ?
                             WHERE ticker = ?
                             """,
                             (
@@ -511,6 +626,7 @@ class BenchTracker:
                                 r["thesis"] or existing["thesis"],
                                 r["biggest_risk"] or existing["biggest_risk"],
                                 r["revisit_trigger"] or existing["revisit_trigger"],
+                                tr_json,
                                 now_iso,
                                 tk,
                             ),
@@ -523,14 +639,15 @@ class BenchTracker:
                     skipped_cap.append(tk)
                     continue
 
+                tr_json = str(r["trigger_rule_json"] or "") if "trigger_rule_json" in r.keys() else ""
                 conn.execute(
                     """
                     INSERT INTO tracked_positions (
                         ticker, stock_name, sector, horizon, is_cyclical, quality_grade,
                         source_action, bench_state, first_called_date, first_called_price,
                         last_fundamental_audit_date, data_status, thesis, biggest_risk,
-                        revisit_trigger, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'WAIT_FOR_ENTRY', ?, ?, ?, ?, ?, ?, ?, ?)
+                        revisit_trigger, trigger_rule_json, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'WAIT_FOR_ENTRY', ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         tk,
@@ -547,6 +664,7 @@ class BenchTracker:
                         r["thesis"] or "",
                         r["biggest_risk"] or "",
                         r["revisit_trigger"] or "",
+                        tr_json,
                         now_iso,
                     ),
                 )

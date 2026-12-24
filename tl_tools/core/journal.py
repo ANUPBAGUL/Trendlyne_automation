@@ -47,12 +47,16 @@ class ResearchJournal:
                     thesis TEXT DEFAULT '',
                     biggest_risk TEXT DEFAULT '',
                     revisit_trigger TEXT DEFAULT '',
+                    trigger_rule_json TEXT DEFAULT '',
                     critic_verdict TEXT DEFAULT '',
                     critic_is_value_trap INTEGER DEFAULT 0,
                     user_decision TEXT DEFAULT 'pending'
                 )
                 """
             )
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(journal_entries)").fetchall()}
+            if "trigger_rule_json" not in cols:
+                conn.execute("ALTER TABLE journal_entries ADD COLUMN trigger_rule_json TEXT DEFAULT ''")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_journal_thread ON journal_entries(thread_id)"
             )
@@ -73,8 +77,8 @@ class ResearchJournal:
                         thread_id, run_date, ticker, stock_name, sector, is_bfsi,
                         track, regime, ltp_at_call, quality_grade, entry_timing,
                         conviction_score, action, thesis, biggest_risk, revisit_trigger,
-                        critic_verdict, critic_is_value_trap, user_decision
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        trigger_rule_json, critic_verdict, critic_is_value_trap, user_decision
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         thread_id,
@@ -93,6 +97,7 @@ class ResearchJournal:
                         str(e.get("thesis", "")),
                         str(e.get("biggest_risk", "")),
                         str(e.get("revisit_trigger", "")),
+                        str(e.get("trigger_rule_json", "")),
                         str(e.get("critic_verdict", "")),
                         1 if e.get("critic_is_value_trap") else 0,
                         str(e.get("user_decision", "pending")),

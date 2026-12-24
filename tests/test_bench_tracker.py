@@ -182,3 +182,36 @@ def test_horizon_specific_stop_review_swing_vs_long_term():
     r_lt = bench_tracker.evaluate_position_state(lt_pos, candles, as_of=date.fromisoformat(candles[-1]["date"]))
     assert r_sw["bench_state"] == "EXIT_REVIEW"
     assert r_lt["bench_state"] == "HOLDING"
+
+
+def test_same_eod_bar_never_double_increments_pending_streak():
+    # Gentle oscillating uptrend so RSI stays inside 45-68 (ENTRY_READY zone)
+    closes = [100.0 + i * 0.15 + (0.6 if i % 2 == 0 else -0.6) for i in range(215)]
+    candles = _make_candles(closes, start="2025-12-01")
+    same_dt = candles[-1]["date"]
+    pos = {
+        "ticker": "SAMEBAR",
+        "bench_state": "WAIT_FOR_ENTRY",
+        "horizon": "long_term",
+        "first_called_date": "2026-12-10",
+        "last_eod_date": same_dt,
+        "pending_state": "ENTRY_READY",
+        "pending_streak": 1,
+    }
+    res = bench_tracker.evaluate_position_state(pos, candles, as_of=date.fromisoformat(same_dt))
+    assert res["bench_state"] == "WAIT_FOR_ENTRY"
+    assert res["pending_streak"] == 1
+    assert res["transitioned"] is False
+
+
+def test_structured_trigger_rules_evaluated_on_upstox_technicals():
+    tech = {"ltp": 540.0, "dma_20": 510.0, "dma_50": 525.0, "dma_200": 480.0, "rsi_14": 58.0, "macd": 1.2, "macd_signal": 0.4, "vol_ratio_20d": 1.4, "rs_vs_nifty_1m": 3.5}
+    assert bench_tracker.evaluate_trigger_rule({"kind": "price_above", "value": 538, "min_vol_ratio": 1.2}, tech)["fired"] is True
+    assert bench_tracker.evaluate_trigger_rule({"kind": "price_above", "value": 538, "min_vol_ratio": 2.0}, tech)["fired"] is False
+    assert bench_tracker.evaluate_trigger_rule({"kind": "price_below", "value": 520}, tech)["fired"] is False
+    assert bench_tracker.evaluate_trigger_rule({"kind": "dma_reclaim", "dma": 50, "min_vol_ratio": 1.0}, tech)["fired"] is True
+    assert bench_tracker.evaluate_trigger_rule({"kind": "rsi_above", "value": 55}, tech)["fired"] is True
+    assert bench_tracker.evaluate_trigger_rule({"kind": "macd_positive"}, tech)["fired"] is True
+    assert bench_tracker.evaluate_trigger_rule({"kind": "rs_1m_positive"}, tech)["fired"] is True
+    man = bench_tracker.evaluate_trigger_rule({"kind": "manual_fundamental", "note": "PE < 20"}, tech)
+    assert man["status"] == "manual" and man["fired"] is False

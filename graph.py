@@ -114,6 +114,24 @@ class CommanderDecision(BaseModel):
     reasoning: str = Field(default="", description="Brief rationale for screener choice")
 
 
+class TriggerRule(BaseModel):
+    kind: Literal[
+        "price_above",
+        "price_below",
+        "dma_reclaim",
+        "rsi_above",
+        "rsi_below",
+        "macd_positive",
+        "vol_ratio_above",
+        "rs_1m_positive",
+        "manual_fundamental",
+    ]
+    value: float | None = Field(default=None, description="Numeric threshold for price/rsi/vol_ratio")
+    dma: Literal[20, 50, 200] | None = Field(default=None, description="DMA period when kind=dma_reclaim")
+    min_vol_ratio: float | None = Field(default=None, description="Optional minimum 20d volume ratio")
+    note: str = Field(default="", description="Short note when kind=manual_fundamental")
+
+
 class StockEvaluation(BaseModel):
     ticker: str
     conviction_score: int = Field(ge=1, le=10)
@@ -132,6 +150,10 @@ class StockEvaluation(BaseModel):
     one_line_verdict: str = Field(description="Concise honest verdict, <=20 words")
     track: Literal["long_term", "swing"] | None = Field(default=None, description="Best-fit holding horizon")
     revisit_trigger: str = Field(default="", description="Exact trigger to revisit or enter (<=16 words)")
+    trigger_rule: TriggerRule | None = Field(
+        default=None,
+        description="Optional structured Upstox-trackable condition matching revisit_trigger",
+    )
 
 
 class AnalystBatch(BaseModel):
@@ -1911,6 +1933,7 @@ def main() -> int:
                             "thesis": e.get("one_line_verdict", ""),
                             "biggest_risk": e.get("biggest_risk", ""),
                             "revisit_trigger": e.get("revisit_trigger", ""),
+                            "trigger_rule_json": json.dumps(e["trigger_rule"]) if isinstance(e.get("trigger_rule"), dict) else "",
                             "critic_verdict": e.get("critic_verdict", ""),
                             "critic_is_value_trap": e.get("critic_is_value_trap", False),
                             "user_decision": decision,
