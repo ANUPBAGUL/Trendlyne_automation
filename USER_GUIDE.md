@@ -54,14 +54,20 @@ Saves `exports/event_radar_<timestamp>.md` grouped honestly into:
 
 **Option 1 — Web UI *(Recommended)*:**
 1. Open **`Run Lab`** in `http://127.0.0.1:8765`.
-2. Leave screener on **`Auto (Commander decides from regime & mood)`** (or lock a specific screener).
-3. Keep **Dry Run** and **Report Only** checked for safe exploration.
-4. Click **Start Live Scan** and watch live SSE node progress.
+2. Choose **Investment Timeline / Horizon**: `auto`, `swing_1w` *(3–7 trading days)*, `positional_1m` *(1–3 months)*, or `long_term` *(6–24m+)* — defensive/euphoria guardrails stay active on every horizon.
+3. Leave screener on **`Auto (Commander decides from regime & mood)`** (or lock a specific screener).
+4. Keep **Dry Run** and **Report Only** checked for safe exploration.
+5. Click **Start Live Scan** and watch live SSE node progress.
 
 **Option 2 — CLI:**
 ```powershell
 # Safe dry-run scan (no watchlist clicks, saves report in exports/)
 python graph.py --report-only --dry-run
+
+# Select investment timeline / horizon explicitly
+python graph.py --horizon long_term --report-only --dry-run
+python graph.py --horizon positional_1m --report-only --dry-run
+python graph.py --horizon swing_1w --report-only --dry-run
 
 # Custom objective
 python graph.py --report-only --dry-run --goal "Find quality long-term compounders with low debt and rising cash flows"
@@ -69,6 +75,8 @@ python graph.py --report-only --dry-run --goal "Find quality long-term compounde
 # Interactive mode (pauses at y/n prompt before mutating watchlists)
 python graph.py --dry-run
 ```
+
+> **Horizon fit note**: `long_term` has the strongest foundation (fundamentals, OCF, DVM, self-PE reset, concalls) and now prioritizes `under_valued` first. Treat `swing_1w` strictly as a pre-filter (fresh catalyst + RS + completed-bar volume + stop-loss), not a precision intraday engine.
 
 ### Step C — What to Read Honestly in Every Report (`exports/report_*.md`)
 Check these **6 lines** before trusting *any* stock pick:
@@ -81,8 +89,19 @@ Check these **6 lines** before trusting *any* stock pick:
    - `VERIFY_GAP` / `ALERT_ONLY` → missing data, red flag, or Critic concern
    - `PASS` / `SKIP` / `NO_ACTION` → explicitly sidelined
 4. **Red-Team Risk**: Independent cross-provider Critic's best argument *against* the thesis.
-5. **Priced-In Check**: Shows `ALREADY_PRICED_IN`, `SELL_THE_NEWS_RISK`, `FRESH_CATALYST_SETUP`, or `UNPRICED_BAD_NEWS` when matched to events.
-6. **Verification Guard Summary**: Lists any unverified number, invalid source tag, contradiction, or hard-cap downgrade (with exact `final_action` and `gate_reasons`).
+5. **Priced-In & Trap Guards**: Shows `ALREADY_PRICED_IN`, `SELL_THE_NEWS_RISK`, `FRESH_CATALYST_SETUP`, `UNPRICED_BAD_NEWS`, `PE_SELL_ZONE`, `LOW_VOLUME_RALLY` *(suppressed on partial intraday bars)*, `LOW_INTEREST_COVERAGE` *(non-BFSI)*, and **`CYCLICAL_PEAK_RISK`** *(flags commodity/metal/chemical peak-ROE/low-PE traps or rolling-over YoY PAT)*.
+6. **Verification Guard Summary**: Lists any unverified number, invalid source tag, contradiction, skipped required filter, or hard-cap downgrade (with exact `final_action` and `gate_reasons`).
+
+### Step C.2 — Zero-Token Cross-Source Forensic Audit (Before Real Money)
+Never act on a single screener CSV alone — stale annual vs latest quarterly metrics can diverge (`COFORGE`, `SKMEGGPROD`, `SEAMECLTD`, `MANAKSTEEL`):
+```powershell
+# Audits latest report's finalists (Screener CSV vs financials page vs Upstox V3)
+python audit_report.py --max-stocks 4
+
+# Or audit specific tickers directly
+python audit_report.py --tickers HINDZINC MANAKSTEEL SKMEGGPROD
+```
+Saves `exports/audit_<timestamp>.md` flagging `SOURCE_MISMATCH` (`>5%` gap) and `INCOMPLETE` (never fakes a `MATCH`).
 
 ### Step D — Approve or Decline Paused Actions (Human-in-the-Loop)
 Every scan pauses at `interrupt_before=["executor"]`.
@@ -102,7 +121,7 @@ Every scan pauses at `interrupt_before=["executor"]`.
 | **Recommended Stocks** | Latest deduplicated verdict per ticker grouped into `Priority`, `Radar`, and `Alert Only`, with `Track` and `Hide Falling Knives` filters. |
 | **Story Replay** | Step-by-step playback of how every agent collaborated (Market Pulse → Orchestrator → Screener → Researcher → Analyst → Critic → Verifier). |
 | **Stock Dossier** | Deep view for any researched ticker, including 90-day Upstox SVG price sparkline and CSV metrics. |
-| **Run Lab** | Live SSE scan runner (`Auto` or locked screener) + single-ticker read-only probe (`filings`, `upstox`, `snapshot`, `buy_sell_zone`, `shareholding`). |
+| **Run Lab** | Live SSE scan runner (`Timeline / Horizon` selector + `Auto` or locked screener) + single-ticker read-only probe (`filings`, `upstox`, `snapshot`, `buy_sell_zone`, `shareholding`). |
 | **Curiosity & Tool Lab** | Inspect Scout memos, research backlog, and staged tools. |
 | **Journal & Edge** | Filterable log of all verdicts (`Search`, `Track`, `Timing`, `Decision`) and multi-horizon outcome tracking vs `NIFTY50`. |
 
@@ -163,8 +182,11 @@ python tool_promoter.py --promote rel_sector_compounders   # asks explicit y/n
 - **`TIER_B_LIVE_CONNECTOR`**: Allowlisted HTTPS read-only web/JSON connector (`read_only_fetch.py`). Always requires explicit human `y/n`.
 - **`TIER_C_BLOCKED`**: Failed static AST security check — never promotable.
 
-**Currently staged (18 total, awaiting your `y/n`)**:
-- *Tier A (15)*: `cashflow_margin_expanders`, `debt_reduction_rerating`, `lt_bfsi_quality`, `lt_compounders`, `ocf_compounders_5y`, `pe_pbv_buy_zone_quality`, `rel_magic_quality`, `rel_momentum_leaders`, `rel_sector_compounders`, `rel_zulu_garp`, `risk_adjusted_momentum_pro`, `self_pe_reset_compounders`, `smart_delivery_insider`, `smart_money_accumulation`, `swing_breakouts`
+**Promoted & active in `tl_tools/approved/` (3 plugins — auto-executed on every scan)**:
+- `ocf_compounders_5y`, `rel_sector_compounders`, `self_pe_reset_compounders`
+
+**Still staged in `tl_tools/staging/` (15 remaining, awaiting your `y/n`)**:
+- *Tier A (12)*: `cashflow_margin_expanders`, `debt_reduction_rerating`, `lt_bfsi_quality`, `lt_compounders`, `pe_pbv_buy_zone_quality`, `rel_magic_quality`, `rel_momentum_leaders`, `rel_zulu_garp`, `risk_adjusted_momentum_pro`, `smart_delivery_insider`, `smart_money_accumulation`, `swing_breakouts`
 - *Tier B (3)*: `events_calendar`, `insider_trades`, `sector_analysis`
 
 ---
@@ -189,11 +211,22 @@ Inspect scheduled job status:
 Get-ScheduledTask -TaskName "TrendlynePlatformScout" | Get-ScheduledTaskInfo
 ```
 
+### 13.8-Year Trendlyne Backtest Reference (`2013-03-01` → `2026-12-18`, Quarterly, vs `NIFTY500` `+426.02%`)
+
+| Screener | Universe | Cumulative | CAGR | Win / Loss | Max Drawdown | Avg Stocks / Qtr | Cash Qtrs |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`under_valued` (`#865818`)** | `All NSE` | `+4,621.10%` | `32.20%` | `436 / 286` (`60.4%`) | `69.85%` | `19.91` | `0 / 55` |
+| `under_valued` (`#865818`) | `NIFTY500` | `+2,353.10%` | `26.08%` | `51 / 29` (`63.8%`) | `51.46%` | `2.00` | `13 / 55` |
+| `quality_growth` (`#904152`) | `NIFTY500` | `+1,010.31%` | `19.05%` | `60 / 31` (`65.9%`) | `82.22%` | `3.68` | `11 / 55` |
+| **`quality_growth` (`#904152`)** | `All NSE` | `+701.04%` | `16.26%` | `234 / 240` (`49.4%`) | `69.97%` | `19.48` | `1 / 55` |
+
+> **Honest caveats**: Haircut `All NSE` headlines for microcap slippage, circuits, and quarterly STCG taxes. Never concentrate 100% into 1–2 qualifying names, and watch for commodity/cyclical peak traps (`CYCLICAL_PEAK_RISK`). The other 7 screeners cannot backtest directly on Trendlyne due to non-backtestable fields (e.g. `Relative returns vs Nifty500`, `Industry PE`, `PE 3/5/10Yr Avg`, `MF 3M%`, `Dividend yield 1yr %`, `Gross/Net NPA`).
+
 ### Offline Verification Suite (After Any Code Edit)
 ```powershell
 python -m pytest -q
 ```
-Expected baseline: **`111 passed, 0 failed`**. Follow [TESTING_STRATEGY.md](TESTING_STRATEGY.md) for any coding changes.
+Expected baseline: **`122 passed, 0 failed`**. Follow [TESTING_STRATEGY.md](TESTING_STRATEGY.md) for any coding changes.
 
 ---
 
@@ -204,7 +237,7 @@ Expected baseline: **`111 passed, 0 failed`**. Follow [TESTING_STRATEGY.md](TEST
 | `cdp.online: false` | Run `open_chrome.bat`, confirm port `9222` Chrome window is open. |
 | `[AUTH_PAUSED]` / login redirect / CAPTCHA | Sign into Trendlyne manually inside the debug Chrome window (never bypass). |
 | `[upstox] status=auth_expired` | Refresh `UPSTOX_ACCESS_TOKEN` in `.env` (tokens expire daily). |
-| `Skipping filter 'max_pe'` / `'min_valuation_score'` | Optional: add `PE TTM` and `Trendlyne Valuation Score` display columns to that saved Trendlyne screener. |
+| `Skipping filter 'max_pe'` / `'min_valuation_score'` | All 9 live screeners now export `skipped=[]`; if a *new* screener warns, add `PE TTM` and `Trendlyne Valuation Score` display columns inside Trendlyne (`verifier.py` downgrades picks when required filters skip). |
 | UI feels stale after code changes | Stop the old `ui_server.py` window/task and re-run `open_ui.bat`. |
 | `run_scout.ps1` blocked by ExecutionPolicy | Run with `-ExecutionPolicy Bypass` (exact command shown above). |
 | Git safety check before pushing/committing | Run `git status --short`; **never** commit `.env`, `chrome_profile/`, `data/`, `exports/`, or `*.db`. |
