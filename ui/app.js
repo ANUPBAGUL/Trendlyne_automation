@@ -1064,7 +1064,7 @@ async function renderLabView() {
   clear(host);
   if (!state.screenersCfg) state.screenersCfg = await api("/api/config/screeners");
 
-  const goalInp = el("input", { type: "text", style: "width:100%;", value: "Find strong long-term compounders and swing breakouts for next month" });
+  const goalInp = el("input", { type: "text", style: "width:100%;", value: "Find durable, reasonably valued Indian equities suited to the current market regime and selected horizon" });
   const horizons = state.screenersCfg.horizons || {};
   const hzSel = el("select", { style: "width:100%;" },
     Object.keys(horizons).length

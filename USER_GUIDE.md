@@ -120,9 +120,12 @@ Every scan pauses at `interrupt_before=["executor"]`.
 | --- | --- |
 | **Recommended Stocks** | Latest deduplicated verdict per ticker grouped into `Priority`, `Radar`, and `Alert Only`, with `Track` and `Hide Falling Knives` filters. |
 | **Story Replay** | Step-by-step playback of how every agent collaborated (Market Pulse → Orchestrator → Screener → Researcher → Analyst → Critic → Verifier). |
+| **Tracking Bench** | Persistent lifecycle tracker (`WAIT_FOR_ENTRY`, `PULLBACK_ZONE`, `ENTRY_READY`, `HOLDING`, `EXIT_REVIEW`, `PROFIT_REVIEW`, `STALE_REVIEW`, `ARCHIVED`) powered by completed Upstox EOD bars (`0` LLM tokens), 2-close hysteresis, corp-action/liquidity/cyclical/staleness guards, and `Bought / Archive / Log` controls. |
 | **Stock Dossier** | Deep view for any researched ticker, including 90-day Upstox SVG price sparkline and CSV metrics. |
+| **Radar & Audit** | Latest saved **Event Radar** and **Cross-Source Audit** reports, plus 1-click zero-token runners (`Run Event Radar`, `Run Cross-Source Audit`). |
+| **Backtest Lab** | Forensic 13.8-year leaderboard (`Gross`, `Net 1% RT`, `MaxDD`, `Avg Stks`, `Median`, `Ex-Top5%`, `Ann TO`, `Tax`, `Verdict`), `Refresh Local CSVs`, `Sync From Trendlyne`, and polite `Queue 1 Backtest`. |
 | **Run Lab** | Live SSE scan runner (`Timeline / Horizon` selector + `Auto` or locked screener) + single-ticker read-only probe (`filings`, `upstox`, `snapshot`, `buy_sell_zone`, `shareholding`). |
-| **Curiosity & Tool Lab** | Inspect Scout memos, research backlog, and staged tools. |
+| **Curiosity & Tool Lab** | Inspect Scout memos, research backlog, **3 active promoted plugins** with `runs / hits` telemetry, and staged tools. |
 | **Journal & Edge** | Filterable log of all verdicts (`Search`, `Track`, `Timing`, `Decision`) and multi-horizon outcome tracking vs `NIFTY50`. |
 
 ---
@@ -193,6 +196,25 @@ python tool_promoter.py --promote rel_sector_compounders   # asks explicit y/n
 
 ## 6. Weekly Maintenance & Real Edge Tracking
 
+### Persistent Tracking Bench (`bench_tracker.py`, 0 LLM tokens)
+Stop guessing entries in one-shot scans — track vetted `A/B` ideas across weeks until completed EOD candles hit entry or exit rules:
+```powershell
+python bench_tracker.py --sync                  # auto-enroll vetted A/B picks from journal.db (cap 40)
+python bench_tracker.py --check --list          # EOD Upstox check (2-close hysteresis, 0 Trendlyne hits)
+python bench_tracker.py --check --telegram      # ping Telegram only on real state transitions
+python bench_tracker.py --buy HINDZINC --price 532.95
+python bench_tracker.py --sell HINDZINC --price 610
+python bench_tracker.py --archive HINDZINC
+```
+
+### Offline Backtest Lab (`backtest_lab.py`, 0 LLM tokens)
+Audit Trendlyne backtests honestly (slippage, turnover, `LTCG`/`STCG`, `<₹50` liquidity, `2013–2019` vs `2020+`):
+```powershell
+python backtest_lab.py --analyze-local          # 0 browser hits — analyzes exports/backtest_*.csv
+python backtest_lab.py --fetch-all              # read-only sync of completed runs & blocked fields
+python backtest_lab.py --run under_valued --freq 12M --group MIDCAP
+```
+
 ### Check Forward Outcomes (0 LLM tokens)
 Once picks reach `30 / 90 / 180 / 365` days in `data/journal.db`, score real returns vs `NIFTY50`:
 ```powershell
@@ -226,7 +248,7 @@ Get-ScheduledTask -TaskName "TrendlynePlatformScout" | Get-ScheduledTaskInfo
 ```powershell
 python -m pytest -q
 ```
-Expected baseline: **`122 passed, 0 failed`**. Follow [TESTING_STRATEGY.md](TESTING_STRATEGY.md) for any coding changes.
+Expected baseline: **`140 passed, 0 failed`**. Follow [TESTING_STRATEGY.md](TESTING_STRATEGY.md) for any coding changes.
 
 ---
 

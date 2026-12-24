@@ -1801,7 +1801,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Trendlyne Multi-Agent Research Graph")
     parser.add_argument(
         "--goal",
-        default="Find high-durability Indian stocks with strong ROE, reasonable PE, and positive momentum",
+        default="Find durable, reasonably valued Indian equities suited to the current market regime and selected horizon",
         help="Natural-language research objective",
     )
     parser.add_argument("--thread-id", default=None, help="Checkpoint thread ID (for resume)")
