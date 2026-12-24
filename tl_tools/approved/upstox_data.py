@@ -378,13 +378,15 @@ def check_radar_price_triggers(
             if m and tech["rsi_14"] >= float(m.group(1)):
                 reasons.append(f"RSI {tech['rsi_14']:.1f} >= {m.group(1)}")
         if ltp is not None:
-            m_above = re.search(r"(?:above|over|>|>=)\s*₹?\s*(\d[\d,]*(?:\.\d+)?)", low)
-            m_below = re.search(r"(?:below|under|<|<=)\s*₹?\s*(\d[\d,]*(?:\.\d+)?)", low)
-            if m_above and "dma" not in low and "rsi" not in low:
+            # Skip non-price triggers (volume multiples like '1x', percentages, PE/ROE/MACD ratios)
+            has_non_price_unit = any(k in low for k in ("dma", "rsi", "volume", "vol ", "pe ", "roe", "roce", "macd", "pat", "rev", "eps"))
+            m_above = re.search(r"(?:above|over|>|>=)\s*₹?\s*(\d[\d,]*(?:\.\d+)?)(?!\s*(?:x|%))", low)
+            m_below = re.search(r"(?:below|under|<|<=)\s*₹?\s*(\d[\d,]*(?:\.\d+)?)(?!\s*(?:x|%))", low)
+            if m_above and not has_non_price_unit:
                 lvl = float(m_above.group(1).replace(",", ""))
                 if ltp >= lvl:
                     reasons.append(f"LTP {ltp:.2f} >= {lvl:.2f}")
-            if m_below and "dma" not in low and "rsi" not in low:
+            if m_below and not has_non_price_unit:
                 lvl = float(m_below.group(1).replace(",", ""))
                 if ltp <= lvl:
                     reasons.append(f"LTP {ltp:.2f} <= {lvl:.2f}")

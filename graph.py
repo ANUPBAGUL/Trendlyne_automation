@@ -1219,6 +1219,7 @@ def build_graph(
                             snap["rs_vs_nifty_3m"] = tech["rs_vs_nifty_3m"]
                             snap["vol_ratio_20d"] = tech["vol_ratio_20d"]
                             snap["upstox_tech"] = {
+                                "ltp": tech.get("ltp"),
                                 "ret_1w_pct": tech.get("ret_1w_pct"),
                                 "ret_1m_pct": tech.get("ret_1m_pct"),
                                 "pct_vs_dma50": tech.get("pct_vs_dma50"),
