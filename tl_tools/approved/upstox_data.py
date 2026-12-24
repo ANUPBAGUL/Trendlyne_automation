@@ -32,6 +32,93 @@ DEFAULT_INSTRUMENT_MAP_PATH = Path(__file__).resolve().parents[2] / "data" / "up
 
 NIFTY50_KEY = "NSE_INDEX|Nifty 50"
 NIFTY500_KEY = "NSE_INDEX|Nifty 500"
+INDIA_VIX_KEY = "NSE_INDEX|India VIX"
+
+BROAD_INDEX_KEYS: dict[str, str] = {
+    "BANKNIFTY": "NSE_INDEX|Nifty Bank",
+    "MIDCAP100": "NSE_INDEX|NIFTY MIDCAP 100",
+    "SMALLCAP250": "NSE_INDEX|NIFTY SMLCAP 250",
+    "NIFTY500": NIFTY500_KEY,
+}
+
+SECTOR_INDEX_KEYS: dict[str, str] = {
+    "IT": "NSE_INDEX|Nifty IT",
+    "PHARMA": "NSE_INDEX|Nifty Pharma",
+    "AUTO": "NSE_INDEX|Nifty Auto",
+    "METAL": "NSE_INDEX|Nifty Metal",
+    "FMCG": "NSE_INDEX|Nifty FMCG",
+    "PSU_BANK": "NSE_INDEX|Nifty PSU Bank",
+    "PVT_BANK": "NSE_INDEX|Nifty Pvt Bank",
+    "ENERGY": "NSE_INDEX|Nifty Energy",
+    "REALTY": "NSE_INDEX|Nifty Realty",
+}
+
+
+def fetch_market_internals(
+    *,
+    cache: TTLCache | None = None,
+    candle_fetcher: Callable[..., tuple[list[dict[str, Any]], str]] | None = None,
+) -> dict[str, Any]:
+    """Fetch India VIX, broad market cap indices, and 9-sector rotation via read-only Upstox V3 (6h cache)."""
+    store = cache if cache is not None else TTLCache()
+    fetch = candle_fetcher or (lambda key: fetch_daily_candles(key, days=365, cache=store))
+
+    india_vix: float | None = None
+    india_vix_chg_5d_pct: float | None = None
+    v_candles, v_st = fetch(INDIA_VIX_KEY)
+    if v_st == "auth_expired":
+        return {"status": "auth_expired", "india_vix": None, "broad_indices": {}, "sector_rotation": []}
+    if v_candles:
+        india_vix = round(float(v_candles[-1]["close"]), 2)
+        if len(v_candles) >= 6 and float(v_candles[-6]["close"]) > 0:
+            india_vix_chg_5d_pct = round(
+                ((float(v_candles[-1]["close"]) - float(v_candles[-6]["close"])) / float(v_candles[-6]["close"])) * 100.0,
+                2,
+            )
+
+    def _summarize(candles: list[dict[str, Any]]) -> dict[str, Any] | None:
+        if not candles:
+            return None
+        t = compute_technicals_from_candles(candles)
+        closes = [float(c["close"]) for c in candles]
+        ret_1d = round(((closes[-1] - closes[-2]) / closes[-2]) * 100.0, 2) if len(closes) >= 2 and closes[-2] > 0 else None
+        return {
+            "as_of": candles[-1]["date"],
+            "ltp": t.get("ltp"),
+            "ret_1d_pct": ret_1d,
+            "ret_1w_pct": t.get("ret_1w_pct"),
+            "ret_1m_pct": t.get("ret_1m_pct"),
+            "pct_vs_dma50": t.get("pct_vs_dma50"),
+            "pct_vs_dma200": t.get("pct_vs_dma200"),
+            "rsi_14": t.get("rsi_14"),
+        }
+
+    broad: dict[str, dict[str, Any]] = {}
+    for name, key in BROAD_INDEX_KEYS.items():
+        cs, st = fetch(key)
+        if st == "auth_expired":
+            return {"status": "auth_expired", "india_vix": india_vix, "broad_indices": broad, "sector_rotation": []}
+        s = _summarize(cs)
+        if s:
+            broad[name] = s
+
+    sectors: list[dict[str, Any]] = []
+    for name, key in SECTOR_INDEX_KEYS.items():
+        cs, st = fetch(key)
+        if st == "auth_expired":
+            break
+        s = _summarize(cs)
+        if s:
+            sectors.append({"sector": name, **s})
+    sectors.sort(key=lambda x: (float(x.get("ret_1m_pct") if x.get("ret_1m_pct") is not None else -999.0)), reverse=True)
+
+    return {
+        "status": "ok" if (india_vix is not None or broad or sectors) else "empty",
+        "india_vix": india_vix,
+        "india_vix_chg_5d_pct": india_vix_chg_5d_pct,
+        "broad_indices": broad,
+        "sector_rotation": sectors,
+    }
 
 _ISIN_RE = re.compile(r"^[A-Z]{2}[A-Z0-9]{9}\d$")
 

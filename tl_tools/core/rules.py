@@ -229,7 +229,22 @@ def compute_market_regime(pulse: dict[str, Any] | None) -> dict[str, Any]:
             "score": 0.0,
             "reasons": ["No usable numeric regime signals in market pulse."],
             "data_quality": "empty",
+            "missing_signals": ["index", "breadth", "india_vix", "fii_dii", "nifty_trend", "tickertape_mmi"],
         }
+
+    missing_signals: list[str] = []
+    if nifty_move is None:
+        missing_signals.append("index")
+    if ratio is None:
+        missing_signals.append("breadth")
+    if vix is None:
+        missing_signals.append("india_vix")
+    if fii is None and dii is None:
+        missing_signals.append("fii_dii")
+    if vs_50 is None or vs_200 is None:
+        missing_signals.append("nifty_trend")
+    if mmi_val is None:
+        missing_signals.append("tickertape_mmi")
 
     if score >= 1.25:
         stance = "RISK_ON"
@@ -238,11 +253,14 @@ def compute_market_regime(pulse: dict[str, Any] | None) -> dict[str, Any]:
     else:
         stance = "NEUTRAL"
 
+    core_missing = [s for s in ("index", "breadth", "india_vix", "fii_dii") if s in missing_signals]
+    quality = "complete" if not core_missing else ("partial" if signals >= 3 else "minimal")
     return {
         "stance": stance,
         "score": round(score, 2),
         "reasons": reasons,
-        "data_quality": "complete" if signals >= 3 else "partial",
+        "data_quality": quality,
+        "missing_signals": missing_signals,
     }
 
 

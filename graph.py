@@ -869,6 +869,38 @@ def build_graph(
                         f"[upstox] NIFTY50 trend: 50D {n_tech.get('pct_vs_dma50')}% / "
                         f"200D {n_tech.get('pct_vs_dma200')}% (1M {n_tech.get('ret_1m_pct')}%)"
                     )
+                    # Enrich India VIX, broad cap indices, and 9-sector rotation via read-only Upstox V3
+                    internals = upstox_data.fetch_market_internals(cache=c_store)
+                    if internals.get("status") == "ok":
+                        if pulse.get("india_vix") is None and internals.get("india_vix") is not None:
+                            pulse["india_vix"] = internals["india_vix"]
+                            pulse["india_vix_chg_5d_pct"] = internals.get("india_vix_chg_5d_pct")
+                        broad = internals.get("broad_indices") or {}
+                        if broad:
+                            pulse["broad_indices"] = broad
+                            pulse["broad_indices_as_of"] = next(
+                                (str(v.get("as_of") or "") for v in broad.values() if v.get("as_of")),
+                                "",
+                            )
+                        sec_rot = internals.get("sector_rotation") or []
+                        if sec_rot:
+                            pulse["sector_rotation"] = sec_rot
+                            if not pulse.get("top_sectors"):
+                                pulse["top_sectors"] = [
+                                    f"{s['sector']} (1M {s['ret_1m_pct']:+.1f}%)"
+                                    for s in sec_rot[:3]
+                                    if s.get("ret_1m_pct") is not None
+                                ]
+                            if not pulse.get("weak_sectors"):
+                                pulse["weak_sectors"] = [
+                                    f"{s['sector']} (1M {s['ret_1m_pct']:+.1f}%)"
+                                    for s in reversed(sec_rot[-3:])
+                                    if s.get("ret_1m_pct") is not None
+                                ]
+                        logs.append(
+                            f"[upstox] Internals: VIX={pulse.get('india_vix')} | "
+                            f"broad={len(broad)} | sectors={len(sec_rot)}"
+                        )
 
             # Enrich macro mood via public Tickertape MMI + CNN Fear & Greed (0 Trendlyne pages, 1h cache)
             if screener_fn is None:
