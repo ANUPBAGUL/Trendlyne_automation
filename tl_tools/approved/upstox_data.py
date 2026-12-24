@@ -13,7 +13,7 @@ import gzip
 import json
 import os
 import re
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote
@@ -223,9 +223,23 @@ def _period_return(closes: list[float], bars_back: int) -> float | None:
     return round(((closes[-1] - closes[-bars_back - 1]) / closes[-bars_back - 1]) * 100.0, 2)
 
 
+def _is_partial_intraday_bar(latest_bar_date: str, now_ist: datetime | None = None) -> bool:
+    """Return True if the latest daily candle is today's incomplete NSE bar (09:15-15:30 IST)."""
+    ist = timezone(timedelta(hours=5, minutes=30))
+    now = now_ist if now_ist is not None else datetime.now(ist)
+    if now.weekday() >= 5:  # Sat/Sun
+        return False
+    if latest_bar_date != now.date().isoformat():
+        return False
+    hhmm = now.hour * 60 + now.minute
+    return (9 * 60 + 15) <= hhmm < (15 * 60 + 30)
+
+
 def compute_technicals_from_candles(
     candles: list[dict[str, Any]],
     benchmark_candles: list[dict[str, Any]] | None = None,
+    *,
+    now_ist: datetime | None = None,
 ) -> dict[str, Any]:
     """Compute exact swing & long-term technical indicators from OHLCV candles (0 LLM tokens)."""
     if not candles:
@@ -265,6 +279,7 @@ def compute_technicals_from_candles(
         avg_vol = sum(vols[-21:-1]) / 20.0
         if avg_vol > 0:
             vol_ratio_20d = round(vols[-1] / avg_vol, 2)
+    volume_partial = _is_partial_intraday_bar(str(candles[-1]["date"]), now_ist=now_ist)
 
     ret_1w = _period_return(closes, 5)
     ret_1m = _period_return(closes, 21)
@@ -304,7 +319,8 @@ def compute_technicals_from_candles(
     if macd is not None:
         parts.append(f"Day MACD: {macd:.2f}")
     if vol_ratio_20d is not None:
-        parts.append(f"Vol20d: {vol_ratio_20d:.2f}x")
+        tag = " (partial)" if volume_partial else ""
+        parts.append(f"Vol20d: {vol_ratio_20d:.2f}x{tag}")
     if rs_1m is not None:
         parts.append(f"RS1M: {rs_1m:+.1f}%")
 
@@ -324,6 +340,7 @@ def compute_technicals_from_candles(
         "low_52w": low_52w,
         "fall_from_52w_high_pct": fall_from_52w,
         "vol_ratio_20d": vol_ratio_20d,
+        "volume_partial": volume_partial,
         "ret_1w_pct": ret_1w,
         "ret_1m_pct": ret_1m,
         "ret_3m_pct": ret_3m,

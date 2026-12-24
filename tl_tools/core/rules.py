@@ -552,12 +552,13 @@ def check_red_flags(bundle: dict[str, Any]) -> list[dict[str, str]]:
                 )
             break
 
-    # Thin-volume rally / fake breakout trap (inspired by Trendlyne #330675)
+    # Thin-volume rally / fake breakout trap (skip on incomplete intraday bars!)
     up_tech = snapshot.get("upstox_tech") or {}
     r1w = _to_float(up_tech.get("ret_1w_pct"))
     r1m = _to_float(up_tech.get("ret_1m_pct"))
     v_ratio = _to_float(up_tech.get("vol_ratio_20d"))
-    if v_ratio is not None and v_ratio <= 0.6 and (
+    vol_partial = bool(up_tech.get("volume_partial"))
+    if not vol_partial and v_ratio is not None and v_ratio <= 0.6 and (
         (r1w is not None and r1w >= 8.0) or (r1m is not None and r1m >= 15.0)
     ):
         move_desc = f"1W {r1w:+.1f}%" if (r1w is not None and r1w >= 8.0) else f"1M {r1m:+.1f}%"
@@ -707,6 +708,7 @@ def compute_news_reaction_flag(
     pct_200 = _to_float(tech.get("pct_vs_dma200"))
     rsi = _to_float(tech.get("rsi_14"))
     vol_ratio = _to_float(tech.get("vol_ratio_20d"))
+    vol_partial = bool(tech.get("volume_partial"))
 
     if ret_1w is None and pct_50 is None and rsi is None:
         return {
@@ -716,8 +718,8 @@ def compute_news_reaction_flag(
         }
 
     if has_positive:
-        # Distribution into good news: negative 1W return on heavy volume
-        if ret_1w is not None and ret_1w <= -3.0 and vol_ratio is not None and vol_ratio >= 1.5:
+        # Distribution into good news: negative 1W return on heavy completed-bar volume
+        if not vol_partial and ret_1w is not None and ret_1w <= -3.0 and vol_ratio is not None and vol_ratio >= 1.5:
             return {
                 "code": "SELL_THE_NEWS_RISK",
                 "severity": "warning",

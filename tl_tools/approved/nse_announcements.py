@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
 import requests
@@ -142,16 +142,32 @@ def _cap_bundle(payload: dict[str, Any], max_chars: int) -> dict[str, Any]:
     return out
 
 
+def _parse_filing_date(raw: str) -> date:
+    """Parse NSE ('14-Nov-2026') or BSE ('2026-11-14') date strings reliably (never lexicographic)."""
+    s = (raw or "").strip()
+    for fmt in ("%d-%b-%Y", "%Y-%m-%d", "%d %b %Y", "%d-%m-%Y"):
+        try:
+            return datetime.strptime(s[:11].strip(), fmt).date()
+        except ValueError:
+            continue
+    return date(1970, 1, 1)
+
+
 def parse_and_rank_filings(
     raw_items: list[dict[str, Any]],
     *,
     source: str,
     max_items: int = 4,
     max_chars: int = 1200,
+    max_age_days: int = 180,
+    today: date | None = None,
 ) -> dict[str, Any]:
-    """Normalize, score, filter noise, and cap BSE/NSE corporate announcements (0 LLM tokens)."""
-    ranked: list[tuple[int, str, dict[str, str]]] = []
+    """Normalize, score, filter noise/stale rows, sort by real date, and cap (0 LLM tokens)."""
+    ranked: list[tuple[int, date, dict[str, str]]] = []
     seen: set[str] = set()
+    ref_today = today or date.today()
+    cutoff = ref_today - timedelta(days=max_age_days) if max_age_days > 0 else date(1970, 1, 1)
+    stale_dropped = 0
 
     for row in raw_items or []:
         if source == "BSE":
@@ -175,9 +191,14 @@ def parse_and_rank_filings(
         cat, score = _classify_filing(f"{subcat} {title}")
         if cat == "NOISE":
             continue
+        parsed_dt = _parse_filing_date(dt_raw)
+        if parsed_dt != date(1970, 1, 1) and parsed_dt < cutoff:
+            stale_dropped += 1
+            continue
         item = {"date": dt_raw, "category": cat, "headline": title}
-        ranked.append((score, dt_raw, item))
+        ranked.append((score, parsed_dt, item))
 
+    # Sort newest real date first within each priority category
     ranked.sort(key=lambda x: (x[0], x[1]), reverse=True)
     top_items = [x[2] for x in ranked[:max_items]]
     concall_items = [_clean_text(x[2]["headline"], max_len=80) for x in ranked if x[2]["category"] == "CONCALL"][:2]
@@ -188,10 +209,11 @@ def parse_and_rank_filings(
         "source": source,
         "status": "ok" if raw_items else "empty",
         "filings_count": len(raw_items or []),
+        "stale_dropped": stale_dropped,
         "filings": top_items,
         "concall_highlights": concall_items,
         "red_flag_filings": risk_items,
-        "summary": " | ".join(summary_parts) if summary_parts else "No material filings in window",
+        "summary": " | ".join(summary_parts) if summary_parts else "No recent material filings in window",
     }
     return _cap_bundle(payload, max_chars=max_chars)
 

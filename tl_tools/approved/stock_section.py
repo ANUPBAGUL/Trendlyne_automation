@@ -108,9 +108,10 @@ def parse_shareholding_text(body_text: str, *, max_chars: int = 1200) -> dict[st
 
 
 def parse_financials_text(body_text: str, *, max_chars: int = 1200) -> dict[str, Any]:
-    """Extract YoY quarterly & annual revenue/profit headline sentences from Financials."""
+    """Extract YoY quarterly/annual revenue & profit sentences + numeric YoY metrics."""
     lines = _clean_lines(body_text)
     highlights: list[str] = []
+    metrics: dict[str, float] = {}
     for ln in lines:
         low = ln.lower()
         if (
@@ -120,12 +121,24 @@ def parse_financials_text(body_text: str, *, max_chars: int = 1200) -> dict[str,
         ):
             if ln not in highlights:
                 highlights.append(ln)
+            m_pct = re.search(r"growth\s+of\s+([+-]?\d+(?:\.\d+)?)\s*%\s*yoy", low)
+            if m_pct:
+                val = float(m_pct.group(1))
+                if "quarterly revenue" in low and "revenue_yoy_pct" not in metrics:
+                    metrics["revenue_yoy_pct"] = val
+                elif "quarterly net profit" in low and "pat_yoy_pct" not in metrics:
+                    metrics["pat_yoy_pct"] = val
+                elif "annual revenue" in low and "annual_revenue_yoy_pct" not in metrics:
+                    metrics["annual_revenue_yoy_pct"] = val
+                elif "annual net profit" in low and "annual_pat_yoy_pct" not in metrics:
+                    metrics["annual_pat_yoy_pct"] = val
         if len(highlights) >= 6:
             break
 
     out = {
         "section": "financials",
         "status": "ok" if highlights else "empty",
+        "metrics": metrics,
         "highlights": highlights,
         "summary": " | ".join(highlights[:4]) if highlights else "No YoY highlight lines detected",
     }
@@ -310,17 +323,31 @@ def parse_monthly_mf_data(
         if len(non_arb_buyers) >= max_items:
             break
 
+    buyers_count: int | None = None
+    sellers_count: int | None = None
+    flow_direction_note = ""
+    if flow_line:
+        m_bs = re.search(r"(\d+)\s+mfs?\s+bought\s+and\s+(\d+)\s+mfs?\s+sold", flow_line.lower())
+        if m_bs:
+            buyers_count = int(m_bs.group(1))
+            sellers_count = int(m_bs.group(2))
+            if "net change of -" not in flow_line.lower() and "net change of +" not in flow_line.lower():
+                flow_direction_note = "Sign omitted in Trendlyne text; verify buy/sell direction before relying on net share change."
+
     top_buyer_is_arb = "arbitrage" in top_buyer_line.lower()
     note = "Top buyer is an arbitrage fund (non-directional)." if top_buyer_is_arb else ""
     out: dict[str, Any] = {
         "section": "monthly_mf",
         "status": "ok" if (flow_line or non_arb_buyers or arb_count) else "empty",
         "flow_summary": flow_line,
+        "buyers_count": buyers_count,
+        "sellers_count": sellers_count,
+        "flow_direction_note": flow_direction_note,
         "top_buyer_is_arbitrage": top_buyer_is_arb,
         "arbitrage_funds_in_top_rows": arb_count,
         "non_arb_buyers": non_arb_buyers,
         "top_seller": top_seller_line,
-        "summary": " | ".join(p for p in (flow_line, note, top_seller_line) if p)[:320],
+        "summary": " | ".join(p for p in (flow_line, flow_direction_note, note, top_seller_line) if p)[:360],
     }
     while len(json.dumps(out, ensure_ascii=False)) > max_chars and out["non_arb_buyers"]:
         out["non_arb_buyers"].pop()

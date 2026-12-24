@@ -1194,6 +1194,7 @@ def build_graph(
                                 "pct_vs_dma200": tech.get("pct_vs_dma200"),
                                 "rsi_14": tech.get("rsi_14"),
                                 "vol_ratio_20d": tech.get("vol_ratio_20d"),
+                                "volume_partial": bool(tech.get("volume_partial")),
                             }
                             snapshots[idx] = tools._cap_snapshot_dict(snap, max_chars=int(config.LIMITS["max_snapshot_chars"]))
                             upstox_enriched += 1
@@ -1299,6 +1300,10 @@ def build_graph(
                                 snap["broker_targets"] = summary_txt[:240]
                             elif sec == "deals":
                                 snap["bulk_deals_note"] = summary_txt[:240]
+                            elif sec == "financials":
+                                snap["financials_summary"] = summary_txt[:240]
+                                if sec_data.get("metrics"):
+                                    snap["financials_yoy"] = dict(sec_data["metrics"])
                             snapshots[idx] = tools._cap_snapshot_dict(
                                 snap, max_chars=int(config.LIMITS["max_snapshot_chars"])
                             )
@@ -1372,10 +1377,12 @@ def build_graph(
             if not t:
                 continue
             valid_names[t] = str(row.get("stock_name") or row.get("Stock") or "").strip()
+            snap_d = snap_by_ticker.get(t, {})
             bundle = {
                 "ticker": t,
                 "metrics": row,
-                "snapshot": snap_by_ticker.get(t, {}),
+                "snapshot": snap_d,
+                "financials": snap_d.get("financials_yoy") or {},
             }
             flags = check_red_flags(bundle)
             bundle["red_flags"] = flags
