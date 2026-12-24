@@ -678,6 +678,11 @@ class BenchTracker:
                         )
                         self._log_event(conn, tk, "SCAN_REFRESH", from_state=st, to_state=st, price=r["ltp_at_call"], detail=f"Refreshed from scan {run_dt}")
                         refreshed.append(tk)
+                    elif str(r["sector"] or "").strip() and not str(existing["sector"] or "").strip():
+                        conn.execute(
+                            "UPDATE tracked_positions SET sector = ?, updated_at = ? WHERE ticker = ?",
+                            (str(r["sector"]).strip(), now_iso, tk),
+                        )
                     continue
 
                 if active_count >= cap:

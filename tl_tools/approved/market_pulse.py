@@ -240,6 +240,24 @@ def get_market_pulse(
         pulse = parse_market_pulse_from_text(body_text, url=page.url)
         pulse["cache_hit"] = False
 
+    # Trendlyne Markets Today omits India VIX from body text; fall back to read-only Upstox VIX
+    if pulse.get("india_vix") is None:
+        try:
+            from tl_tools.approved import upstox_data
+
+            v_candles, v_st = upstox_data.fetch_daily_candles(
+                upstox_data.INDIA_VIX_KEY, days=30, cache=store
+            )
+            if v_st in ("ok", "cache_hit") and v_candles:
+                latest_vix = round(float(v_candles[-1]["close"]), 2)
+                pulse["india_vix"] = latest_vix
+                pulse["india_vix_source"] = "upstox"
+                if len(v_candles) >= 6 and float(v_candles[-6]["close"]) > 0:
+                    prev_vix = float(v_candles[-6]["close"])
+                    pulse["india_vix_chg_5d_pct"] = round(((latest_vix - prev_vix) / prev_vix) * 100.0, 2)
+        except Exception:
+            pass
+
     if pulse.get("status") == "ok":
         store.set(CACHE_KEY, pulse, ttl_sec=ttl_sec)
     return pulse

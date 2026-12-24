@@ -164,10 +164,6 @@ class StockEvaluation(BaseModel):
     entry_zone: str = Field(default="", description="Concrete entry price/level zone (<=14 words, empty if SKIP/NO_ACTION)")
     invalidation_price: float | None = Field(default=None, description="Objective stop/thesis-break price for long setups")
     why_now_vs_cash: str = Field(default="", description="Why act now vs holding cash/T-bills (<=16 words)")
-    size_tier: Literal["NONE", "STARTER", "HALF", "FULL"] = Field(
-        default="NONE",
-        description="Suggested risk-adjusted size (deterministically capped by regime, liquidity, ATR & red flags)",
-    )
 
 
 class AnalystBatch(BaseModel):
@@ -734,7 +730,10 @@ def format_markdown_report(state: ResearchState, execution_logs: list[str] | Non
             if item.get("invalidation_price") is not None:
                 tp_bits.append(f"Invalidation: {item['invalidation_price']}")
             if item.get("size_tier_cap"):
-                tp_bits.append(f"Size: `{item.get('size_tier', 'NONE')}` (cap `{item['size_tier_cap']}`)")
+                wt_pct = item.get("suggested_weight_pct")
+                wt_txt = f" ~{wt_pct:.1f}%" if isinstance(wt_pct, (int, float)) and wt_pct > 0 else ""
+                basis = f" ({item['sizing_basis']})" if item.get("sizing_basis") and wt_pct else ""
+                tp_bits.append(f"Size (deterministic): `{item.get('size_tier', 'NONE')}`{wt_txt} [cap `{item['size_tier_cap']}`]{basis}")
             if item.get("why_now_vs_cash"):
                 tp_bits.append(f"vs Cash: {item['why_now_vs_cash']}")
             if tp_bits:
@@ -1191,11 +1190,43 @@ def build_graph(
         try:
             decision: CommanderDecision = invoke_with_backoff(chain, [sys_msg, human_msg])
             chosen = decision.selected_screener if decision.selected_screener in available else default_screener
+            summary = getattr(decision, "plan_summary", "") or decision.reasoning or ""
             guard_note = ""
+            screener_overridden = False
             if defensive and (profiles.get(chosen) or {}).get("breakout_risk"):
                 orig = chosen
                 chosen = default_screener
+                screener_overridden = True
                 guard_note = f" [defensive guardrail overrode '{orig}' -> '{chosen}']"
+            # Deterministic goal/horizon vs screener sanity check
+            intent_blob = f"{state.get('user_goal', '')} {summary}".lower()
+            wants_long_term = hz_key == "long_term" or any(
+                k in intent_blob for k in ("long-term", "long term", "compounder", "multibagger", "1-2 year", "24m")
+            )
+            wants_swing = (hz_key == "swing_1w" or any(k in intent_blob for k in ("swing", "breakout", "1-week", "1 week"))) and not wants_long_term
+            if not screener_overridden and wants_long_term and (profiles.get(chosen) or {}).get("breakout_risk"):
+                non_bo = [k for k in hz_prefs if not (profiles.get(k) or {}).get("breakout_risk")]
+                fallback_lt = (
+                    non_bo[0]
+                    if non_bo
+                    else (
+                        "under_valued"
+                        if "under_valued" in available
+                        else ("quality_growth" if "quality_growth" in available else default_screener)
+                    )
+                )
+                if fallback_lt != chosen and fallback_lt in available:
+                    orig = chosen
+                    chosen = fallback_lt
+                    screener_overridden = True
+                    guard_note += f" [long_term guardrail overrode breakout '{orig}' -> '{chosen}']"
+            elif not screener_overridden and wants_swing and not defensive and chosen in ("under_valued", "backup_value"):
+                swing_cands = [k for k in (hz_prefs + ["momentum_breakout", "rel_momentum_leaders"]) if k in available and k not in ("under_valued", "backup_value")]
+                if swing_cands:
+                    orig = chosen
+                    chosen = swing_cands[0]
+                    screener_overridden = True
+                    guard_note += f" [swing guardrail overrode '{orig}' -> '{chosen}']"
             if hz_key != "auto":
                 # Preserve user's explicitly selected horizon filter baseline
                 merged = dict(base_filters)
@@ -1204,9 +1235,8 @@ def build_graph(
             else:
                 merged = _safe_merge_filters(base_filters, decision.filter_overrides)
             preset = getattr(decision, "rank_preset", "quality") or "quality"
-            if guard_note:
+            if screener_overridden:
                 preset = str((profiles.get(chosen) or {}).get("preset") or "value")
-            summary = getattr(decision, "plan_summary", "") or decision.reasoning or ""
             raw_prefs = getattr(decision, "preferred_plugins", None) or []
             preferred_plugins = [p for p in raw_prefs if p in valid_plugin_names]
             log = f"[commander] Selected '{chosen}' (preset={preset}; {decision.reasoning or summary or 'ok'}){guard_note}"
@@ -1716,8 +1746,8 @@ def build_graph(
                     "one_line_verdict <=20 words. Set track ('long_term' or 'swing'), revisit_trigger, "
                     "trigger_rule (kind=price_above|price_below|dma_reclaim|rsi_above|rsi_below|macd_positive|"
                     "vol_ratio_above|rs_1m_positive|manual_fundamental matching revisit_trigger), and "
-                    "trade-plan fields (entry_zone, invalidation_price below LTP for longs, why_now_vs_cash, "
-                    "size_tier=NONE|STARTER|HALF|FULL). "
+                    "trade-plan fields (entry_zone, invalidation_price below LTP for longs, why_now_vs_cash). "
+                    "Do NOT propose position sizes (sizing is computed deterministically in Python). "
                     f"Only use PRIORITY_WATCHLIST/ADD_TO_WATCHLIST when conviction_score >= {min_score} and evidence is clean; "
                     "otherwise use TRACK_WAIT_FOR_ENTRY, VERIFY_GAP, ALERT_ONLY, PASS, SKIP, or NO_ACTION."
                     f"{ex_block}"
@@ -1864,6 +1894,12 @@ def build_graph(
                     # Top-level rs_vs_nifty_1m is stored outside upstox_tech in researcher_node
                     if "rs_1m_pct" not in compact_tech and snap.get("rs_vs_nifty_1m") is not None:
                         compact_tech["rs_1m_pct"] = snap.get("rs_vs_nifty_1m")
+                    sec_rot_all = b.get("sector_rotation") or []
+                    sec_rot_compact = (
+                        {"leading": sec_rot_all[:2], "lagging": list(reversed(sec_rot_all[-2:]))}
+                        if len(sec_rot_all) >= 4
+                        else sec_rot_all
+                    )
                     finalist_bundles[tk] = {
                         "eval": {
                             "conviction_score": e.get("conviction_score"),
@@ -1882,13 +1918,18 @@ def build_graph(
                         "ownership_trend": str(snap.get("ownership_trend") or ""),
                         "upstox_tech": compact_tech,
                         "news_reaction": snap.get("news_reaction") or {},
+                        "surveillance": b.get("surveillance"),
+                        "upcoming_events": b.get("upcoming_events") or [],
+                        "sector_rotation": sec_rot_compact,
+                        "book_context": b.get("book_context") or {},
                         "red_flags": b.get("red_flags", []),
                         "classification": b.get("classification", {}),
                     }
                 sys_msg = SystemMessage(
                     content=(
                         "You are an independent Red-Team Critic reviewing grounded Indian equity evidence. "
-                        "Inspect the ACTUAL metrics, financials, shareholding, upstox_tech, news_reaction, and red_flags provided. "
+                        "Inspect metrics, financials, shareholding, upstox_tech, news_reaction, surveillance (ASM/GSM), "
+                        "upcoming_events (binary results/board meetings), sector_rotation, book_context (bench crowding), and red_flags. "
                         "Check for value traps, cyclical peaks, falling knives, annual-vs-quarterly deceleration, and earnings-quality divergence. "
                         "Keep every field concise. Return CONFIRM when the evidence genuinely supports the thesis and entry timing is clean "
                         "(do NOT invent flaws or downgrade solely for optional fields not exported in the table). "

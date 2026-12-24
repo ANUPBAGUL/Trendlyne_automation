@@ -142,7 +142,6 @@ def test_bench_exposure_brief_reaches_commander_and_analyst(tmp_path: Path):
                         bear_risks=[],
                         recommended_action="TRACK_WAIT_FOR_ENTRY",
                         one_line_verdict="Crowded sector",
-                        size_tier="HALF",
                     )
                 ]
             )
@@ -160,3 +159,102 @@ def test_bench_exposure_brief_reaches_commander_and_analyst(tmp_path: Path):
     assert "METALS & MINING(3)" in seen["ana"]
     assert "SECTOR_CROWDING" in seen["ana"]
     assert res["evaluations"][0]["size_tier"] == "NONE"
+
+
+def test_session_header_commander_guard_critic_context_and_vol_sizing():
+    from datetime import datetime, timedelta, timezone
+    from tl_tools.core.rules import compute_deterministic_position_plan, format_session_header
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    assert "Intraday Live" in format_session_header(datetime(2026, 10, 20, 11, 0, tzinfo=ist))
+    assert "Results Season" in format_session_header(datetime(2026, 10, 20, 11, 0, tzinfo=ist))
+    assert "After-Hours (EOD)" in format_session_header(datetime(2026, 12, 24, 22, 30, tzinfo=ist))
+    assert "Off-Results Season" in format_session_header(datetime(2026, 12, 24, 22, 30, tzinfo=ist))
+    assert "Weekend" in format_session_header(datetime(2026, 12, 26, 12, 0, tzinfo=ist))
+
+    # Deterministic vol/drawdown sizing (zero LLM guessing)
+    bundle = {
+        "metrics": {},
+        "snapshot": {
+            "url": "https://trendlyne.com/equity/1/SAFE/safe/",
+            "upstox_tech": {"ltp": 100.0, "atr_14_pct": 2.5, "swing_low_20d": 92.0, "avg_tv_cr_20d": 25.0},
+        },
+        "red_flags": [],
+    }
+    plan_on = compute_deterministic_position_plan(bundle, {"stance": "RISK_ON"}, [], {"invalidation_price": 90.0})
+    assert plan_on["stop_distance_pct"] == 10.0
+    assert plan_on["suggested_weight_pct"] == 7.5
+    assert plan_on["size_tier"] == "FULL"
+
+    plan_off = compute_deterministic_position_plan(bundle, {"stance": "RISK_OFF"}, [], {"invalidation_price": 90.0})
+    assert plan_off["suggested_weight_pct"] == 3.8
+    assert plan_off["size_tier"] == "HALF"
+    assert "RISK_OFF 0.5x" in plan_off["sizing_basis"]
+
+    # Commander long_term goal overrides a [BREAKOUT] screener even in RISK_ON
+    seen_critic = ""
+
+    class FakeBreakoutCmd:
+        def invoke(self, _msgs):
+            return graph.CommanderDecision(
+                selected_screener="momentum_breakout",
+                rank_preset="momentum",
+                filter_overrides={},
+                reasoning="Find long-term compounders for 24m hold",
+            )
+
+    class FakeAna:
+        def invoke(self, _msgs):
+            return graph.AnalystBatch(
+                evaluations=[
+                    graph.StockEvaluation(
+                        ticker="QUALCO",
+                        conviction_score=8,
+                        bull_points=["Durability 80 [screener]"],
+                        bear_risks=[],
+                        recommended_action="PRIORITY_WATCHLIST",
+                        one_line_verdict="Quality compounder",
+                        invalidation_price=90.0,
+                    )
+                ]
+            )
+
+    class FakeCri:
+        def invoke(self, msgs):
+            nonlocal seen_critic
+            seen_critic = msgs[1].content
+            return graph.CriticBatch(assessments=[graph.CriticAssessment(ticker="QUALCO", biggest_risk="None", entry_verdict="CONFIRM")])
+
+    app = graph.build_graph(
+        screener_fn=lambda *_a, **_kw: [{"ticker": "QUALCO", "Sector": "IT", "Durability Score": 80, "Valuation Score": 60}],
+        snapshot_fn=lambda t: {
+            "ticker": t,
+            "url": f"https://trendlyne.com/equity/1/{t}/q/",
+            "sector": "IT",
+            "upstox_tech": {"ltp": 100.0, "atr_14_pct": 2.5, "avg_tv_cr_20d": 20.0},
+        },
+        market_pulse_fn=lambda: {
+            "status": "ok",
+            "indices": {"NIFTY50": "+0.8%"},
+            "breadth": {"advances": 35, "declines": 15, "ratio": 2.33},
+            "india_vix": 12.0,
+            "fii_dii_net_cr": {"fii": 1500.0, "dii": 500.0},
+            "sector_rotation": [
+                {"sector": "IT", "ret_1m_pct": 5.0, "pct_vs_dma50": 4.0},
+                {"sector": "PHARMA", "ret_1m_pct": 3.0, "pct_vs_dma50": 2.0},
+                {"sector": "AUTO", "ret_1m_pct": 1.0, "pct_vs_dma50": 0.5},
+                {"sector": "METAL", "ret_1m_pct": -3.0, "pct_vs_dma50": -4.0},
+            ],
+        },
+        commander_chain=FakeBreakoutCmd(),
+        analyst_chain=FakeAna(),
+        critic_chain=FakeCri(),
+    )
+    out = app.invoke({"user_goal": "long-term compounders", "horizon": "long_term", "attempt": 1, "active_filters": {}}, config={"configurable": {"thread_id": "cmd_guard_critic"}})
+    assert out["selected_screener"] != "momentum_breakout"
+    assert any("long_term guardrail overrode breakout" in ln for ln in out["execution_logs"])
+    for key in ("surveillance", "upcoming_events", "sector_rotation", "book_context"):
+        assert key in seen_critic, f"Missing {key} in Critic prompt!"
+    assert "leading" in seen_critic and "METAL" in seen_critic
+    assert out["evaluations"][0]["suggested_weight_pct"] is not None
+

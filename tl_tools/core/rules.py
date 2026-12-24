@@ -272,11 +272,48 @@ def compute_market_regime(pulse: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
-def format_market_context_brief(pulse: dict[str, Any] | None, regime: dict[str, Any] | None = None) -> str:
-    """Render a compact (~110-150 token) brief consuming EVERY collected market signal."""
+def format_session_header(now: Any = None) -> str:
+    """Compact 1-line IST date, market session, and Indian earnings-season header."""
+    from datetime import datetime, timedelta, timezone
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    if isinstance(now, datetime):
+        dt = now.astimezone(ist) if now.tzinfo is not None else now.replace(tzinfo=ist)
+    else:
+        dt = datetime.now(ist)
+
+    day_str = dt.strftime("%Y-%m-%d %a")
+    mins = dt.hour * 60 + dt.minute
+    if dt.weekday() >= 5:
+        session = "Weekend"
+    elif 9 * 60 + 15 <= mins <= 15 * 60 + 30:
+        session = "Intraday Live"
+    elif mins < 9 * 60 + 15:
+        session = "Pre-Market"
+    else:
+        session = "After-Hours (EOD)"
+
+    md = (dt.month, dt.day)
+    in_results = (
+        ((1, 10) <= md <= (2, 15))
+        or ((4, 15) <= md <= (5, 31))
+        or ((7, 15) <= md <= (8, 15))
+        or ((10, 15) <= md <= (11, 15))
+    )
+    season = "Results Season" if in_results else "Off-Results Season"
+    return f"{day_str} | {session} | {season}"
+
+
+def format_market_context_brief(
+    pulse: dict[str, Any] | None,
+    regime: dict[str, Any] | None = None,
+    *,
+    now: Any = None,
+) -> str:
+    """Render a compact (~120-160 token) brief consuming EVERY collected market signal."""
     p = pulse or {}
     r = regime or {}
-    lines: list[str] = []
+    lines: list[str] = [format_session_header(now)]
 
     stance = r.get("stance", "NEUTRAL")
     score = r.get("score", 0.0)
@@ -1143,3 +1180,107 @@ def compute_position_sizing_cap(
         reasons.append("RISK_OFF+EXTREME_VOLATILITY")
 
     return {"max_size_tier": max_tier, "reasons": reasons}
+
+
+def compute_deterministic_position_plan(
+    bundle: dict[str, Any] | None = None,
+    regime: dict[str, Any] | None = None,
+    red_flags: list[dict[str, str]] | None = None,
+    eval_item: dict[str, Any] | None = None,
+    *,
+    risk_per_trade_pct: float = 0.75,
+    max_single_weight_pct: float = 10.0,
+) -> dict[str, Any]:
+    """Compute illustrative volatility/drawdown sizing strictly in Python (0 LLM guessing).
+
+    Uses an explicit fixed risk unit (default 0.75% of hypothetical portfolio per trade) divided
+    by stop distance (verified invalidation_price, else 20d swing low, else 2x ATR-14), then
+    applies regime and red-flag multipliers plus deterministic tier caps.
+    """
+    b = bundle or {}
+    flags = red_flags if red_flags is not None else (b.get("red_flags") or [])
+    ev = eval_item or {}
+    ut = (b.get("snapshot") or {}).get("upstox_tech") or {}
+    cap_info = compute_position_sizing_cap(b, regime, flags)
+    max_tier = cap_info["max_size_tier"]
+    reasons = list(cap_info["reasons"])
+
+    if max_tier == "NONE":
+        return {
+            "size_tier": "NONE",
+            "size_tier_cap": "NONE",
+            "suggested_weight_pct": 0.0,
+            "stop_distance_pct": None,
+            "sizing_basis": "blocked by critical red flag",
+            "reasons": reasons,
+        }
+
+    ltp = _to_float(ut.get("ltp"))
+    atr_pct = _to_float(ut.get("atr_14_pct"))
+    swing_lo = _to_float(ut.get("swing_low_20d"))
+    inv_px = _to_float(ev.get("invalidation_price"))
+
+    stop_dist_pct: float | None = None
+    stop_src = ""
+    if ltp and ltp > 0:
+        if inv_px and 0 < inv_px < ltp:
+            stop_dist_pct = ((ltp - inv_px) / ltp) * 100.0
+            stop_src = "invalidation_price"
+        elif swing_lo and 0 < swing_lo < ltp:
+            stop_dist_pct = ((ltp - swing_lo) / ltp) * 100.0
+            stop_src = "swing_low_20d"
+    if (stop_dist_pct is None or stop_dist_pct < 2.0) and atr_pct and atr_pct > 0:
+        stop_dist_pct = max(stop_dist_pct or 0.0, atr_pct * 2.0)
+        stop_src = "2xATR14"
+
+    if stop_dist_pct is None or stop_dist_pct <= 0:
+        return {
+            "size_tier": cap_size_tier("STARTER", max_tier),
+            "size_tier_cap": max_tier,
+            "suggested_weight_pct": None,
+            "stop_distance_pct": None,
+            "sizing_basis": "no ATR/stop data; conservative STARTER default",
+            "reasons": reasons,
+        }
+
+    eff_stop = max(stop_dist_pct, 3.0)
+    raw_wt = min(max_single_weight_pct, risk_per_trade_pct / (eff_stop / 100.0))
+
+    stance = str((regime or {}).get("stance") or "NEUTRAL").strip().upper()
+    mult = 1.0
+    basis_bits = [f"{risk_per_trade_pct:.2f}% risk / {stop_dist_pct:.1f}% stop ({stop_src})"]
+    if stance == "RISK_OFF":
+        mult *= 0.5
+        basis_bits.append("RISK_OFF 0.5x")
+    warn_codes = {str(f.get("code") or "") for f in flags if f.get("severity") == "warning"}
+    risk_warns = warn_codes & {
+        "LOW_LIQUIDITY",
+        "ASM_GSM_SURVEILLANCE",
+        "EXTREME_VOLATILITY",
+        "BINARY_EVENT_NEAR",
+        "SECTOR_HEADWIND",
+        "SECTOR_CROWDING",
+        "CYCLICAL_PEAK_RISK",
+    }
+    if risk_warns:
+        w_mult = 0.6 if len(risk_warns) >= 2 else 0.75
+        mult *= w_mult
+        basis_bits.append(f"{len(risk_warns)} warn {w_mult}x")
+
+    wt = round(max(0.5, min(max_single_weight_pct, raw_wt * mult)), 1)
+    if wt < 3.0:
+        raw_tier = "STARTER"
+    elif wt < 6.5:
+        raw_tier = "HALF"
+    else:
+        raw_tier = "FULL"
+    final_tier = cap_size_tier(raw_tier, max_tier)
+
+    return {
+        "size_tier": final_tier,
+        "size_tier_cap": max_tier,
+        "suggested_weight_pct": wt,
+        "stop_distance_pct": round(stop_dist_pct, 1),
+        "sizing_basis": " | ".join(basis_bits),
+        "reasons": reasons,
+    }

@@ -17,7 +17,7 @@ _SOURCE_TAG_RE = re.compile(r"\[([a-z][a-z0-9_]{2,24})\]", re.I)
 _BAD_UNIT_RE = re.compile(r"(?:₹|Rs\.?\s*)\d+(?:\.\d+)?\s*(?:T|trillion|B|billion)\b", re.I)
 _RESERVED_TAGS = {"unverified_number", "contradiction", "unverified", "warning", "invalid_unit_scale"}
 
-from tl_tools.core.rules import cap_size_tier, compute_position_sizing_cap
+from tl_tools.core.rules import compute_deterministic_position_plan
 
 _ACTIONABLE_LABELS = {"ADD_TO_WATCHLIST", "PRIORITY_WATCHLIST"}
 
@@ -251,14 +251,18 @@ def verify_evaluation(
             updated["recommended_action"] = capped_target
             action_downgraded = True
 
-    # Deterministic position sizing ceiling (LLM may downgrade size, never inflate it)
-    sizing = compute_position_sizing_cap(evidence_bundle, market_regime, red_flags)
+    # Purely deterministic volatility/drawdown position sizing (zero LLM guessing)
     final_act = str(updated.get("recommended_action", "SKIP"))
+    sizing = compute_deterministic_position_plan(evidence_bundle, market_regime, red_flags, eval_item=updated)
     if final_act not in _ACTIONABLE_LABELS:
         updated["size_tier"] = "NONE"
+        updated["suggested_weight_pct"] = 0.0
     else:
-        updated["size_tier"] = cap_size_tier(updated.get("size_tier"), sizing["max_size_tier"])
-    updated["size_tier_cap"] = sizing["max_size_tier"]
+        updated["size_tier"] = sizing["size_tier"]
+        updated["suggested_weight_pct"] = sizing["suggested_weight_pct"]
+    updated["size_tier_cap"] = sizing["size_tier_cap"]
+    updated["stop_distance_pct"] = sizing["stop_distance_pct"]
+    updated["sizing_basis"] = sizing["sizing_basis"]
     updated["size_cap_reasons"] = sizing["reasons"]
 
     passed = not (unverified_nums or invalid_sources or contradictions)
@@ -275,6 +279,7 @@ def verify_evaluation(
         "final_action": updated["recommended_action"],
         "size_tier": updated["size_tier"],
         "size_tier_cap": updated["size_tier_cap"],
+        "suggested_weight_pct": updated["suggested_weight_pct"],
     }
     return updated, result
 
