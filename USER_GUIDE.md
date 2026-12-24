@@ -6,7 +6,9 @@
 
 ## 1. Pre-Flight Check (Run Before Every Session)
 
-Do these **4 quick checks** before running a scan (takes ~60 seconds):
+> **1-Click Option (Recommended)**: Double-click **`setup_system.bat`** — it checks Python, `.env`, required packages, launches Trendlyne debug Chrome (`127.0.0.1:9222`), validates/refreshes your daily Upstox token via masked prompt (`upstox_auth.py`), syncs `Tracking Bench`, starts the local UI (`http://127.0.0.1:8765`), and prints a live health summary.
+
+Or do these **4 quick checks** manually (takes ~60 seconds):
 
 ### Step 1 — Dedicated Debug Chrome (`127.0.0.1:9222`)
 1. Double-click `open_chrome.bat` (or run `.\open_chrome.bat`).
