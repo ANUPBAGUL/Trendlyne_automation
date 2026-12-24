@@ -188,7 +188,7 @@ async function renderStoryView() {
     if (state.runs.length && !state.activeThreadId) state.activeThreadId = state.runs[0].thread_id;
     clear(sel);
     for (const r of state.runs) {
-      sel.appendChild(el("option", { value: r.thread_id, text: `${r.thread_id} · ${r.regime} · ${r.eval_count} evals`, selected: r.thread_id === state.activeThreadId ? "selected" : null }));
+      sel.appendChild(el("option", { value: r.thread_id, text: `${r.thread_id} · ${r.regime} · ${r.eval_count} evals (${r.status})`, selected: r.thread_id === state.activeThreadId ? "selected" : null }));
     }
   }
 
@@ -313,23 +313,27 @@ function buildStoryNode(ev) {
       cardKids.push(el("div", { style: "margin-top:8px;font-size:12px;", class: "muted", text: `Revisit Trigger: ${e.revisit_trigger}` }));
     }
     if (crit || e.biggest_risk) {
+      const cVerdict = String(crit?.entry_verdict || "");
+      const cCls = cVerdict === "CONFIRM" ? "green" : cVerdict === "REJECT" ? "rose" : "amber";
       cardKids.push(el("div", { class: "critic-reply" }, [
         el("strong", { text: "Red-Team Critic: " }),
         document.createTextNode(crit?.biggest_risk || e.biggest_risk),
-        crit?.entry_verdict ? el("span", { class: "badge amber", style: "margin-left:8px;", text: crit.entry_verdict }) : null,
+        cVerdict ? el("span", { class: `badge ${cCls}`, style: "margin-left:8px;", text: cVerdict }) : null,
       ]));
     }
     if (ver) {
-      const flagged = !ver.passed || ver.action_downgraded;
+      const flagged = !ver.passed || ver.action_downgraded || ver.dropped_unknown_ticker;
       const parts = [];
+      if (ver.dropped_unknown_ticker) parts.push("dropped unknown ticker");
       if (ver.unverified_numbers?.length) parts.push(`unverified numbers: ${ver.unverified_numbers.join(", ")}`);
       if (ver.invalid_sources?.length) parts.push(`invalid sources: ${ver.invalid_sources.join(", ")}`);
       if (ver.contradictions?.length) parts.push(`contradictions: ${ver.contradictions.join("; ")}`);
-      if (ver.action_downgraded) parts.push("action hard-capped/downgraded");
+      if (ver.gate_reasons?.length) parts.push(`gates: ${ver.gate_reasons.join(", ")}`);
+      if (ver.action_downgraded) parts.push(`action capped → ${ver.final_action || "WAIT"}`);
       cardKids.push(el("div", {
         class: `guard-stamp ${flagged ? "flagged" : ""}`,
         text: flagged
-          ? `Verifier Guard (0 tokens): ${parts.join(" · ")}`
+          ? `Verifier Guard (0 tokens): ${parts.join(" · ") || "flagged"}`
           : "Verifier Guard (0 tokens): Numbers, sources & contradictions passed.",
       }));
     }
@@ -445,7 +449,13 @@ async function renderShortlistView() {
   actions.appendChild(el("button", { class: "ghost-btn", text: "Refresh", onclick: renderShortlistView }));
 
   clear(host);
-  const data = await api("/api/shortlist");
+  let data;
+  try {
+    data = await api("/api/shortlist");
+  } catch (err) {
+    host.appendChild(el("div", { class: "card empty", text: `Failed to load shortlist: ${err.message}` }));
+    return;
+  }
   const applyF = (arr) => (arr || []).filter((x) => {
     if (shortlistFilter.track !== "all" && x.track !== shortlistFilter.track) return false;
     if (shortlistFilter.hideFalling && x.entry_timing === "FALLING_KNIFE") return false;
@@ -585,14 +595,18 @@ async function loadDossier(sym) {
     const bNum = /^\d+$/.test(b) ? 1 : 0;
     return aNum - bNum || a.localeCompare(b);
   });
-  host.appendChild(el("div", { class: "badges-row", style: "margin-bottom:14px;" }, alphaFirst.slice(0, 18).map((t) =>
+  const chipKids = alphaFirst.slice(0, 18).map((t) =>
     el("button", {
       class: `badge ${t === sym ? "sky" : ""}`,
       style: "cursor:pointer;",
       text: t,
       onclick: () => { state.activeTicker = t; renderDossierView(t); },
     })
-  )));
+  );
+  if (alphaFirst.length > 18) {
+    chipKids.push(el("span", { class: "muted", style: "font-size:11.5px;align-self:center;", text: `+${alphaFirst.length - 18} more (use search above)` }));
+  }
+  host.appendChild(el("div", { class: "badges-row", style: "margin-bottom:14px;" }, chipKids));
 
   let d;
   try {
@@ -612,6 +626,29 @@ async function loadDossier(sym) {
 
   if ((d.candles || []).length >= 5) {
     host.appendChild(buildSparklineCard(d.ticker, d.candles));
+  }
+
+  if (d.csv_row && typeof d.csv_row === "object") {
+    const keyFields = [
+      "Durability Score", "Valuation Score", "Momentum Score",
+      "PE TTM", "PBV Adjusted", "ROE Annual %", "ROCE Annual %",
+      "Market Cap", "Debt/Equity", "PAT YoY Gr Qtr%", "Rev YoY Gr Qtr%",
+      "Prom Pledge Qtr%", "Piotroski Score", "Sector",
+    ];
+    const items = [];
+    for (const k of keyFields) {
+      const val = d.csv_row[k];
+      if (val !== null && val !== undefined && String(val).trim() !== "") {
+        items.push(el("div", { class: "stat-card" }, [
+          el("div", { class: "stat-label", text: k }),
+          el("div", { class: "stat-value", style: "font-size:15px;", text: String(val) }),
+        ]));
+      }
+    }
+    if (items.length) {
+      host.appendChild(el("h3", { style: "margin:18px 0 8px;font-size:14px;", text: `Screener Fundamentals (${d.csv_source || "CSV"})` }));
+      host.appendChild(el("div", { class: "grid-4" }, items));
+    }
   }
 
   const secEntries = Object.entries(d.sections || {});
@@ -730,12 +767,22 @@ async function renderBenchView() {
   clear(host);
 
   const counts = data.counts || {};
+  const lastChk = data.last_check_at ? String(data.last_check_at).slice(0, 16).replace("T", " ") : "never";
   host.appendChild(el("div", { class: "grid-4" }, [
-    makeStat("Active Bench", `${data.total_active || 0} / ${data.cap || 40}`, "unique vetted tickers"),
-    makeStat("Entry Ready", String(counts.ENTRY_READY || 0), "2-close confirmed"),
-    makeStat("Pullback Zone", String(counts.PULLBACK_ZONE || 0), "near 50DMA support"),
-    makeStat("Holding / Exit Rev", `${counts.HOLDING || 0} / ${counts.EXIT_REVIEW || 0}`, "post-entry stop watch"),
+    makeStat("Active Bench", `${data.total_active || 0} / ${data.cap || 40}`, `Last check: ${lastChk}`),
+    makeStat("Entry Ready", String(counts.ENTRY_READY || 0), `${data.custom_triggers_fired || 0} custom trigger(s) fired`),
+    makeStat("Pullback / Wait", `${counts.PULLBACK_ZONE || 0} / ${counts.WAIT_FOR_ENTRY || 0}`, "near 50DMA / awaiting setup"),
+    makeStat("Data Issues", String(data.issue_count || 0), `Holding ${counts.HOLDING || 0} · Exit Rev ${counts.EXIT_REVIEW || 0}`, data.issue_count > 0 ? Math.min(100, Math.round((data.issue_count / Math.max(1, data.total_active || 1)) * 100)) : 0, data.issue_count > 0 ? "warn" : "good"),
   ]));
+  if ((data.issue_count || 0) > 0 || (data.custom_triggers_fired || 0) > 0) {
+    const notes = [];
+    if (data.issue_count > 0) notes.push(`${data.issue_count} ticker(s) have non-OK data status (unmapped NSE symbol or BSE-only numeric code).`);
+    if (data.custom_triggers_fired > 0) notes.push(`${data.custom_triggers_fired} ticker(s) hit a CUSTOM_TRIGGER_FIRED condition.`);
+    host.appendChild(el("div", { class: "gap-banner", style: "margin-top:12px;" }, [
+      el("strong", { text: "Bench Alerts: " }),
+      document.createTextNode(notes.join(" · ")),
+    ]));
+  }
 
   const syncBtn = el("button", {
     class: "ghost-btn",
@@ -1076,9 +1123,17 @@ async function renderBacktestsView() {
     ]),
   ]));
 
+  const fmtNum = (v, d = 2, suf = "") => (typeof v === "number" && Number.isFinite(v) ? `${v.toFixed(d)}${suf}` : "—");
   const tb = el("tbody");
   for (const r of results) {
-    const verdictCls = String(r.verdict || "").includes("ROBUST_CANDIDATE") ? "green" : String(r.verdict || "").includes("CONCENTRATED") ? "amber" : "";
+    const vText = String(r.verdict || "");
+    const verdictCls = vText.includes("ROBUST_CANDIDATE")
+      ? "green"
+      : (vText.includes("HIGH_DRAWDOWN") || vText.includes("OUTLIER_DRIVEN"))
+        ? "rose"
+        : (vText.includes("CONCENTRATED") || vText.includes("MICROCAP_LIQUIDITY"))
+          ? "amber"
+          : "";
     tb.appendChild(el("tr", {}, [
       el("td", {}, el("button", {
         class: "ticker-link",
@@ -1086,16 +1141,16 @@ async function renderBacktestsView() {
         text: r.label,
         onclick: () => openDrawer(`Backtest: ${r.label}`, r),
       })),
-      el("td", { class: "mono", text: r.freq }),
-      el("td", { class: "mono", text: `${r.gross_cagr_pct.toFixed(2)}%` }),
-      el("td", { class: "mono", text: `${r.net_cagr_1pct_rt.toFixed(2)}%` }),
-      el("td", { class: "mono", text: `${r.max_drawdown_pct.toFixed(1)}%` }),
-      el("td", { class: "mono", text: `${r.avg_stocks_per_period.toFixed(1)}` }),
-      el("td", { class: "mono", text: `${r.median_trade_pct >= 0 ? "+" : ""}${r.median_trade_pct.toFixed(2)}%` }),
-      el("td", { class: "mono", text: `${r.ex_top5_mean_pct >= 0 ? "+" : ""}${r.ex_top5_mean_pct.toFixed(2)}%` }),
-      el("td", { class: "mono", text: `${r.annualized_turnover_pct.toFixed(0)}%` }),
-      el("td", {}, el("span", { class: `badge ${r.tax_bucket === "LTCG" ? "green" : "amber"}`, text: r.tax_bucket })),
-      el("td", {}, el("span", { class: `badge ${verdictCls}`, text: r.verdict })),
+      el("td", { class: "mono", text: r.freq || "—" }),
+      el("td", { class: "mono", text: fmtNum(r.gross_cagr_pct, 2, "%") }),
+      el("td", { class: "mono", text: fmtNum(r.net_cagr_1pct_rt, 2, "%") }),
+      el("td", { class: "mono", text: fmtNum(r.max_drawdown_pct, 1, "%") }),
+      el("td", { class: "mono", text: fmtNum(r.avg_stocks_per_period, 1) }),
+      el("td", { class: "mono", text: typeof r.median_trade_pct === "number" ? `${r.median_trade_pct >= 0 ? "+" : ""}${r.median_trade_pct.toFixed(2)}%` : "—" }),
+      el("td", { class: "mono", text: typeof r.ex_top5_mean_pct === "number" ? `${r.ex_top5_mean_pct >= 0 ? "+" : ""}${r.ex_top5_mean_pct.toFixed(2)}%` : "—" }),
+      el("td", { class: "mono", text: fmtNum(r.annualized_turnover_pct, 0, "%") }),
+      el("td", {}, el("span", { class: `badge ${r.tax_bucket === "LTCG" ? "green" : "amber"}`, text: r.tax_bucket || "—" })),
+      el("td", {}, el("span", { class: `badge ${verdictCls}`, text: vText || "—" })),
     ]));
   }
   host.appendChild(el("div", { class: "table-wrap", style: "margin-top:14px;" }, el("table", {}, [
@@ -1237,7 +1292,10 @@ async function renderLabView() {
 
   // Single-ticker read-only sandbox
   const pTicker = el("input", { type: "text", placeholder: "Ticker (e.g. INFY)", style: "width:140px;" });
-  const pMode = el("select", {}, ["filings", "upstox", "snapshot", "buy_sell_zone", "shareholding"].map((m) => el("option", { value: m, text: m })));
+  const pMode = el("select", {}, [
+    "filings", "upstox", "snapshot", "buy_sell_zone", "shareholding",
+    "monthly_mf", "financials", "deals", "research_reports", "corporate_actions",
+  ].map((m) => el("option", { value: m, text: m })));
   const pOut = el("pre", { class: "drawer-pre", style: "max-height:220px;background:var(--bg-soft);border-radius:9px;margin-top:10px;", text: "Probe result appears here." });
   const pBtn = el("button", {
     class: "ghost-btn",
@@ -1314,7 +1372,13 @@ async function renderCuriosityView() {
   }));
 
   clear(host);
-  const data = await api("/api/curiosity");
+  let data;
+  try {
+    data = await api("/api/curiosity");
+  } catch (err) {
+    host.appendChild(el("div", { class: "card empty", text: `Failed to load Curiosity data: ${err.message}` }));
+    return;
+  }
   const memo = data.latest_memo;
   const mpct = memo?.audit?.metrics_pct || {};
   if (memo?.timestamp) {
@@ -1322,21 +1386,30 @@ async function renderCuriosityView() {
       `Snapshot memo: ${memo.timestamp} (click Run Scout to refresh against latest DBs)`;
   }
 
+  const unpromoted = data.unpromoted_staged_count ?? (data.staged_tools || []).filter((s) => !s.already_approved).length;
+  const dupCount = (data.staged_tools || []).length - unpromoted;
+  const pluginCount = data.approved_plugin_count ?? (data.approved_plugins || []).length;
   host.appendChild(el("div", { class: "grid-4" }, [
-    makeStat("Full Catalog Coverage", `${mpct.full_catalog_coverage_pct ?? 0}%`, `${memo?.audit?.coverage?.used_param_count ?? 0}/${memo?.audit?.coverage?.full_catalog_size ?? 1373} eligible`, mpct.full_catalog_coverage_pct || 0),
-    makeStat("Falling Knife Share", `${mpct.falling_knife_pct ?? 0}%`, "Pre-computed Python stat", mpct.falling_knife_pct || 0, "warn"),
-    makeStat("Truncated Reports", `${mpct.truncated_report_pct ?? 0}%`, "10-row legacy exports", mpct.truncated_report_pct || 0, mpct.truncated_report_pct > 25 ? "danger" : "good"),
-    makeStat("Staged Tools", String((data.staged_tools || []).length), `${(data.approved_tools || []).length} approved live modules`),
+    makeStat("Catalog Coverage (Memo)", `${mpct.full_catalog_coverage_pct ?? 0}%`, `${memo?.audit?.coverage?.used_param_count ?? 0}/${memo?.audit?.coverage?.full_catalog_size ?? 1373} (${memo?.timestamp || "stale"})`, mpct.full_catalog_coverage_pct || 0),
+    makeStat("Falling Knife Share (Memo)", `${mpct.falling_knife_pct ?? 0}%`, `Snapshot: ${memo?.timestamp || "none"}`, mpct.falling_knife_pct || 0, "warn"),
+    makeStat("Truncated Reports (Memo)", `${mpct.truncated_report_pct ?? 0}%`, "10-row legacy exports", mpct.truncated_report_pct || 0, mpct.truncated_report_pct > 25 ? "danger" : "good"),
+    makeStat("Staged (Unpromoted)", `${unpromoted} (+${dupCount} dup)`, `${pluginCount} plugin(s) · ${(data.approved_tools || []).length} core modules`),
   ]));
 
   // Staged tools review
   host.appendChild(el("h3", { style: "margin:18px 0 8px;font-size:14px;", text: "Staged Tools Sandbox (AST + pytest + Human Gate)" }));
   const sg = el("div", { class: "section-grid" });
   for (const st of data.staged_tools || []) {
+    const tier = String(st.risk_tier || "UNKNOWN");
+    const tierLbl = tier === "TIER_B_LIVE_CONNECTOR" ? "TIER B LIVE" : tier === "TIER_A_PURE_FILTER" ? "TIER A PURE" : tier;
+    const tierCls = tier === "TIER_B_LIVE_CONNECTOR" ? "amber" : tier === "TIER_A_PURE_FILTER" ? "sky" : "rose";
     sg.appendChild(el("div", { class: "card stack" }, [
       el("div", { class: "between" }, [
         el("span", { class: "mono", style: "font-weight:700;", text: st.name }),
-        el("span", { class: `badge ${st.ast_ok ? "green" : "rose"}`, text: st.ast_ok ? "AST OK" : "BLOCKED" }),
+        el("div", { class: "row", style: "gap:4px;" }, [
+          el("span", { class: `badge ${tierCls}`, text: tierLbl }),
+          el("span", { class: `badge ${st.ast_ok ? "green" : "rose"}`, text: st.ast_ok ? "AST OK (no pytest)" : "BLOCKED" }),
+        ]),
       ]),
       el("div", { class: "muted", style: "font-size:12px;", text: st.spec_json?.description || st.menu_line }),
       st.spec_json?.trendlyne_query
@@ -1450,7 +1523,13 @@ async function renderJournalView() {
   if (journalFilters.track !== "all") qs.set("track", journalFilters.track);
   if (journalFilters.timing !== "all") qs.set("timing", journalFilters.timing);
   if (journalFilters.decision !== "all") qs.set("decision", journalFilters.decision);
-  const data = await api(`/api/journal${qs.toString() ? "?" + qs.toString() : ""}`);
+  let data;
+  try {
+    data = await api(`/api/journal${qs.toString() ? "?" + qs.toString() : ""}`);
+  } catch (err) {
+    host.appendChild(el("div", { class: "card empty", text: `Failed to load journal: ${err.message}` }));
+    return;
+  }
   const rev = data.reviews;
 
   host.appendChild(el("div", { class: "grid-3" }, [
@@ -1484,8 +1563,9 @@ async function renderJournalView() {
   const tmSel = el("select", { onchange: (e) => { journalFilters.timing = e.target.value; renderJournalView(); } },
     ["all", "READY", "WAIT", "FALLING_KNIFE"].map((v) => el("option", { value: v, text: v === "all" ? "Timing: All" : v, selected: journalFilters.timing === v ? "selected" : null }))
   );
+  const decOpts = ["all", ...new Set([...(data.available_decisions || []), "pending_report_only", "pending", "approved", "declined"])];
   const dcSel = el("select", { onchange: (e) => { journalFilters.decision = e.target.value; renderJournalView(); } },
-    ["all", "pending_report_only", "pending", "approved", "declined"].map((v) => el("option", { value: v, text: v === "all" ? "Decision: All" : v, selected: journalFilters.decision === v ? "selected" : null }))
+    decOpts.map((v) => el("option", { value: v, text: v === "all" ? "Decision: All" : v, selected: journalFilters.decision === v ? "selected" : null }))
   );
   const applyQ = () => { journalFilters.q = qInp.value; renderJournalView(); };
   qInp.addEventListener("keydown", (e) => { if (e.key === "Enter") applyQ(); });

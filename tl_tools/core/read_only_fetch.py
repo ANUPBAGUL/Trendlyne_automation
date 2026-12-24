@@ -290,8 +290,34 @@ def fetch_public_json(
             return out
 
     getter = http_get or requests.get
-    resp = getter(safe_url, headers={"Accept": "application/json"}, timeout=15)
+    if http_get is None:
+        resp = getter(safe_url, headers={"Accept": "application/json"}, timeout=15, allow_redirects=False)
+    else:
+        resp = getter(safe_url, headers={"Accept": "application/json"}, timeout=15)
     status_code = int(getattr(resp, "status_code", 0))
+    if 300 <= status_code < 400:
+        return {
+            "source": source,
+            "url": safe_url,
+            "mode": "json",
+            "status": "blocked_redirect",
+            "http_status": status_code,
+            "items": [],
+            "cache_hit": False,
+        }
+    final_url = getattr(resp, "url", None)
+    if isinstance(final_url, str) and final_url and final_url != safe_url:
+        try:
+            validate_allowed_url(final_url)
+        except ValueError:
+            return {
+                "source": source,
+                "url": safe_url,
+                "mode": "json",
+                "status": "blocked_redirect",
+                "items": [],
+                "cache_hit": False,
+            }
     if status_code != 200:
         return {"source": source, "url": safe_url, "mode": "json", "status": f"http_{status_code}", "items": [], "cache_hit": False}
 

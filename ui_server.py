@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import os
 import queue
 import re
@@ -31,8 +32,8 @@ from typing import Any, Literal
 
 import pandas as pd
 import requests
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from langgraph.checkpoint.sqlite import SqliteSaver
 from pydantic import BaseModel, Field
@@ -62,8 +63,22 @@ BACKLOG_PATH = config.DATA_DIR / "curiosity_backlog.json"
 RESEARCH_LIBRARY_PATH = config.DATA_DIR / "research_library.json"
 REVIEWS_JSON_PATH = config.DATA_DIR / "journal_reviews.json"
 
+logger = logging.getLogger(__name__)
 _RUN_LOCK = threading.Lock()
 _ACTIVE_STREAMS: dict[str, dict[str, Any]] = {}
+_STREAM_RETENTION_SEC = 30 * 60
+
+
+def _prune_active_streams(now: float | None = None) -> None:
+    """Evict finished SSE stream queues older than 30 minutes to prevent unbounded growth."""
+    ref = time.time() if now is None else now
+    expired = [
+        tid
+        for tid, slot in _ACTIVE_STREAMS.items()
+        if slot.get("status") == "finished" and (ref - float(slot.get("finished_at") or slot.get("started_at") or 0)) > _STREAM_RETENTION_SEC
+    ]
+    for tid in expired:
+        _ACTIVE_STREAMS.pop(tid, None)
 
 
 class StartRunRequest(BaseModel):
@@ -83,7 +98,18 @@ class DecisionRequest(BaseModel):
 class SandboxProbeRequest(BaseModel):
     ticker: str = Field(min_length=1, max_length=24)
     bse_code: str | None = None
-    mode: Literal["filings", "upstox", "snapshot", "buy_sell_zone", "shareholding"] = "filings"
+    mode: Literal[
+        "filings",
+        "upstox",
+        "snapshot",
+        "buy_sell_zone",
+        "shareholding",
+        "monthly_mf",
+        "financials",
+        "deals",
+        "research_reports",
+        "corporate_actions",
+    ] = "filings"
 
 
 class ScoutRunRequest(BaseModel):
@@ -131,6 +157,24 @@ class SingleResearchRequest(BaseModel):
 app = FastAPI(title="Trendlyne Research Desk", docs_url=None, redoc_url=None)
 if UI_DIR.is_dir():
     app.mount("/static", StaticFiles(directory=str(UI_DIR)), name="static")
+
+
+_ALLOWED_ORIGIN_HOSTS = {"127.0.0.1", "localhost"}
+
+
+@app.middleware("http")
+async def _loopback_origin_guard(request: Request, call_next):
+    """Block cross-site browser POST requests to the loopback API."""
+    if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        origin = request.headers.get("origin", "").strip()
+        if origin:
+            from urllib.parse import urlparse
+
+            parsed = urlparse(origin)
+            host = (parsed.hostname or "").lower()
+            if parsed.scheme not in ("http", "https") or host not in _ALLOWED_ORIGIN_HOSTS:
+                return JSONResponse(status_code=403, content={"detail": "Cross-origin mutation blocked."})
+    return await call_next(request)
 
 
 def _check_cdp_status() -> dict[str, Any]:
@@ -272,7 +316,8 @@ def _build_story_from_history(thread_id: str, tuples: list[Any], final_state: An
                 if skipped:
                     badges.append(f"skipped: {', '.join(skipped)}")
                 if diff:
-                    badges.append(f"NEW={diff.get('new', 0)}")
+                    new_cnt = (diff.get("counts") or {}).get("NEW", diff.get("new", 0))
+                    badges.append(f"NEW={new_cnt}")
                 events.append({
                     "id": f"scr_{len(events)}",
                     "kind": "bubble",
@@ -607,8 +652,8 @@ def api_stock_dossier(ticker: str):
                         "SELECT * FROM journal_entries WHERE UPPER(ticker) = ? ORDER BY id DESC", (sym,)
                     ).fetchall()
                 ]
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to load journal history for %s: %s", sym, exc)
 
     sections: dict[str, Any] = {}
     for sec in ("shareholding", "monthly_mf", "financials", "deals", "buy_sell_zone", "research_reports", "corporate_actions"):
@@ -639,8 +684,8 @@ def api_stock_dossier(ticker: str):
                         if raw_candles:
                             candles = raw_candles[-90:]
                             technicals = upstox_data.compute_technicals_from_candles(raw_candles)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to load cached Upstox candles for %s: %s", sym, exc)
 
     return {
         "ticker": sym,
@@ -697,6 +742,7 @@ def api_curiosity():
         staged.append({
             "name": name,
             "ast_ok": check["passed"],
+            "risk_tier": check.get("risk_tier", "UNKNOWN"),
             "errors": check["errors"],
             "menu_line": check.get("menu_line", ""),
             "spec_json": spec_json,
@@ -728,8 +774,10 @@ def api_curiosity():
         "research_library": library,
         "superstars": superstars,
         "staged_tools": staged,
+        "unpromoted_staged_count": sum(1 for s in staged if not s.get("already_approved")),
         "approved_tools": approved_files,
         "approved_plugins": approved_plugins,
+        "approved_plugin_count": len(approved_plugins),
     }
 
 
@@ -741,10 +789,17 @@ def api_journal(
     q: str | None = None,
 ):
     rows: list[dict[str, Any]] = []
+    available_decisions: list[str] = []
     if JOURNAL_DB.is_file():
         try:
             with sqlite3.connect(str(JOURNAL_DB)) as conn:
                 conn.row_factory = sqlite3.Row
+                available_decisions = [
+                    str(r[0])
+                    for r in conn.execute(
+                        "SELECT DISTINCT user_decision FROM journal_entries WHERE user_decision IS NOT NULL AND user_decision != '' ORDER BY user_decision"
+                    ).fetchall()
+                ]
                 clauses: list[str] = []
                 params: list[Any] = []
                 if track and track != "all":
@@ -763,8 +818,8 @@ def api_journal(
                 where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
                 sql = f"SELECT * FROM journal_entries {where} ORDER BY id DESC LIMIT 200"
                 rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to query journal_entries: %s", exc)
 
     open_radar = ResearchJournal(JOURNAL_DB).get_open_radar_triggers(limit=15) if JOURNAL_DB.is_file() else []
     reviews = None
@@ -774,7 +829,7 @@ def api_journal(
         except Exception:
             pass
 
-    return {"entries": rows, "open_radar": open_radar, "reviews": reviews}
+    return {"entries": rows, "open_radar": open_radar, "reviews": reviews, "available_decisions": available_decisions}
 
 
 @app.get("/api/shortlist")
@@ -829,6 +884,7 @@ def api_start_run(req: StartRunRequest):
     if not _RUN_LOCK.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="Another scan or browser operation is already running.")
 
+    _prune_active_streams()
     thread_id = f"scan_{datetime.now():%Y%m%d_%H%M%S}"
     ev_queue: queue.Queue[dict[str, Any] | None] = queue.Queue()
     _ACTIVE_STREAMS[thread_id] = {"queue": ev_queue, "status": "running", "started_at": time.time()}
@@ -871,14 +927,22 @@ def api_start_run(req: StartRunRequest):
                             "data": _safe_json(out_dict),
                         })
             final_state = app_g.get_state(cfg)
-            if req.report_only and "executor" in tuple(final_state.next or ()):
-                txt = graph.format_markdown_report(final_state.values)
+            final_vals = final_state.values or {}
+            paused_before_exec = "executor" in tuple(final_state.next or ())
+            if req.report_only and paused_before_exec:
+                txt = graph.format_markdown_report(final_vals)
                 rep_msg = tools.send_summary_alert(txt, title="Trendlyne Research Digest (Pending Approval)", send_telegram=False)
                 ev_queue.put({"event": "report_saved", "thread_id": thread_id, "message": rep_msg})
+            if not final_vals.get("auth_paused") and final_vals.get("evaluations"):
+                try:
+                    j_decision = "pending_report_only" if req.report_only else "pending"
+                    graph.persist_journal_from_state(thread_id, final_vals, j_decision)
+                except Exception as exc:
+                    logger.warning("Failed to persist journal entries for UI run %s: %s", thread_id, exc)
             ev_queue.put({
-                "event": "paused" if "executor" in tuple(final_state.next or ()) else "done",
+                "event": "paused" if paused_before_exec else "done",
                 "thread_id": thread_id,
-                "proposed_count": len((final_state.values or {}).get("proposed_actions") or []),
+                "proposed_count": len(final_vals.get("proposed_actions") or []),
             })
         except Exception as exc:
             ev_queue.put({"event": "error", "thread_id": thread_id, "error": f"{type(exc).__name__}: {exc}"})
@@ -886,6 +950,7 @@ def api_start_run(req: StartRunRequest):
             if conn is not None:
                 conn.close()
             _ACTIVE_STREAMS[thread_id]["status"] = "finished"
+            _ACTIVE_STREAMS[thread_id]["finished_at"] = time.time()
             ev_queue.put(None)
             _RUN_LOCK.release()
 
@@ -938,13 +1003,17 @@ def api_run_decision(thread_id: str, req: DecisionRequest):
             logs.append(f"[executor] {rep_msg}")
             app_g.update_state(cfg, {"execution_logs": logs}, as_node="executor")
             if JOURNAL_DB.is_file():
-                ResearchJournal(JOURNAL_DB).record_user_decision(thread_id, "declined")
+                j_store = ResearchJournal(JOURNAL_DB)
+                if j_store.record_user_decision(thread_id, "declined") == 0:
+                    graph.persist_journal_from_state(thread_id, st.values or {}, "declined", journal_store=j_store)
             return {"status": "declined", "thread_id": thread_id, "message": rep_msg}
 
         app_g.invoke(None, config=cfg)
         final_st = app_g.get_state(cfg)
         if JOURNAL_DB.is_file():
-            ResearchJournal(JOURNAL_DB).record_user_decision(thread_id, "approved")
+            j_store = ResearchJournal(JOURNAL_DB)
+            if j_store.record_user_decision(thread_id, "approved") == 0:
+                graph.persist_journal_from_state(thread_id, final_st.values or {}, "approved", journal_store=j_store)
         return {
             "status": "approved",
             "thread_id": thread_id,
@@ -964,7 +1033,8 @@ def api_sandbox_probe(req: SandboxProbeRequest):
         return _safe_json(nse_announcements.fetch_stock_announcements(sym, bse_code=req.bse_code, cache=cache))
     if req.mode == "upstox":
         _, _, isin = _lookup_csv_row(sym)
-        key = upstox_data.resolve_instrument_key(sym, isin=isin or None)
+        nse_map = upstox_data.load_nse_instrument_map()
+        key = upstox_data.resolve_instrument_key(sym, isin=isin or None, instrument_map=nse_map)
         if not key:
             return {"status": "unavailable", "message": f"No ISIN/instrument key cached for {sym} (scan a screener containing it first)"}
         candles, st = upstox_data.fetch_daily_candles(key, days=365, cache=cache)
@@ -1041,8 +1111,8 @@ def api_get_backtests():
                         "groups": list(backtest_lab.GROUP_VALUES.keys()),
                     }
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to read backtest results JSON %s: %s", results_json, exc)
     local = backtest_lab.analyze_local(save_outputs=False)
     return _safe_json(
         {

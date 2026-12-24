@@ -31,6 +31,15 @@ def _safe_ast_check(tool_py: Path) -> list[str]:
         return [f"AST audit failed: {type(exc).__name__}: {exc}"]
 
 
+def _safe_risk_tier(plugin_dir: Path) -> str:
+    try:
+        import tool_promoter
+
+        return tool_promoter.classify_risk_tier(plugin_dir)
+    except Exception:
+        return "TIER_C_BLOCKED"
+
+
 def _extract_menu_line(spec_path: Path) -> str:
     if not spec_path.is_file():
         return ""
@@ -112,6 +121,7 @@ def discover_approved_plugins(approved_dir: Path | None = None) -> list[dict[str
                 "name": child.name,
                 "path": str(tool_py),
                 "status": "ok",
+                "risk_tier": _safe_risk_tier(child),
                 "track": track,
                 "rank_preset": preset,
                 "default_filters": dict(default_filters) if isinstance(default_filters, dict) else {},
@@ -198,8 +208,13 @@ def run_matching_approved_plugins(
     top_n: int = 5,
     approved_dir: Path | None = None,
     cache: TTLCache | None = None,
+    allow_tier_b: bool = False,
 ) -> dict[str, Any]:
-    """Execute preferred or track-matched approved plugins & compute multi-tool consensus."""
+    """Execute preferred or track-matched approved plugins & compute multi-tool consensus.
+
+    By default only executes `TIER_A_PURE_FILTER` plugins so live browser/network connectors
+    never open Chrome tabs silently off-budget inside `screener_node`.
+    """
     if not rows:
         return {"used": [], "consensus_by_ticker": {}}
 
@@ -223,6 +238,16 @@ def run_matching_approved_plugins(
     used: list[dict[str, Any]] = []
     consensus: dict[str, list[str]] = {}
     for meta in selected:
+        if not allow_tier_b and meta.get("risk_tier") != "TIER_A_PURE_FILTER":
+            used.append(
+                {
+                    "tool": meta["name"],
+                    "status": "skipped_tier_b",
+                    "risk_tier": meta.get("risk_tier", "UNKNOWN"),
+                    "top_tickers": [],
+                }
+            )
+            continue
         res = run_approved_plugin(
             meta["name"],
             rows,

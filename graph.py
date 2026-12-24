@@ -72,8 +72,10 @@ class ResearchState(TypedDict, total=False):
     approved_plugins_used: list[dict[str, Any]]
     plugin_consensus: dict[str, list[str]]
     filtered_candidates: list[dict[str, Any]]
+    all_candidates: list[dict[str, Any]]
     scan_diff_summary: dict[str, Any]
     deep_snapshots: list[dict[str, Any]]
+    all_snapshots: list[dict[str, Any]]
     evidence_bundles: list[dict[str, Any]]
     raw_evaluations: list[dict[str, Any]]
     critic_reviews: list[dict[str, Any]]
@@ -218,6 +220,92 @@ def _configured_screeners() -> list[str]:
         for key, url in config.SCREENERS.items()
         if url and "REPLACE_WITH_" not in url
     ]
+
+
+def _merge_by_ticker(
+    existing: list[dict[str, Any]],
+    incoming: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Accumulate candidate/snapshot dicts across passes, preferring fresher entries per ticker."""
+    merged: dict[str, dict[str, Any]] = {}
+    for item in existing:
+        if not isinstance(item, dict):
+            continue
+        t = str(item.get("ticker", "")).strip().upper()
+        if t:
+            merged[t] = item
+    for item in incoming:
+        if not isinstance(item, dict):
+            continue
+        t = str(item.get("ticker", "")).strip().upper()
+        if t:
+            merged[t] = item
+    return list(merged.values())
+
+
+def persist_journal_from_state(
+    thread_id: str,
+    state_vals: dict[str, Any],
+    decision: str,
+    *,
+    journal_store: ResearchJournal | None = None,
+) -> int:
+    """Persist evaluated stocks from a graph state (Pass 1 + Pass 2 merged) into journal.db."""
+    evals = state_vals.get("evaluations") or []
+    if not evals:
+        return 0
+    journal = journal_store if journal_store is not None else ResearchJournal()
+    cands_source = state_vals.get("all_candidates") or state_vals.get("filtered_candidates") or []
+    snaps_source = state_vals.get("all_snapshots") or state_vals.get("deep_snapshots") or []
+    cands_map = {
+        str(r.get("ticker", "")).strip().upper(): r
+        for r in cands_source
+        if isinstance(r, dict) and str(r.get("ticker", "")).strip()
+    }
+    snaps_map = {
+        str(s.get("ticker", "")).strip().upper(): s
+        for s in snaps_source
+        if isinstance(s, dict) and str(s.get("ticker", "")).strip()
+    }
+    regime_stance = (state_vals.get("market_regime") or {}).get("stance", "NEUTRAL")
+    entries = []
+    for e in evals:
+        t = str(e.get("ticker", "")).upper()
+        row = cands_map.get(t, {})
+        snap = snaps_map.get(t, {})
+        ltp = (
+            row.get("LTP")
+            or row.get("Current Price")
+            or row.get("Last Price")
+            or row.get("Close")
+            or row.get("CMP")
+            or snap.get("ltp")
+            or (snap.get("upstox_tech") or {}).get("ltp")
+            or (snap.get("upstox") or {}).get("latest_close")
+        )
+        entries.append(
+            {
+                "ticker": t,
+                "stock_name": e.get("stock_name", ""),
+                "sector": row.get("Sector", ""),
+                "is_bfsi": e.get("is_bfsi", False),
+                "track": e.get("track", "long_term"),
+                "regime": regime_stance,
+                "ltp_at_call": ltp,
+                "quality_grade": e.get("quality_grade", ""),
+                "entry_timing": e.get("entry_timing", ""),
+                "conviction_score": e.get("conviction_score"),
+                "action": e.get("recommended_action", "NO_ACTION"),
+                "thesis": e.get("one_line_verdict", ""),
+                "biggest_risk": e.get("biggest_risk", ""),
+                "revisit_trigger": e.get("revisit_trigger", ""),
+                "trigger_rule_json": json.dumps(e["trigger_rule"]) if isinstance(e.get("trigger_rule"), dict) else "",
+                "critic_verdict": e.get("critic_verdict", ""),
+                "critic_is_value_trap": e.get("critic_is_value_trap", False),
+                "user_decision": decision,
+            }
+        )
+    return journal.log_entries(thread_id, entries)
 
 
 def _merge_evaluations_by_ticker(
@@ -555,7 +643,7 @@ def format_markdown_report(state: ResearchState, execution_logs: list[str] | Non
     data_gaps = state.get("data_gaps") or []
     proposed = state.get("proposed_actions") or []
     pages_used = state.get("page_loads_used")
-    max_pages = state.get("max_page_loads", config.LIMITS.get("max_page_loads", 12))
+    max_pages = state.get("max_page_loads", config.LIMITS.get("max_page_loads", 18))
 
     lines = [
         f"**Goal**: {state.get('user_goal', '')}",
@@ -580,9 +668,11 @@ def format_markdown_report(state: ResearchState, execution_logs: list[str] | Non
             f"DOWN={diff_counts.get('SCORE_DOWN', 0)} | UNCHANGED={diff_counts.get('UNCHANGED', 0)} | "
             f"DROPPED={diff_counts.get('DROPPED', 0)}"
         )
+    total_cands = state.get("all_candidates") or state.get("filtered_candidates") or []
+    total_snaps = state.get("all_snapshots") or state.get("deep_snapshots") or []
     lines.append(
-        f"**Candidates Filtered**: {len(state.get('filtered_candidates', []))} | "
-        f"**Deep Snapshots**: {len(state.get('deep_snapshots', []))} | "
+        f"**Candidates Filtered**: {len(total_cands)} | "
+        f"**Deep Snapshots**: {len(total_snaps)} | "
         f"**Proposed Adds**: {len(proposed)}"
     )
     if not proposed:
@@ -720,7 +810,7 @@ def build_graph(
         gaps = list(state.get("data_gaps", []))
         sources = list(state.get("executed_sources", []))
         pages_used = int(state.get("page_loads_used", 0))
-        max_pages = int(state.get("max_page_loads") or config.LIMITS.get("max_page_loads", 12))
+        max_pages = int(state.get("max_page_loads") or config.LIMITS.get("max_page_loads", 18))
 
         # Avoid opening live Chrome during offline tests that inject screener_fn without market_pulse_fn
         if market_pulse_fn is None and screener_fn is not None:
@@ -1125,6 +1215,7 @@ def build_graph(
             logs.append(msg)
             return {
                 "filtered_candidates": ranked,
+                "all_candidates": _merge_by_ticker(state.get("all_candidates") or [], ranked),
                 "scan_diff_summary": diff_summary,
                 "approved_plugins_used": plugins_used,
                 "plugin_consensus": consensus_map,
@@ -1160,7 +1251,7 @@ def build_graph(
         gaps = list(state.get("data_gaps", []))
         sources = list(state.get("executed_sources", []))
         pages_used = int(state.get("page_loads_used", 0))
-        max_pages = int(state.get("max_page_loads") or config.LIMITS.get("max_page_loads", 12))
+        max_pages = int(state.get("max_page_loads") or config.LIMITS.get("max_page_loads", 18))
         remaining = max(0, max_pages - pages_used)
         max_snaps = min(int(config.LIMITS["max_deep_snapshots"]), remaining)
         cands = state.get("filtered_candidates", [])[:max_snaps]
@@ -1389,6 +1480,7 @@ def build_graph(
         logs.append(f"[researcher] Collected {len(snapshots)} compact stock snapshots")
         return {
             "deep_snapshots": snapshots,
+            "all_snapshots": _merge_by_ticker(state.get("all_snapshots") or [], snapshots),
             "fired_radar_triggers": fired_radar,
             "page_loads_used": pages_used,
             "executed_sources": sources,
@@ -1600,6 +1692,9 @@ def build_graph(
                         for k in ("ltp", "rsi_14", "ret_1w_pct", "ret_1m_pct", "pct_vs_dma50", "pct_vs_dma200", "vol_ratio_20d", "volume_partial", "rs_1m_pct")
                         if ut.get(k) is not None
                     }
+                    # Top-level rs_vs_nifty_1m is stored outside upstox_tech in researcher_node
+                    if "rs_1m_pct" not in compact_tech and snap.get("rs_vs_nifty_1m") is not None:
+                        compact_tech["rs_1m_pct"] = snap.get("rs_vs_nifty_1m")
                     finalist_bundles[tk] = {
                         "eval": {
                             "conviction_score": e.get("conviction_score"),
@@ -1615,6 +1710,7 @@ def build_graph(
                             for k in ("promoter_pct", "promoter_pledge_pct", "fii_qoq_change", "mf_qoq_change")
                             if sh.get(k) is not None
                         },
+                        "ownership_trend": str(snap.get("ownership_trend") or ""),
                         "upstox_tech": compact_tech,
                         "news_reaction": snap.get("news_reaction") or {},
                         "red_flags": b.get("red_flags", []),
@@ -1894,55 +1990,7 @@ def main() -> int:
 
         def _persist_journal(decision: str) -> None:
             try:
-                journal = ResearchJournal()
-                cands_map = {
-                    str(r.get("ticker", "")).strip().upper(): r
-                    for r in state_vals.get("filtered_candidates", [])
-                }
-                snaps_map = {
-                    str(s.get("ticker", "")).strip().upper(): s
-                    for s in state_vals.get("deep_snapshots", [])
-                }
-                regime_stance = (state_vals.get("market_regime") or {}).get("stance", "NEUTRAL")
-                entries = []
-                for e in state_vals.get("evaluations", []):
-                    t = str(e.get("ticker", "")).upper()
-                    row = cands_map.get(t, {})
-                    snap = snaps_map.get(t, {})
-                    ltp = (
-                        row.get("LTP")
-                        or row.get("Current Price")
-                        or row.get("Last Price")
-                        or row.get("Close")
-                        or row.get("CMP")
-                        or snap.get("ltp")
-                        or (snap.get("upstox_tech") or {}).get("ltp")
-                        or (snap.get("upstox") or {}).get("latest_close")
-                    )
-                    entries.append(
-                        {
-                            "ticker": t,
-                            "stock_name": e.get("stock_name", ""),
-                            "sector": row.get("Sector", ""),
-                            "is_bfsi": e.get("is_bfsi", False),
-                            "track": e.get("track", "long_term"),
-                            "regime": regime_stance,
-                            "ltp_at_call": ltp,
-                            "quality_grade": e.get("quality_grade", ""),
-                            "entry_timing": e.get("entry_timing", ""),
-                            "conviction_score": e.get("conviction_score"),
-                            "action": e.get("recommended_action", "NO_ACTION"),
-                            "thesis": e.get("one_line_verdict", ""),
-                            "biggest_risk": e.get("biggest_risk", ""),
-                            "revisit_trigger": e.get("revisit_trigger", ""),
-                            "trigger_rule_json": json.dumps(e["trigger_rule"]) if isinstance(e.get("trigger_rule"), dict) else "",
-                            "critic_verdict": e.get("critic_verdict", ""),
-                            "critic_is_value_trap": e.get("critic_is_value_trap", False),
-                            "user_decision": decision,
-                        }
-                    )
-                if entries:
-                    journal.log_entries(thread_id, entries)
+                persist_journal_from_state(thread_id, state_vals, decision)
             except Exception as exc:
                 print(f"[journal] warning: failed to persist entries: {exc}")
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import logging
 import os
 import re
 from datetime import date, datetime, timedelta, timezone
@@ -77,8 +78,8 @@ def load_nse_instrument_map(
                 data = json.loads(path.read_text(encoding="utf-8"))
                 if isinstance(data, dict) and data:
                     return {str(k).upper(): str(v) for k, v in data.items()}
-        except Exception:
-            pass
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Failed to read cached Upstox NSE map %s: %s", path, exc)
 
     getter = http_get or requests.get
     try:
@@ -105,8 +106,8 @@ def load_nse_instrument_map(
                 data = json.loads(path.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
                     return {str(k).upper(): str(v) for k, v in data.items()}
-            except Exception:
-                pass
+            except Exception as exc2:
+                logging.getLogger(__name__).warning("Failed to read stale Upstox NSE map fallback %s: %s", path, exc2)
         return {}
 
 

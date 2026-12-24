@@ -48,7 +48,6 @@ if errorlevel 1 (
         echo [ERROR] pip install failed. Check your internet connection or Python env.
         goto :done_err
     )
-    python -m pip install fastapi uvicorn >nul 2>&1
     python -m playwright install chromium
 ) else (
     echo       Core packages OK.

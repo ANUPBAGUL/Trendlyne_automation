@@ -116,28 +116,25 @@ class ResearchJournal:
             return int(cur.rowcount)
 
     def get_open_radar_triggers(self, limit: int = 10) -> list[dict[str, Any]]:
-        """Return latest TRACK_WAIT_FOR_ENTRY / VERIFY_GAP entries with revisit triggers."""
+        """Return tickers whose LATEST journal verdict is TRACK_WAIT_FOR_ENTRY / VERIFY_GAP with a trigger."""
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT ticker, stock_name, track, action, revisit_trigger, run_date
-                FROM journal_entries
-                WHERE action IN ('TRACK_WAIT_FOR_ENTRY', 'VERIFY_GAP')
-                  AND revisit_trigger != ''
-                ORDER BY id DESC
+                SELECT j.ticker, j.stock_name, j.track, j.action, j.revisit_trigger, j.run_date
+                FROM journal_entries j
+                INNER JOIN (
+                    SELECT UPPER(ticker) AS ut, MAX(id) AS max_id
+                    FROM journal_entries
+                    GROUP BY UPPER(ticker)
+                ) latest ON j.id = latest.max_id
+                WHERE j.action IN ('TRACK_WAIT_FOR_ENTRY', 'VERIFY_GAP')
+                  AND TRIM(COALESCE(j.revisit_trigger, '')) != ''
+                ORDER BY j.id DESC
                 LIMIT ?
                 """,
                 (limit,),
             ).fetchall()
-        seen: set[str] = set()
-        out: list[dict[str, Any]] = []
-        for r in rows:
-            t = r["ticker"]
-            if t in seen:
-                continue
-            seen.add(t)
-            out.append(dict(r))
-        return out
+        return [dict(r) for r in rows]
 
     def list_due_reviews(
         self,

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import re
 import sqlite3
 import sys
@@ -1049,8 +1050,8 @@ def _detect_current_regime() -> str:
         cnn = (ext.get("cnn_fear_greed") or {}).get("score")
         if (cnn is not None and float(cnn) < 25.0) or (mmi is not None and float(mmi) >= 75.0):
             return "RISK_OFF"
-    except Exception:
-        pass
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Failed to detect current regime via external sentiment: %s", exc)
     return "NEUTRAL"
 
 
