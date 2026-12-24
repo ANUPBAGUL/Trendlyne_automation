@@ -71,7 +71,8 @@ def test_registry_and_memory_helpers_are_compact():
     menu = render_tool_menu()
     assert "market_pulse()" in menu
     assert "export_screener" in get_allowed_tool_names()
-    assert len(menu) < 1000  # compact 1-line menu, not bloated JSON schemas
+    # Full menu stays compact even with promoted plugins (~350 tokens max)
+    assert len(menu) < 1600
 
     examples = load_examples_snippet()
     assert "NO_ACTION" in examples
