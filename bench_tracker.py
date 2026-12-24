@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sqlite3
 import sys
 from datetime import date, datetime, timedelta
@@ -122,6 +123,49 @@ def _drop_partial_intraday(candles: list[dict[str, Any]], now_ist: datetime | No
     if upstox_data._is_partial_intraday_bar(candles[-1]["date"], now_ist=now_ist):
         return candles[:-1], True
     return candles, False
+
+
+def infer_trigger_rule_from_text(text: str) -> dict[str, Any] | None:
+    """Best-effort deterministic parser for legacy free-text revisit_trigger strings.
+
+    Normalizes Unicode hyphens (e.g. '50‑DMA'). Returns None only when blank;
+    maps non-price fundamental triggers honestly to kind='manual_fundamental'.
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    low = re.sub(r"[\u2010-\u2015]", "-", raw.lower())
+    # Fundamental / qualitative conditions -> honestly mark manual_fundamental
+    if any(k in low for k in ("earnings", "guidance", "valuation", "pe ", "pe<", "pe>", "fii", "promoter", "margin", "result")) and not re.search(r"(?:rsi|macd|dma|ma\b)", low):
+        return {"kind": "manual_fundamental", "note": raw[:120]}
+    # MACD crossover / turns positive
+    if "macd" in low:
+        return {"kind": "macd_positive"}
+    # Explicit DMA reclaim (20/50/200)
+    m_dma = re.search(r"(?:20|50|200)\s*(?:-?\s*day\s*ma|-?\s*dma)", low)
+    if m_dma:
+        num = int(re.search(r"(200|50|20)", m_dma.group(0)).group(1))
+        rule: dict[str, Any] = {"kind": "dma_reclaim", "dma": num}
+        if "volume" in low or "vol " in low:
+            rule["min_vol_ratio"] = 1.0
+        return rule
+    # RSI threshold (supports 'RSI falls below 70', 'RSI drops below 70', 'RSI rises above 35', 'RSI > 80')
+    m_rsi_below = re.search(r"rsi\s*(?:(?:falls?|drops?)\s+)?(?:below|under|<|<=)\s*(\d{1,2}(?:\.\d+)?)", low)
+    if m_rsi_below:
+        return {"kind": "rsi_below", "value": float(m_rsi_below.group(1))}
+    m_rsi_above = re.search(r"rsi\s*(?:(?:rises?|crosses?)\s+)?(?:above|over|>|>=)\s*(\d{1,2}(?:\.\d+)?)", low)
+    if m_rsi_above:
+        return {"kind": "rsi_above", "value": float(m_rsi_above.group(1))}
+    # Volume ratio multiple
+    m_vol = re.search(r"vol(?:ume)?[^\d]{0,20}(\d+(?:\.\d+)?)\s*x", low)
+    if m_vol:
+        return {"kind": "vol_ratio_above", "value": float(m_vol.group(1))}
+    # Explicit price breakout above level (avoid '52-week high' / '52W high' / '1x')
+    if "52-week" not in low and "52w" not in low:
+        m_px_above = re.search(r"(?:above|break(?:out)?\s+above|sustain\s+above|>|>=)\s*₹?\s*(\d[\d,]*(?:\.\d+)?)\b(?!\s*(?:x|%))", low)
+        if m_px_above:
+            return {"kind": "price_above", "value": float(m_px_above.group(1).replace(",", ""))}
+    return {"kind": "manual_fundamental", "note": raw[:120]}
 
 
 def _detect_corp_action_jump(candles: list[dict[str, Any]], lookback: int = 5) -> float | None:
@@ -674,6 +718,29 @@ class BenchTracker:
             conn.commit()
         return {"enrolled": enrolled, "refreshed": refreshed, "skipped_cap": skipped_cap}
 
+    def backfill_trigger_rules(self) -> dict[str, Any]:
+        """Populate trigger_rule_json on legacy rows where it is blank (deterministic, 0 LLM tokens)."""
+        updated = 0
+        by_kind: dict[str, int] = {}
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT ticker, revisit_trigger FROM tracked_positions WHERE COALESCE(trigger_rule_json, '') = '' AND revisit_trigger != ''"
+            ).fetchall()
+            for r in rows:
+                rule = infer_trigger_rule_from_text(r["revisit_trigger"])
+                if not rule:
+                    continue
+                conn.execute(
+                    "UPDATE tracked_positions SET trigger_rule_json = ?, updated_at = ? WHERE ticker = ?",
+                    (json.dumps(rule), now_iso, r["ticker"]),
+                )
+                k = str(rule.get("kind") or "unknown")
+                by_kind[k] = by_kind.get(k, 0) + 1
+                updated += 1
+            conn.commit()
+        return {"updated": updated, "by_kind": by_kind}
+
     def list_positions(self, *, state: str | None = None, include_archived: bool = False) -> list[dict[str, Any]]:
         with self._connect() as conn:
             if state and state.upper() in _BENCH_STATES:
@@ -965,6 +1032,7 @@ def _detect_current_regime() -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Persistent Stock Lifecycle Tracker (0 LLM tokens)")
     parser.add_argument("--sync", action="store_true", help="Auto-enroll A/B vetted picks from journal.db")
+    parser.add_argument("--backfill-rules", action="store_true", help="Infer structured trigger_rule JSON on legacy blank rows")
     parser.add_argument("--check", action="store_true", help="Evaluate active bench against completed EOD candles")
     parser.add_argument("--telegram", action="store_true", help="Send Telegram alert on real state transitions")
     parser.add_argument("--list", action="store_true", help="List tracked positions")
@@ -978,6 +1046,8 @@ def main(argv: list[str] | None = None) -> int:
     bt = BenchTracker()
     if args.sync:
         print("[bench] sync:", json.dumps(bt.sync_from_journal()))
+    if args.backfill_rules:
+        print("[bench] backfill_rules:", json.dumps(bt.backfill_trigger_rules()))
     if args.buy:
         print("[bench] buy:", json.dumps(bt.apply_user_action(args.buy, "buy", price=args.price, note=args.note)))
     if args.sell:

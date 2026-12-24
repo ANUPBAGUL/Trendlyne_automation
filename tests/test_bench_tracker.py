@@ -215,3 +215,22 @@ def test_structured_trigger_rules_evaluated_on_upstox_technicals():
     assert bench_tracker.evaluate_trigger_rule({"kind": "rs_1m_positive"}, tech)["fired"] is True
     man = bench_tracker.evaluate_trigger_rule({"kind": "manual_fundamental", "note": "PE < 20"}, tech)
     assert man["status"] == "manual" and man["fired"] is False
+
+
+def test_infer_trigger_rule_from_legacy_text():
+    assert bench_tracker.infer_trigger_rule_from_text("Breakout above 50 DMA (approx 538) with increased volume.") == {
+        "kind": "dma_reclaim",
+        "dma": 50,
+        "min_vol_ratio": 1.0,
+    }
+    assert bench_tracker.infer_trigger_rule_from_text("Price holds above 50\u2011day MA (~87) with RSI >30") == {
+        "kind": "dma_reclaim",
+        "dma": 50,
+    }
+    assert bench_tracker.infer_trigger_rule_from_text("RSI falls below 70") == {"kind": "rsi_below", "value": 70.0}
+    assert bench_tracker.infer_trigger_rule_from_text("Volume rises above 1x avg or earnings beat")["kind"] == "manual_fundamental"
+    assert bench_tracker.infer_trigger_rule_from_text("Volume >1x avg or RSI >80") == {"kind": "rsi_above", "value": 80.0}
+    assert bench_tracker.infer_trigger_rule_from_text("Price closes above 52\u2011week high or MACD bullish crossover") == {"kind": "macd_positive"}
+    assert bench_tracker.infer_trigger_rule_from_text("Sustain above 225 level on higher volumes.") == {"kind": "price_above", "value": 225.0}
+    assert bench_tracker.infer_trigger_rule_from_text("Price breaks above 52W high")["kind"] == "manual_fundamental"
+    assert bench_tracker.infer_trigger_rule_from_text("Quarterly earnings beat")["kind"] == "manual_fundamental"
