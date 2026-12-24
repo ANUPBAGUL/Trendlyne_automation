@@ -587,6 +587,9 @@ def _cap_snapshot_dict(snapshot: dict[str, Any], max_chars: int) -> dict[str, An
     return snapshot
 
 
+_SECTOR_LINE_RE = re.compile(r"^sector\s*:\s*(.+)$", re.I)
+_INDUSTRY_LINE_RE = re.compile(r"^industry\s*:\s*(.+)$", re.I)
+
 _TRIGGER_HEADER_NOISE_RE = re.compile(
     r"(?:%\s*$|qtr\s+yoy|growth\s+qtr|margin\s+qtr|is\s+less\s+than|is\s+greater\s+than|"
     r"history\s+and\s+yield|\d+\s+quarter\s+history|including\s+actual\s+and\s+adjusted|"
@@ -646,6 +649,20 @@ def extract_snapshot_from_text(ticker: str, url: str, body_text: str) -> dict[st
         if len(l) >= 22 and not _TRIGGER_HEADER_NOISE_RE.search(l)
     ][:3]
 
+    sector = ""
+    industry = ""
+    for ln in lines:
+        if not sector:
+            m_sec = _SECTOR_LINE_RE.match(ln)
+            if m_sec and len(m_sec.group(1).strip()) <= 80:
+                sector = m_sec.group(1).strip()
+        if not industry:
+            m_ind = _INDUSTRY_LINE_RE.match(ln)
+            if m_ind and len(m_ind.group(1).strip()) <= 80:
+                industry = m_ind.group(1).strip()
+        if sector and industry:
+            break
+
     snapshot: dict[str, Any] = {
         "ticker": ticker.strip().upper(),
         "url": url,
@@ -655,7 +672,37 @@ def extract_snapshot_from_text(ticker: str, url: str, body_text: str) -> dict[st
         "ownership_summary": " | ".join(ownership_lines) or "Not detected on page text",
         "recent_triggers": trigger_lines,
     }
+    if sector:
+        snapshot["sector"] = sector
+    if industry:
+        snapshot["industry"] = industry
     return _cap_snapshot_dict(snapshot, max_chars=max_chars)
+
+
+def _read_sector_industry(page: Page) -> dict[str, str]:
+    """Read Sector / Industry link labels directly from a Trendlyne equity page DOM."""
+    try:
+        js = r"""
+        () => {
+            const clean = (s, prefix) => (s || "").replace(/\s+/g, " ").trim().replace(prefix, "").trim();
+            const out = {};
+            const secEl = document.querySelector('a[href*="/equity/sector/"]');
+            if (secEl) {
+                const v = clean(secEl.textContent, /^sector\s*:\s*/i);
+                if (v && v.length <= 80) out.sector = v;
+            }
+            const indEl = document.querySelector('a[href*="/equity/industry/"]');
+            if (indEl) {
+                const v = clean(indEl.textContent, /^industry\s*:\s*/i);
+                if (v && v.length <= 80) out.industry = v;
+            }
+            return out;
+        }
+        """
+        res = page.evaluate(js) or {}
+        return {k: str(v).strip() for k, v in res.items() if isinstance(v, str) and v.strip()}
+    except Exception:
+        return {}
 
 
 def _read_dvm_card_scores(page: Page) -> str:
@@ -713,9 +760,20 @@ def _capture_snapshot_on_page(page: Page, ticker: str, stock_name: str | None = 
     resolved_url = navigate_to_stock_by_ticker(page, clean_ticker, stock_name=stock_name)
     body_text = page.inner_text("body") or ""
     snap = extract_snapshot_from_text(clean_ticker, resolved_url, body_text)
+    updated = False
     dvm_cards = _read_dvm_card_scores(page)
     if dvm_cards:
         snap["dvm_summary"] = f"{dvm_cards} || {snap['dvm_summary']}"
+        updated = True
+    if not snap.get("sector") or not snap.get("industry"):
+        sec_ind = _read_sector_industry(page)
+        if sec_ind.get("sector") and not snap.get("sector"):
+            snap["sector"] = sec_ind["sector"]
+            updated = True
+        if sec_ind.get("industry") and not snap.get("industry"):
+            snap["industry"] = sec_ind["industry"]
+            updated = True
+    if updated:
         snap = _cap_snapshot_dict(snap, max_chars=int(config.LIMITS["max_snapshot_chars"]))
     return snap
 

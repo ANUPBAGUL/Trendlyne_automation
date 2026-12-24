@@ -67,6 +67,51 @@ def test_sector_headwind_flag_fires_for_lagging_sector_below_50dma():
     assert "SECTOR_HEADWIND" not in pharma_flags
 
 
+def test_sector_fallback_from_snapshot_and_journal_persistence(tmp_path):
+    import tools
+    from tl_tools.core.journal import ResearchJournal
+
+    body = (
+        "SECTOR : METALS & MINING\n"
+        "INDUSTRY : NON-FERROUS METALS\n"
+        "HINDUSTAN ZINC LTD.\n"
+        "Durability Score 82/100\n"
+        "Day RSI: 46.7\n"
+    )
+    snap = tools.extract_snapshot_from_text("HINDZINC", "https://trendlyne.com/equity/561/HINDZINC/hindustan-zinc-ltd/", body)
+    assert snap["sector"] == "METALS & MINING"
+    assert snap["industry"] == "NON-FERROUS METALS"
+
+    sec_rot = [
+        {"sector": "PHARMA", "ret_1m_pct": 11.9, "pct_vs_dma50": 11.1},
+        {"sector": "AUTO", "ret_1m_pct": 2.0, "pct_vs_dma50": 3.0},
+        {"sector": "IT", "ret_1m_pct": 1.0, "pct_vs_dma50": 1.0},
+        {"sector": "METAL", "ret_1m_pct": -3.3, "pct_vs_dma50": -4.7},
+    ]
+    # CSV row lacks Sector/Industry completely — snapshot fallback must trigger SECTOR_HEADWIND
+    flags = {f["code"] for f in check_red_flags({"metrics": {}, "snapshot": snap, "sector_rotation": sec_rot})}
+    assert "SECTOR_HEADWIND" in flags
+
+    j = ResearchJournal(tmp_path / "journal.db")
+    count = graph.persist_journal_from_state(
+        "sec_fallback_test",
+        {
+            "evaluations": [{"ticker": "HINDZINC", "stock_name": "Hindustan Zinc", "conviction_score": 7, "recommended_action": "ALERT_ONLY", "one_line_verdict": "Hold"}],
+            "all_candidates": [{"ticker": "HINDZINC", "LTP": 532.95}],
+            "all_snapshots": [snap],
+            "market_regime": {"stance": "RISK_OFF"},
+        },
+        "pending",
+        journal_store=j,
+    )
+    assert count == 1
+    import sqlite3
+
+    with sqlite3.connect(tmp_path / "journal.db") as conn:
+        row = conn.execute("SELECT sector FROM journal_entries WHERE thread_id='sec_fallback_test'").fetchone()
+    assert row is not None and row[0] == "METALS & MINING"
+
+
 def test_market_context_brief_reaches_commander_analyst_and_critic():
     pulse = {
         "indices": {"NIFTY50": "-0.96%"},

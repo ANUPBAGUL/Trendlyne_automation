@@ -291,7 +291,9 @@ def persist_journal_from_state(
             {
                 "ticker": t,
                 "stock_name": e.get("stock_name", ""),
-                "sector": row.get("Sector", ""),
+                "sector": str(
+                    row.get("Sector") or row.get("Sector Name") or snap.get("sector") or ""
+                ).strip(),
                 "is_bfsi": e.get("is_bfsi", False),
                 "track": e.get("track", "long_term"),
                 "regime": regime_stance,
@@ -1604,9 +1606,14 @@ def build_graph(
                 continue
             valid_names[t] = str(row.get("stock_name") or row.get("Stock") or "").strip()
             snap_d = snap_by_ticker.get(t, {})
+            metrics_d = dict(row)
+            if not (metrics_d.get("Sector") or metrics_d.get("Sector Name")) and snap_d.get("sector"):
+                metrics_d["Sector"] = snap_d["sector"]
+            if not (metrics_d.get("Industry") or metrics_d.get("Industry Name")) and snap_d.get("industry"):
+                metrics_d["Industry"] = snap_d["industry"]
             bundle = {
                 "ticker": t,
-                "metrics": row,
+                "metrics": metrics_d,
                 "snapshot": snap_d,
                 "financials": snap_d.get("financials_yoy") or {},
                 "sector_rotation": sec_rot_ctx,

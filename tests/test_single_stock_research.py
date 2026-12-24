@@ -47,6 +47,10 @@ def test_single_stock_research_deterministic_and_marks_bench_audited(tmp_path: P
     )
     assert res["status"] == "ok"
     assert res["mode"] == "deterministic_only"
+    assert "stock_section" in res["sources"]
+    assert "financials" in res["sources"]
+    assert "shareholding" in res["sources"]
+    assert "buy_sell_zone" not in res["sources"]
     assert res["upstox_tech"]["ltp"] is not None
     # Nested stock_section metrics flattened properly -> triggers REVENUE_PROFIT_DIVERGENCE & clean markdown!
     assert "REVENUE_PROFIT_DIVERGENCE" in {f["code"] for f in res["red_flags"]}

@@ -68,7 +68,11 @@ def is_cyclical_company(metrics: dict[str, Any] | None, snapshot: dict[str, Any]
         str(x)
         for x in (
             m.get("Sector", ""),
+            m.get("Sector Name", ""),
             m.get("Industry", ""),
+            m.get("Industry Name", ""),
+            s.get("sector", ""),
+            s.get("industry", ""),
             m.get("stock_name", ""),
             m.get("Stock", ""),
             s.get("url", ""),
@@ -98,7 +102,11 @@ def is_bfsi_company(metrics: dict[str, Any] | None, snapshot: dict[str, Any] | N
         str(x)
         for x in (
             m.get("Sector", ""),
+            m.get("Sector Name", ""),
             m.get("Industry", ""),
+            m.get("Industry Name", ""),
+            s.get("sector", ""),
+            s.get("industry", ""),
             m.get("stock_name", ""),
             m.get("Stock", ""),
             s.get("url", ""),
@@ -826,7 +834,18 @@ def check_red_flags(bundle: dict[str, Any]) -> list[dict[str, str]]:
 
     # Sector headwind guard: warns when stock belongs to a lagging sector below its 50 DMA
     sec_rot = bundle.get("sector_rotation") or []
-    sec_txt = f"{metrics.get('Sector', '')} {metrics.get('Industry', '')}".lower().strip()
+    sec_txt = " ".join(
+        str(x)
+        for x in (
+            metrics.get("Sector", ""),
+            metrics.get("Sector Name", ""),
+            metrics.get("Industry", ""),
+            metrics.get("Industry Name", ""),
+            snapshot.get("sector", ""),
+            snapshot.get("industry", ""),
+        )
+        if x
+    ).lower().strip()
     if sec_rot and sec_txt and len(sec_rot) >= 3:
         bottom_3 = sec_rot[-3:]
         for s_item in bottom_3:

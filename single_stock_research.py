@@ -198,6 +198,12 @@ def research_single_stock(
                 warnings.append(f"Section {sec_name} skipped ({type(exc).__name__})")
         if financials or shareholding or buy_sell_zone:
             sources.append("stock_section")
+        if financials:
+            sources.append("financials")
+        if shareholding:
+            sources.append("shareholding")
+        if buy_sell_zone:
+            sources.append("buy_sell_zone")
 
     # 4. Read-only Upstox V3 daily candles vs NIFTY 50
     upstox_tech: dict[str, Any] = {}
