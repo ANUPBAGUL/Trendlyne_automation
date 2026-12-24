@@ -83,15 +83,40 @@ def _format_single_report_md(result: dict[str, Any]) -> str:
             f"RSI `{ut.get('rsi_14')}` | MACD `{ut.get('macd')}` | Vol20d `{ut.get('vol_ratio_20d')}x` | "
             f"RS1M `{ut.get('rs_vs_nifty_1m')}%`"
         )
+    fin_m = (fin.get("metrics") or {}) if isinstance(fin.get("metrics"), dict) else fin
+    sh_pct = (sh.get("latest_pct") or {}) if isinstance(sh.get("latest_pct"), dict) else sh
     if fin:
-        lines.append(
-            f"- **Quarterly Financials**: Rev YoY `{fin.get('revenue_yoy_pct')}%` | "
-            f"PAT YoY `{fin.get('pat_yoy_pct')}%` | Status `{fin.get('status', '')}`"
-        )
+        r_yoy = fin_m.get("revenue_yoy_pct")
+        p_yoy = fin_m.get("pat_yoy_pct")
+        ar_yoy = fin_m.get("annual_revenue_yoy_pct")
+        ap_yoy = fin_m.get("annual_pat_yoy_pct")
+        bits = [
+            f"Qtr Rev YoY `{r_yoy}%`" if r_yoy is not None else "Qtr Rev YoY `n/a`",
+            f"Qtr PAT YoY `{p_yoy}%`" if p_yoy is not None else "Qtr PAT YoY `n/a`",
+        ]
+        if ar_yoy is not None or ap_yoy is not None:
+            bits.append(f"Ann Rev `{ar_yoy}%` / Ann PAT `{ap_yoy}%`")
+        lines.append(f"- **Financials**: {' | '.join(bits)}")
     if sh:
+        prom = sh_pct.get("promoter") if sh_pct.get("promoter") is not None else sh.get("promoter_pct")
+        fii = sh_pct.get("fii") if sh_pct.get("fii") is not None else sh.get("fii_pct")
+        pub = sh_pct.get("public")
+        sh_bits = []
+        if prom is not None:
+            sh_bits.append(f"Promoter `{prom}%`")
+        if fii is not None:
+            sh_bits.append(f"FII `{fii}%`")
+        if pub is not None:
+            sh_bits.append(f"Public `{pub}%`")
+        if sh_bits:
+            lines.append(f"- **Shareholding**: {' | '.join(sh_bits)}")
+        for chg in (sh.get("changes") or [])[:2]:
+            lines.append(f"  - {chg}")
+    bsz = result.get("buy_sell_zone") or {}
+    if bsz and bsz.get("current_pe") is not None:
         lines.append(
-            f"- **Shareholding**: Promoter `{sh.get('promoter_pct')}%` (Pledge `{sh.get('promoter_pledge_pct')}%`) | "
-            f"FII QoQ `{sh.get('fii_qoq_change')}%` | MF QoQ `{sh.get('mf_qoq_change')}%`"
+            f"- **Buy/Sell Zone**: PE `{bsz.get('current_pe')}` vs 5Y avg `{bsz.get('avg_5y_pe')}` "
+            f"(fwd `{bsz.get('forward_pe')}`, `{bsz.get('pe_vs_5y_avg_pct')}%`) — {bsz.get('verdict', '')}"
         )
     if flags:
         lines.extend(["", "## Deterministic Red Flags & Guards"])
@@ -218,12 +243,24 @@ def research_single_stock(
             catalyst_polarity="none",
             filings_risk=bool(snapshot.get("red_flag_filings")),
         )
+    # Flatten nested stock_section['metrics'] & ['latest_pct'] so check_red_flags sees real YoY/pledge values!
+    fin_flat = dict(financials)
+    if isinstance(financials.get("metrics"), dict):
+        fin_flat.update(financials["metrics"])
+    sh_flat = dict(shareholding)
+    if isinstance(shareholding.get("latest_pct"), dict):
+        lp = shareholding["latest_pct"]
+        if lp.get("promoter") is not None:
+            sh_flat.setdefault("promoter_pct", lp["promoter"])
+        if lp.get("fii") is not None:
+            sh_flat.setdefault("fii_pct", lp["fii"])
+
     bundle = {
         "ticker": sym,
         "metrics": metrics,
         "snapshot": snapshot,
-        "financials": financials,
-        "shareholding": shareholding,
+        "financials": fin_flat,
+        "shareholding": sh_flat,
         "buy_sell_zone": buy_sell_zone,
         "filings": filings,
     }
@@ -254,11 +291,14 @@ def research_single_stock(
                 }
             }
             hz_guidance = str(hz_profile.get("analyst_guidance") or "")
+            valid_tags_txt = ", ".join(f"[{s}]" for s in sorted(set(sources) - {"red_flags", "announcements"}))
             sys_msg = SystemMessage(
                 content=(
                     f"You are an honest Indian equity Analyst doing a single-stock deep research check for '{sym}'. "
                     f"{hz_guidance} "
-                    "Cite exact numbers and [source] tags only from the provided data. "
+                    f"Cite exact numbers using ONLY these real tags: {valid_tags_txt} (never write literal '[source]'). "
+                    "ALL Indian CSV/financial currency values are in Rs Crore (Cr) — NEVER convert or label values as T/Trillion or B/Billion! "
+                    "Keep QoQ vs YoY strictly accurate (never swap YoY and QoQ). "
                     "Do NOT force a buy; use NO_ACTION / ALERT_ONLY / TRACK_WAIT_FOR_ENTRY / VERIFY_GAP honestly. "
                     "Set trigger_rule (kind=price_above|price_below|dma_reclaim|rsi_above|rsi_below|"
                     "macd_positive|vol_ratio_above|rs_1m_positive|manual_fundamental) matching revisit_trigger."
@@ -285,7 +325,8 @@ def research_single_stock(
                 c_sys = SystemMessage(
                     content=(
                         "You are an independent Red-Team Critic reviewing grounded Indian equity evidence. "
-                        "Inspect metrics, financials, shareholding, upstox_tech, and red_flags. "
+                        "Inspect metrics, financials (NOTE: YoY vs QoQ labels strictly), shareholding, upstox_tech, and red_flags. "
+                        "All currency values are in Rs Crore (Cr), never Trillion/Billion. "
                         "Return CONFIRM if evidence is genuinely clean, DOWNGRADE_TO_WAIT for specific timing/data caution, "
                         "or REJECT for a specific thesis-breaking flaw."
                     )

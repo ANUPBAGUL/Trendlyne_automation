@@ -35,7 +35,11 @@ def test_single_stock_research_deterministic_and_marks_bench_audited(tmp_path: P
         horizon="long_term",
         use_llm=False,
         snapshot_fn=lambda t: {"ticker": t, "url": "https://trendlyne.com/equity/1/TESTCO/testco/", "stock_name": "Test Co"},
-        section_fn=lambda u, sec: {"revenue_yoy_pct": 18.0, "pat_yoy_pct": 22.0} if sec == "financials" else {},
+        section_fn=lambda u, sec: (
+            {"metrics": {"revenue_yoy_pct": -18.0, "pat_yoy_pct": 22.0}}
+            if sec == "financials"
+            else ({"latest_pct": {"promoter": 52.0, "fii": 18.0}} if sec == "shareholding" else {})
+        ),
         filings_fn=lambda t: {"announcements": [], "risk_alerts": []},
         upstox_fn=lambda k: (_fake_candles(), "ok"),
         journal_db=j_db,
@@ -44,10 +48,37 @@ def test_single_stock_research_deterministic_and_marks_bench_audited(tmp_path: P
     assert res["status"] == "ok"
     assert res["mode"] == "deterministic_only"
     assert res["upstox_tech"]["ltp"] is not None
+    # Nested stock_section metrics flattened properly -> triggers REVENUE_PROFIT_DIVERGENCE & clean markdown!
+    assert "REVENUE_PROFIT_DIVERGENCE" in {f["code"] for f in res["red_flags"]}
+    assert "Qtr Rev YoY `-18.0%`" in res["markdown"]
+    assert "Promoter `52.0%`" in res["markdown"]
+    assert "None%" not in res["markdown"]
     assert Path(res["report_path"]).is_file()
     # Bench row updated with fresh audit date (clears stale fundamentals!)
     pos = {p["ticker"]: p for p in bt.list_positions()}["TESTCO"]
     assert pos["last_fundamental_audit_date"] == date.today().isoformat()
+
+
+def test_verifier_catches_trillion_unit_hallucination():
+    from tl_tools.core.verifier import verify_evaluation
+
+    ev = {
+        "ticker": "PETRONET",
+        "conviction_score": 8,
+        "recommended_action": "PRIORITY_WATCHLIST",
+        "bull_points": ["Operating cash flow avg ₹4.5T [screener]"],
+        "bear_risks": [],
+        "one_line_verdict": "Strong OCF",
+    }
+    bundle = {
+        "metrics": {"Cash from Operating Act Ann": 4750.0, "ROE Annual %": 4.5},
+        "snapshot": {"url": "https://trendlyne.com/equity/1025/PETRONET/petronet-lng-ltd/"},
+        "red_flags": [],
+    }
+    updated, ver = verify_evaluation(ev, bundle, {"screener", "snapshot"})
+    assert ver["passed"] is False
+    assert any("non-Cr" in c for c in ver["contradictions"])
+    assert updated["recommended_action"] != "PRIORITY_WATCHLIST"
 
 
 def test_single_stock_research_invalid_ticker_raises():
