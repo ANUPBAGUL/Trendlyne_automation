@@ -91,3 +91,30 @@ def test_single_stock_research_invalid_ticker_raises():
     except ValueError:
         return
     raise AssertionError("Expected ValueError for empty sanitized ticker")
+
+
+def test_single_stock_research_guard_parity_and_deterministic_sizing(tmp_path: Path):
+    res = single_stock_research.research_single_stock(
+        "METALCO",
+        horizon="long_term",
+        use_llm=False,
+        save_report=False,
+        persist_journal=False,
+        snapshot_fn=lambda t: {"ticker": t, "url": "https://trendlyne.com/equity/5/METALCO/m/", "sector": "METALS & MINING"},
+        section_fn=lambda _u, _sec: {},
+        filings_fn=lambda _t: {"announcements": [], "risk_alerts": []},
+        upstox_fn=lambda _k: (_fake_candles(), "ok"),
+        surveillance_fn=lambda _t: {"term": "Short Term ASM", "stage": "Stage I", "entry_date": "20 Dec 2026"},
+        upcoming_events_fn=lambda _t: [{"date": "2026-12-27", "days_away": 3, "purpose": "Financial Results", "is_binary": True}],
+        sector_rotation_fn=lambda: [
+            {"sector": "PHARMA", "ret_1m_pct": 10.0, "pct_vs_dma50": 8.0},
+            {"sector": "IT", "ret_1m_pct": 2.0, "pct_vs_dma50": 1.0},
+            {"sector": "METAL", "ret_1m_pct": -3.5, "pct_vs_dma50": -4.0},
+        ],
+        regime={"stance": "RISK_OFF"},
+        journal_db=tmp_path / "j.db",
+    )
+    codes = {f["code"] for f in res["red_flags"]}
+    assert {"ASM_GSM_SURVEILLANCE", "BINARY_EVENT_NEAR", "SECTOR_HEADWIND"}.issubset(codes)
+    assert res["sizing"]["size_tier_cap"] == "STARTER"
+    assert "Deterministic Sizing" in res["markdown"]

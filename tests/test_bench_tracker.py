@@ -268,3 +268,15 @@ def test_run_check_isolates_per_ticker_errors_and_continues(tmp_path: Path):
     by_tk = {p["ticker"]: p for p in bt.list_positions()}
     assert by_tk["BADCO"]["data_status"] == "ERROR_RUNTIMEERROR"
     assert by_tk["GOODCO"]["data_status"] == "OK"
+
+
+def test_load_bse_isin_map_parses_numeric_codes(tmp_path: Path):
+    csv_file = tmp_path / "under_valued_20261224.csv"
+    csv_file.write_text(
+        "Stock,NSE Code,BSE Code,ISIN\n"
+        "Haldyn Glass,,515147.0,INE506D01020\n"
+        "Ovobel Foods,,530741,INE812S01012\n",
+        encoding="utf-8",
+    )
+    m = bench_tracker._load_bse_isin_map(tmp_path)
+    assert m == {"515147": "INE506D01020", "530741": "INE812S01012"}

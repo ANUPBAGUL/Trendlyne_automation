@@ -315,6 +315,49 @@ def test_explicit_swing_horizon_ignores_compounder_prose_and_starter_clamps_weig
         mp_out = mp_mod.get_market_pulse(cache=cache)
         assert mp_out["india_vix"] == 15.0
         assert mp_out["india_vix_source"] == "upstox"
-        assert cache.get(mp_mod.CACHE_KEY)["india_vix"] == 15.0
+        assert mp_out["cache_hit"] is True
+        raw_cached = cache.get(mp_mod.CACHE_KEY)
+        assert raw_cached["india_vix"] == 15.0
+        assert "cache_hit" not in raw_cached
+        assert 0 < cache.remaining_ttl(mp_mod.CACHE_KEY) <= 600
     finally:
         upstox_data.fetch_daily_candles = orig_fetch
+
+
+def test_analyst_prompt_excludes_unsnapshotted_noise_rows():
+    seen_prompt = ""
+
+    class FakeAna:
+        def invoke(self, msgs):
+            nonlocal seen_prompt
+            seen_prompt = msgs[1].content
+            return graph.AnalystBatch(
+                evaluations=[
+                    graph.StockEvaluation(
+                        ticker="SNAPOK",
+                        conviction_score=7,
+                        bull_points=["Durability 80 [screener]"],
+                        bear_risks=[],
+                        recommended_action="TRACK_WAIT_FOR_ENTRY",
+                        one_line_verdict="Wait for setup",
+                    )
+                ]
+            )
+
+    class FakeCmd:
+        def invoke(self, _msgs):
+            return graph.CommanderDecision(selected_screener="quality_growth", rank_preset="quality", filter_overrides={}, reasoning="ok")
+
+    app = graph.build_graph(
+        screener_fn=lambda *_a, **_kw: [
+            {"ticker": "SNAPOK", "Durability Score": 80, "Valuation Score": 60},
+            {"ticker": "NOISECO", "Durability Score": 70, "Valuation Score": 55},
+        ],
+        snapshot_fn=lambda t: {"ticker": t, "url": f"https://trendlyne.com/equity/1/{t}/s/"} if t == "SNAPOK" else {},
+        market_pulse_fn=lambda: {"status": "ok", "indices": {"NIFTY50": "+0.2%"}, "india_vix": 12.5},
+        commander_chain=FakeCmd(),
+        analyst_chain=FakeAna(),
+    )
+    app.invoke({"user_goal": "Test trim", "attempt": 1, "active_filters": {}}, config={"configurable": {"thread_id": "trim_noise"}})
+    assert "SNAPOK" in seen_prompt
+    assert "NOISECO" not in seen_prompt

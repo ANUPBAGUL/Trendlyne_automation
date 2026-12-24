@@ -1760,10 +1760,18 @@ def build_graph(
                     f"{ex_block}"
                 )
             )
+            # Focus Analyst strictly on snapshotted finalists when available to avoid noise tokens
+            prompt_candidates = [
+                r for r in candidates
+                if str(r.get("ticker", "")).strip().upper() in snap_by_ticker
+            ]
+            if not prompt_candidates:
+                prompt_candidates = candidates
+            prompt_tickers = {str(r.get("ticker", "")).strip().upper() for r in prompt_candidates}
             red_flag_summary = {
                 t: [f"{f['code']}:{f['severity']}" for f in b["red_flags"]]
                 for t, b in evidence_by_ticker.items()
-                if b["red_flags"]
+                if b["red_flags"] and t in prompt_tickers
             }
             hz_key = str(state.get("horizon") or "auto")
             hz_guidance = str((getattr(config, "HORIZON_PROFILES", {}).get(hz_key) or {}).get("analyst_guidance") or "")
@@ -1779,7 +1787,7 @@ def build_graph(
                     f"{hz_line}"
                     f"Pre-computed Red Flags: {json.dumps(red_flag_summary)}\n\n"
                     "Screener Metrics:\n"
-                    f"{wrap_untrusted_data(candidates)}\n\n"
+                    f"{wrap_untrusted_data(prompt_candidates)}\n\n"
                     "Deep Snapshots:\n"
                     f"{wrap_untrusted_data(snapshots)}"
                 )

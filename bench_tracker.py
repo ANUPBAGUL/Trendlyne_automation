@@ -114,6 +114,56 @@ def _parse_date(val: str | None) -> date | None:
         return None
 
 
+def _load_bse_isin_map(exports_dir: Path | None = None, max_files: int = 40) -> dict[str, str]:
+    """Scan recent exported screener CSVs to map numeric BSE codes -> ISIN (0 network calls)."""
+    _nse, bse = _load_csv_isin_maps(exports_dir=exports_dir, max_files=max_files)
+    return bse
+
+
+def _load_csv_isin_maps(
+    exports_dir: Path | None = None,
+    max_files: int = 40,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Scan recent exported screener CSVs to build (nse_code->ISIN, bse_code->ISIN) maps."""
+    root = Path(exports_dir) if exports_dir is not None else config.EXPORTS_DIR
+    if not root.exists():
+        return {}, {}
+    import csv as _csv
+
+    nse_map: dict[str, str] = {}
+    bse_map: dict[str, str] = {}
+    files = sorted(root.glob("*.csv"), key=lambda p: p.stat().st_mtime, reverse=True)[:max_files]
+    for fp in files:
+        if fp.name.startswith("backtest_"):
+            continue
+        try:
+            with fp.open("r", encoding="utf-8-sig", errors="ignore", newline="") as fh:
+                reader = _csv.DictReader(fh)
+                if not reader.fieldnames:
+                    continue
+                cols = {c.strip(): c for c in reader.fieldnames if c}
+                n_col = cols.get("NSE Code")
+                b_col = cols.get("BSE Code")
+                i_col = cols.get("ISIN")
+                if not i_col or (not n_col and not b_col):
+                    continue
+                for row in reader:
+                    isin = str(row.get(i_col) or "").strip().upper()
+                    if not (isin.startswith("IN") and len(isin) == 12):
+                        continue
+                    if n_col:
+                        nc = str(row.get(n_col) or "").strip().upper()
+                        if nc and nc not in nse_map:
+                            nse_map[nc] = isin
+                    if b_col:
+                        bc = str(row.get(b_col) or "").split(".")[0].strip()
+                        if bc.isdigit() and bc not in bse_map:
+                            bse_map[bc] = isin
+        except Exception:
+            continue
+    return nse_map, bse_map
+
+
 def _is_bse_numeric(ticker: str) -> bool:
     return bool(ticker) and ticker.isdigit()
 
@@ -882,9 +932,14 @@ class BenchTracker:
         fetch = candle_fetcher or (lambda key: upstox_data.fetch_daily_candles(key, days=365, cache=cache))
         if resolver is not None:
             resolve = resolver
+            nse_isin_map: dict[str, str] = {}
+            bse_isin_map: dict[str, str] = {}
         else:
             nse_map = upstox_data.load_nse_instrument_map()
-            resolve = lambda tk: upstox_data.resolve_instrument_key(tk, instrument_map=nse_map)
+            nse_isin_map, bse_isin_map = _load_csv_isin_maps()
+            resolve = lambda tk: upstox_data.resolve_instrument_key(
+                tk, isin=nse_isin_map.get(tk), instrument_map=nse_map
+            )
 
         if nifty_candles is None:
             n_candles, n_status = fetch(upstox_data.NIFTY50_KEY)
@@ -908,15 +963,17 @@ class BenchTracker:
             tk = pos["ticker"]
             now_iso = datetime.now().isoformat(timespec="seconds")
             if _is_bse_numeric(tk):
-                with self._connect() as conn:
-                    conn.execute(
-                        "UPDATE tracked_positions SET data_status = 'UNSUPPORTED_BSE_ONLY', updated_at = ? WHERE ticker = ?",
-                        (now_iso, tk),
-                    )
-                    conn.commit()
-                continue
+                bse_isin = bse_isin_map.get(tk)
+                if not bse_isin:
+                    with self._connect() as conn:
+                        conn.execute(
+                            "UPDATE tracked_positions SET data_status = 'UNSUPPORTED_BSE_ONLY', updated_at = ? WHERE ticker = ?",
+                            (now_iso, tk),
+                        )
+                        conn.commit()
+                    continue
             try:
-                inst_key = resolve(tk)
+                inst_key = f"BSE_EQ|{bse_isin_map[tk]}" if (_is_bse_numeric(tk) and tk in bse_isin_map) else resolve(tk)
                 if not inst_key:
                     with self._connect() as conn:
                         conn.execute(

@@ -26,12 +26,14 @@ import bench_tracker
 import config
 import graph
 import tools
-from tl_tools.approved import nse_announcements, stock_section, upstox_data
+from tl_tools.approved import asm_gsm_guard, nse_announcements, stock_section, upcoming_events, upstox_data
 from tl_tools.core.cache import TTLCache
 from tl_tools.core.journal import ResearchJournal
 from tl_tools.core.rules import (
     check_red_flags,
     classify_quality_and_timing,
+    compute_deterministic_position_plan,
+    compute_market_regime,
     compute_news_reaction_flag,
 )
 from tl_tools.core.verifier import verify_batch
@@ -125,6 +127,15 @@ def _format_single_report_md(result: dict[str, Any]) -> str:
     else:
         lines.extend(["", "## Deterministic Red Flags & Guards", "- None fired."])
 
+    sizing = result.get("sizing") or {}
+    if sizing:
+        wt_pct = sizing.get("suggested_weight_pct")
+        wt_txt = f" ~{wt_pct:.1f}%" if isinstance(wt_pct, (int, float)) and wt_pct > 0 else ""
+        lines.append(
+            f"- **Deterministic Sizing**: `{sizing.get('size_tier', 'NONE')}`{wt_txt} "
+            f"[cap `{sizing.get('size_tier_cap', 'NONE')}`] — {sizing.get('sizing_basis', '')}"
+        )
+
     if ver:
         lines.extend(["", "## Verification Guard"])
         lines.append(
@@ -145,6 +156,10 @@ def research_single_stock(
     section_fn: Callable[..., dict[str, Any]] | None = None,
     filings_fn: Callable[..., dict[str, Any]] | None = None,
     upstox_fn: Callable[..., tuple[list[dict[str, Any]], str]] | None = None,
+    surveillance_fn: Callable[[str], dict[str, Any] | None] | None = None,
+    upcoming_events_fn: Callable[[str], list[dict[str, Any]]] | None = None,
+    sector_rotation_fn: Callable[[], list[dict[str, Any]]] | None = None,
+    regime: dict[str, Any] | None = None,
     analyst_chain=None,
     critic_chain=None,
     journal_db: Path | None = None,
@@ -242,7 +257,64 @@ def research_single_stock(
     except Exception as exc:
         warnings.append(f"Filings check failed ({type(exc).__name__})")
 
-    # 6. Deterministic zero-token rules
+    # 6. Extra cached situational-awareness parity guards (ASM/GSM, NSE events, sector rotation, bench crowding)
+    live_mode = snapshot_fn is None
+    surveillance: dict[str, Any] | None = None
+    if surveillance_fn is not None:
+        surveillance = surveillance_fn(sym)
+    elif live_mode:
+        try:
+            asm_cached = asm_gsm_guard.get_asm_gsm_list(cache=cache)
+            surveillance = asm_gsm_guard.check_ticker_surveillance(sym, asm_cached)
+            if asm_cached.get("status") == "ok":
+                sources.append("asm_gsm")
+        except Exception as exc:
+            warnings.append(f"ASM/GSM check skipped ({type(exc).__name__})")
+
+    ue_list: list[dict[str, Any]] = []
+    if upcoming_events_fn is not None:
+        ue_list = upcoming_events_fn(sym) or []
+    elif live_mode:
+        try:
+            ue_cal = upcoming_events.fetch_upcoming_event_calendar(cache=cache)
+            ue_list = upcoming_events.get_ticker_upcoming_events(sym, ue_cal, max_days=14)
+            if ue_cal.get("status") == "ok":
+                sources.append("upcoming_events")
+        except Exception as exc:
+            warnings.append(f"Upcoming events check skipped ({type(exc).__name__})")
+
+    sec_rot: list[dict[str, Any]] = []
+    if sector_rotation_fn is not None:
+        sec_rot = sector_rotation_fn() or []
+    elif live_mode:
+        try:
+            internals = upstox_data.fetch_market_internals(cache=cache)
+            sec_rot = internals.get("sector_rotation") or []
+        except Exception as exc:
+            warnings.append(f"Sector rotation skipped ({type(exc).__name__})")
+
+    active_regime = regime
+    if active_regime is None and live_mode:
+        try:
+            mp_cached = cache.get("market_pulse:latest")
+            if mp_cached:
+                active_regime = compute_market_regime(mp_cached)
+        except Exception:
+            active_regime = None
+
+    book_ctx: dict[str, Any] = {}
+    try:
+        bench_sum = bench_tracker.get_bench_exposure_summary(journal_db)
+        sec_key = str(metrics.get("Sector") or snapshot.get("sector") or "").strip().upper()
+        book_ctx = {
+            "already_tracked": sym in set(bench_sum.get("active_tickers") or []),
+            "sector": sec_key,
+            "sector_bench_count": int((bench_sum.get("sector_counts") or {}).get(sec_key, 0)) if sec_key else 0,
+        }
+    except Exception:
+        book_ctx = {}
+
+    # 7. Deterministic zero-token rules
     if upstox_tech or snapshot.get("red_flag_filings"):
         snapshot["news_reaction"] = compute_news_reaction_flag(
             upstox_tech,
@@ -269,6 +341,10 @@ def research_single_stock(
         "shareholding": sh_flat,
         "buy_sell_zone": buy_sell_zone,
         "filings": filings,
+        "surveillance": surveillance,
+        "upcoming_events": ue_list,
+        "sector_rotation": sec_rot,
+        "book_context": book_ctx,
     }
     red_flags = check_red_flags(bundle)
     classification = classify_quality_and_timing(bundle, red_flags)
@@ -292,6 +368,9 @@ def research_single_stock(
                     "buy_sell_zone": buy_sell_zone,
                     "upstox_tech": upstox_tech,
                     "filings": (filings.get("announcements") or [])[:4],
+                    "surveillance": surveillance,
+                    "upcoming_events": ue_list,
+                    "book_context": book_ctx,
                     "red_flags": red_flags,
                     "classification": classification,
                 }
@@ -338,7 +417,7 @@ def research_single_stock(
                     )
                 )
                 c_hum = HumanMessage(
-                    content=f"Evaluate:\n{graph.wrap_untrusted_data({sym: {'eval': evaluation, 'metrics': metrics, 'financials': financials, 'shareholding': shareholding, 'upstox_tech': upstox_tech, 'red_flags': red_flags}})}"
+                    content=f"Evaluate:\n{graph.wrap_untrusted_data({sym: {'eval': evaluation, 'metrics': metrics, 'financials': financials, 'shareholding': shareholding, 'upstox_tech': upstox_tech, 'surveillance': surveillance, 'upcoming_events': ue_list, 'book_context': book_ctx, 'red_flags': red_flags}})}"
                 )
                 try:
                     c_batch = graph.invoke_with_backoff(c_chain, [c_sys, c_hum])
@@ -360,6 +439,7 @@ def research_single_stock(
                 set(sources),
                 critic_by_ticker=critic_map,
                 min_conviction_for_action=int(config.LIMITS["min_conviction_for_action"]),
+                market_regime=active_regime,
             )
             if ver_evals:
                 evaluation = ver_evals[0]
@@ -383,6 +463,7 @@ def research_single_stock(
             "revisit_trigger": "",
         }
 
+    sizing = compute_deterministic_position_plan(bundle, active_regime, red_flags, eval_item=evaluation)
     now_iso = datetime.now().isoformat(timespec="seconds")
     result: dict[str, Any] = {
         "status": "ok",
@@ -395,6 +476,10 @@ def research_single_stock(
         "warnings": warnings,
         "classification": classification,
         "red_flags": red_flags,
+        "sizing": sizing,
+        "surveillance": surveillance,
+        "upcoming_events": ue_list,
+        "book_context": book_ctx,
         "upstox_tech": upstox_tech,
         "financials": financials,
         "shareholding": shareholding,

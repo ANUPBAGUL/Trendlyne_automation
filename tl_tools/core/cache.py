@@ -68,6 +68,18 @@ class TTLCache:
                 return None
         return json.loads(payload_json)
 
+    def remaining_ttl(self, key: str) -> float:
+        """Return remaining TTL in seconds for an unexpired key, else 0.0."""
+        now = float(self._clock())
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT expires_at FROM cache_entries WHERE key = ?",
+                (key,),
+            ).fetchone()
+        if row is None:
+            return 0.0
+        return max(0.0, float(row[0]) - now)
+
     def set(self, key: str, payload: Any, ttl_sec: float) -> None:
         """Store JSON-serializable payload with TTL in seconds (must be > 0)."""
         if ttl_sec <= 0:

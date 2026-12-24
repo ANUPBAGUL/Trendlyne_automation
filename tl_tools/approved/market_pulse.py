@@ -249,9 +249,12 @@ def get_market_pulse(
         cached = store.get(CACHE_KEY)
         if cached is not None:
             out = dict(cached)
-            out["cache_hit"] = True
             if _backfill_upstox_vix(out, store) and out.get("status") == "ok":
-                store.set(CACHE_KEY, out, ttl_sec=ttl_sec)
+                rem = store.remaining_ttl(CACHE_KEY)
+                if rem > 0:
+                    to_store = {k: v for k, v in out.items() if k != "cache_hit"}
+                    store.set(CACHE_KEY, to_store, ttl_sec=rem)
+            out["cache_hit"] = True
             return out
 
     with tools.open_trendlyne_page() as page:
