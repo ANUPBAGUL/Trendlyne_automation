@@ -515,7 +515,7 @@ class BenchTracker:
         self._ensure_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path))
+        conn = sqlite3.connect(str(self.db_path), timeout=15.0)
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -716,7 +716,8 @@ class BenchTracker:
                 enrolled.append(tk)
                 active_count += 1
             conn.commit()
-        return {"enrolled": enrolled, "refreshed": refreshed, "skipped_cap": skipped_cap}
+        bf = self.backfill_trigger_rules()
+        return {"enrolled": enrolled, "refreshed": refreshed, "skipped_cap": skipped_cap, "backfilled_rules": bf["updated"]}
 
     def backfill_trigger_rules(self) -> dict[str, Any]:
         """Populate trigger_rule_json on legacy rows where it is blank (deterministic, 0 LLM tokens)."""
@@ -882,12 +883,18 @@ class BenchTracker:
         if nifty_candles is None:
             n_candles, n_status = fetch(upstox_data.NIFTY50_KEY)
             if n_status == "auth_expired":
-                return {"status": "auth_expired", "checked": 0, "transitions": [], "alerts": []}
+                if send_telegram:
+                    tools.send_summary_alert(
+                        "# Tracking Bench Alert\n\nUpstox daily token expired (`auth_expired`). Refresh `UPSTOX_ACCESS_TOKEN` in `.env` so EOD checks resume.",
+                        send_telegram=True,
+                    )
+                return {"status": "auth_expired", "checked": 0, "total_active": len(self.list_positions(include_archived=False)), "transitions": [], "alerts": [], "errors": []}
             nifty_candles = n_candles
 
         active = self.list_positions(include_archived=False)
         transitions: list[dict[str, Any]] = []
         alerts: list[dict[str, Any]] = []
+        errors: list[dict[str, str]] = []
         checked = 0
         auth_expired = False
 
@@ -902,42 +909,54 @@ class BenchTracker:
                     )
                     conn.commit()
                 continue
-            inst_key = resolve(tk)
-            if not inst_key:
-                with self._connect() as conn:
-                    conn.execute(
-                        "UPDATE tracked_positions SET data_status = 'UNMAPPED_SYMBOL', updated_at = ? WHERE ticker = ?",
-                        (now_iso, tk),
-                    )
-                    conn.commit()
-                continue
-            candles, st = fetch(inst_key)
-            if st == "auth_expired":
-                with self._connect() as conn:
-                    conn.execute(
-                        "UPDATE tracked_positions SET data_status = 'UPSTOX_AUTH_EXPIRED', updated_at = ? WHERE ticker = ?",
-                        (now_iso, tk),
-                    )
-                    conn.commit()
-                auth_expired = True
-                break
-            if not candles:
+            try:
+                inst_key = resolve(tk)
+                if not inst_key:
+                    with self._connect() as conn:
+                        conn.execute(
+                            "UPDATE tracked_positions SET data_status = 'UNMAPPED_SYMBOL', updated_at = ? WHERE ticker = ?",
+                            (now_iso, tk),
+                        )
+                        conn.commit()
+                    continue
+                candles, st = fetch(inst_key)
+                if st == "auth_expired":
+                    with self._connect() as conn:
+                        conn.execute(
+                            "UPDATE tracked_positions SET data_status = 'UPSTOX_AUTH_EXPIRED', updated_at = ? WHERE ticker = ?",
+                            (now_iso, tk),
+                        )
+                        conn.commit()
+                    auth_expired = True
+                    break
+                if not candles:
+                    with self._connect() as conn:
+                        conn.execute(
+                            "UPDATE tracked_positions SET data_status = ?, updated_at = ? WHERE ticker = ?",
+                            (f"NO_DATA_{st.upper()}", now_iso, tk),
+                        )
+                        conn.commit()
+                    continue
+
+                res = evaluate_position_state(
+                    pos,
+                    candles,
+                    nifty_candles=nifty_candles,
+                    regime_stance=regime_stance,
+                    now_ist=now_ist,
+                    as_of=today,
+                )
+            except Exception as exc:
+                err_tag = f"ERROR_{type(exc).__name__.upper()}"
+                errors.append({"ticker": tk, "error": f"{type(exc).__name__}: {exc}"})
                 with self._connect() as conn:
                     conn.execute(
                         "UPDATE tracked_positions SET data_status = ?, updated_at = ? WHERE ticker = ?",
-                        (f"NO_DATA_{st.upper()}", now_iso, tk),
+                        (err_tag, now_iso, tk),
                     )
+                    self._log_event(conn, tk, "ANOMALY", from_state=pos.get("bench_state", ""), to_state=pos.get("bench_state", ""), detail=f"Check error: {type(exc).__name__}")
                     conn.commit()
                 continue
-
-            res = evaluate_position_state(
-                pos,
-                candles,
-                nifty_candles=nifty_candles,
-                regime_stance=regime_stance,
-                now_ist=now_ist,
-                as_of=today,
-            )
             checked += 1
             prev_state = pos["bench_state"]
             new_state = res["bench_state"]
@@ -1001,7 +1020,12 @@ class BenchTracker:
                     self._log_event(conn, tk, "ANOMALY", from_state=prev_state, to_state=prev_state, price=res.get("last_ltp"), detail=res.get("detail", ""))
                 conn.commit()
 
-        if send_telegram and alerts:
+        if send_telegram and auth_expired:
+            tools.send_summary_alert(
+                "# Tracking Bench Alert\n\nUpstox daily token expired (`auth_expired`) mid-check. Refresh `UPSTOX_ACCESS_TOKEN` in `.env` so EOD checks resume.",
+                send_telegram=True,
+            )
+        elif send_telegram and alerts:
             lines = ["# Tracking Bench Transitions", ""]
             for a in alerts:
                 f_txt = f" [{', '.join(a['flags'])}]" if a["flags"] else ""
@@ -1014,6 +1038,7 @@ class BenchTracker:
             "total_active": len(active),
             "transitions": transitions,
             "alerts": alerts,
+            "errors": errors,
         }
 
 

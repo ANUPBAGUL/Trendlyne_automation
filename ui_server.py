@@ -1153,11 +1153,31 @@ def api_get_bench(state: str = Query(default=""), include_archived: bool = Query
     bt = bench_tracker.BenchTracker(JOURNAL_DB)
     all_active = bt.list_positions(include_archived=False)
     counts: dict[str, int] = {}
+    issue_count = 0
+    custom_fired_count = 0
+    last_check_at = ""
     for p in all_active:
         st = str(p.get("bench_state") or "WAIT_FOR_ENTRY")
         counts[st] = counts.get(st, 0) + 1
+        if str(p.get("data_status") or "OK") != "OK":
+            issue_count += 1
+        if "CUSTOM_TRIGGER_FIRED" in (p.get("flags") or []):
+            custom_fired_count += 1
+        u = str(p.get("updated_at") or "")
+        if u > last_check_at:
+            last_check_at = u
     rows = bt.list_positions(state=state or None, include_archived=include_archived)
-    return _safe_json({"positions": rows, "counts": counts, "total_active": len(all_active), "cap": bench_tracker.DEFAULT_BENCH_CAP})
+    return _safe_json(
+        {
+            "positions": rows,
+            "counts": counts,
+            "total_active": len(all_active),
+            "cap": bench_tracker.DEFAULT_BENCH_CAP,
+            "issue_count": issue_count,
+            "custom_triggers_fired": custom_fired_count,
+            "last_check_at": last_check_at,
+        }
+    )
 
 
 @app.post("/api/bench/sync")

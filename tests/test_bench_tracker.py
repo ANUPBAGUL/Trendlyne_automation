@@ -234,3 +234,37 @@ def test_infer_trigger_rule_from_legacy_text():
     assert bench_tracker.infer_trigger_rule_from_text("Sustain above 225 level on higher volumes.") == {"kind": "price_above", "value": 225.0}
     assert bench_tracker.infer_trigger_rule_from_text("Price breaks above 52W high")["kind"] == "manual_fundamental"
     assert bench_tracker.infer_trigger_rule_from_text("Quarterly earnings beat")["kind"] == "manual_fundamental"
+
+
+def test_run_check_isolates_per_ticker_errors_and_continues(tmp_path: Path):
+    db = tmp_path / "journal.db"
+    j = ResearchJournal(db)
+    j.log_entries(
+        "t1",
+        [
+            {"ticker": "BADCO", "quality_grade": "A", "action": "TRACK_WAIT_FOR_ENTRY", "revisit_trigger": "RSI > 50"},
+            {"ticker": "GOODCO", "quality_grade": "A", "action": "TRACK_WAIT_FOR_ENTRY", "revisit_trigger": "MACD positive"},
+        ],
+    )
+    bt = bench_tracker.BenchTracker(db)
+    sync_res = bt.sync_from_journal()
+    assert sync_res["backfilled_rules"] == 2  # auto-backfilled on sync!
+
+    good_candles = _make_candles([100.0 + i * 0.2 for i in range(60)])
+
+    def flaky_fetch(key: str):
+        if "BADCO" in key:
+            raise RuntimeError("corrupt payload")
+        return good_candles, "ok"
+
+    res = bt.run_check(
+        candle_fetcher=flaky_fetch,
+        resolver=lambda tk: f"NSE_EQ|{tk}",
+        nifty_candles=good_candles,
+    )
+    assert res["status"] == "ok"
+    assert res["checked"] == 1
+    assert len(res["errors"]) == 1 and res["errors"][0]["ticker"] == "BADCO"
+    by_tk = {p["ticker"]: p for p in bt.list_positions()}
+    assert by_tk["BADCO"]["data_status"] == "ERROR_RUNTIMEERROR"
+    assert by_tk["GOODCO"]["data_status"] == "OK"
