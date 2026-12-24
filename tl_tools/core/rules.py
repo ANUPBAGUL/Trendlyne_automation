@@ -51,6 +51,32 @@ _BFSI_KEYWORDS_RE = re.compile(
     re.I,
 )
 
+_CYCLICAL_KEYWORDS_RE = re.compile(
+    r"\b(?:metals?|mining|steel|iron|aluminium|aluminum|copper|zinc|ferro|coal|graphite|"
+    r"electrodes?|refractories|carbon\s+black|oil|gas|refiner(?:y|ies|ing)?|petrochem(?:icals?)?|"
+    r"commodity\s+chem(?:icals?)?|chemicals?|fertilizers?|fertilisers?|sugar|cement|paper|"
+    r"shipping|tyres?|tires?|marine)\b",
+    re.I,
+)
+
+
+def is_cyclical_company(metrics: dict[str, Any] | None, snapshot: dict[str, Any] | None = None) -> bool:
+    """Detect commodity/cyclical sectors where peak trailing ROE & low PE precede cycle reversals."""
+    m = metrics or {}
+    s = snapshot or {}
+    blob = " ".join(
+        str(x)
+        for x in (
+            m.get("Sector", ""),
+            m.get("Industry", ""),
+            m.get("stock_name", ""),
+            m.get("Stock", ""),
+            s.get("url", ""),
+        )
+        if x
+    )
+    return bool(_CYCLICAL_KEYWORDS_RE.search(blob))
+
 
 def _to_float(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
@@ -538,6 +564,36 @@ def check_red_flags(bundle: dict[str, Any]) -> list[dict[str, str]]:
                 "detail": f"PE TTM ({pe:.2f}) is >1.5x peer median ({peer_pe:.2f}).",
             }
         )
+
+    # Cyclical/commodity peak trap guard (motivated by 13.8Y backtest losses: GRAPHITE/HEGAM/PCBL/NMDC)
+    if not bfsi and is_cyclical_company(metrics, snapshot):
+        roe_cyc = _to_float(metrics.get("ROE Annual %"))
+        val_cyc = _to_float(metrics.get("Valuation Score"))
+        if roe_cyc is not None and roe_cyc >= 25.0 and (
+            (pe is not None and 0 < pe <= 12.0) or (val_cyc is not None and val_cyc >= 70.0)
+        ):
+            cheap_hint = f"PE {pe:.1f}" if (pe is not None and 0 < pe <= 12.0) else f"Val {val_cyc:.1f}"
+            flags.append(
+                {
+                    "code": "CYCLICAL_PEAK_RISK",
+                    "severity": "warning",
+                    "detail": (
+                        f"Cyclical sector shows peak-style ROE ({roe_cyc:.1f}%) with cheap trailing {cheap_hint}; "
+                        "commodity cycles often top when trailing metrics look best — check spread/cycle outlook."
+                    ),
+                }
+            )
+        elif roe_cyc is not None and roe_cyc >= 18.0 and np_yoy is not None and np_yoy < 0.0:
+            flags.append(
+                {
+                    "code": "CYCLICAL_PEAK_RISK",
+                    "severity": "warning",
+                    "detail": (
+                        f"Cyclical rollover risk: annual ROE still {roe_cyc:.1f}% while latest YoY PAT turned "
+                        f"negative ({np_yoy:+.1f}%)."
+                    ),
+                }
+            )
 
     # Historical PE Sell Zone check (Trendlyne CSV column, case-insensitive)
     for k, v in metrics.items():

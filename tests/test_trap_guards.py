@@ -67,3 +67,43 @@ def test_low_interest_coverage_flag_and_bfsi_skip():
         "snapshot": {"url": "https://trendlyne.com/equity/22/HDFCBANK/hdfc-bank/"},
     }
     assert "LOW_INTEREST_COVERAGE" not in {f["code"] for f in check_red_flags(bank_bundle)}
+
+
+def test_cyclical_peak_risk_guard():
+    peak_commodity = {
+        "metrics": {
+            "Durability Score": 80,
+            "Valuation Score": 76,
+            "PE TTM": 6.5,
+            "ROE Annual %": 42.0,
+            "Sector": "Electrodes & Refractories",
+            "stock_name": "Graphite India",
+        },
+        "snapshot": {"url": "https://trendlyne.com/equity/30/GRAPHITE/graphite-india/"},
+    }
+    flags = {f["code"]: f["severity"] for f in check_red_flags(peak_commodity)}
+    assert flags.get("CYCLICAL_PEAK_RISK") == "warning"
+
+    rollover = {
+        "metrics": {
+            "Durability Score": 72,
+            "PE TTM": 18.0,
+            "ROE Annual %": 22.0,
+            "PAT YoY Gr Qtr%": -12.0,
+            "Sector": "Metals & Mining",
+        },
+        "snapshot": {"url": "https://trendlyne.com/equity/31/METL/metl/"},
+    }
+    assert "CYCLICAL_PEAK_RISK" in {f["code"] for f in check_red_flags(rollover)}
+
+    it_compounder = {
+        "metrics": {
+            "Durability Score": 82,
+            "Valuation Score": 72,
+            "PE TTM": 11.0,
+            "ROE Annual %": 30.0,
+            "Sector": "IT Consulting & Software",
+        },
+        "snapshot": {"url": "https://trendlyne.com/equity/32/ITCO/itco/"},
+    }
+    assert "CYCLICAL_PEAK_RISK" not in {f["code"] for f in check_red_flags(it_compounder)}
