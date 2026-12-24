@@ -16,8 +16,10 @@ const VIEW_META = {
   story: ["Research Story", "Honest step-by-step conversation across nodes, critics, and zero-token guards"],
   shortlist: ["Recommended Stocks", "All unique flagged picks grouped by Priority, Radar (Wait-for-Entry), and Alert Only"],
   dossier: ["Stock Dossier", "Unified view of cached DVM, Upstox technicals, BSE/NSE filings, Trendlyne tabs, and journal"],
+  radar: ["Radar & Audit", "Zero-token Event Radar (priced-in checks) and Cross-Source Forensic Auditor"],
+  backtests: ["Backtest Lab", "13.8-year Trendlyne forensic leaderboard (Net 1% RT, Ex-Top5%, Tax, Drawdown & Liquidity)"],
   lab: ["Run Lab", "Launch dry-run or interactive scans with live SSE streaming and single-ticker sandboxes"],
-  curiosity: ["Curiosity & Tool Lab", "Weekly Platform Scout audits, research frameworks, Superstar moves, and staged tools"],
+  curiosity: ["Curiosity & Tool Lab", "Weekly Platform Scout audits, promoted plugins, research frameworks, and staged tools"],
   journal: ["Journal & Edge", "Multi-horizon thesis tracking, open Radar triggers, and excess return vs NIFTY 50"],
 };
 
@@ -107,6 +109,8 @@ function switchView(name) {
   if (name === "story") renderStoryView();
   else if (name === "shortlist") renderShortlistView();
   else if (name === "dossier") renderDossierView(state.activeTicker);
+  else if (name === "radar") renderRadarView();
+  else if (name === "backtests") renderBacktestsView();
   else if (name === "lab") renderLabView();
   else if (name === "curiosity") renderCuriosityView();
   else if (name === "journal") renderJournalView();
@@ -662,6 +666,221 @@ function buildSparklineCard(ticker, candles) {
 }
 
 // ---------------------------------------------------------------------------
+// 2b. RADAR & CROSS-SOURCE AUDIT VIEW (strict textContent, zero innerHTML)
+// ---------------------------------------------------------------------------
+function makeMarkdownPre(mdText, emptyText) {
+  return el("pre", {
+    style: "max-height:420px;overflow:auto;background:var(--bg-soft);border:1px solid var(--border);border-radius:10px;padding:12px;margin:0;white-space:pre-wrap;font-family:var(--mono);font-size:12px;",
+    text: mdText || emptyText,
+  });
+}
+
+async function renderRadarView() {
+  const host = document.getElementById("view-radar");
+  clear(host);
+  host.appendChild(el("div", { class: "muted", text: "Loading latest Event Radar and Cross-Source Audit reports..." }));
+  let data;
+  try {
+    data = await api("/api/radar");
+  } catch (err) {
+    clear(host);
+    host.appendChild(el("div", { class: "card", text: `Error: ${err.message}` }));
+    return;
+  }
+  clear(host);
+
+  const runRadarBtn = el("button", {
+    class: "btn",
+    text: "Run Event Radar (0 tokens)",
+    onclick: async () => {
+      runRadarBtn.disabled = true;
+      runRadarBtn.textContent = "Running Radar...";
+      try {
+        const res = await api("/api/radar/run", { method: "POST", body: JSON.stringify({ max_stocks: 25 }) });
+        toast(`Event Radar saved: ${res.file || "done"}`, "ok");
+        renderRadarView();
+      } catch (e) {
+        toast(`Radar failed: ${e.message}`, "err");
+      } finally {
+        runRadarBtn.disabled = false;
+        runRadarBtn.textContent = "Run Event Radar (0 tokens)";
+      }
+    },
+  });
+
+  const tickerInp = el("input", {
+    type: "text",
+    placeholder: "Optional tickers (e.g. HINDZINC, MANAKSTEEL)",
+    style: "min-width:260px;",
+  });
+  const runAuditBtn = el("button", {
+    class: "ghost-btn",
+    text: "Run Cross-Source Audit",
+    onclick: async () => {
+      runAuditBtn.disabled = true;
+      runAuditBtn.textContent = "Auditing...";
+      try {
+        const res = await api("/api/audit/run", {
+          method: "POST",
+          body: JSON.stringify({ tickers: tickerInp.value.trim(), max_stocks: 4 }),
+        });
+        toast(`Audit complete (${(res.audits || []).length} stock(s))`, "ok");
+        renderRadarView();
+      } catch (e) {
+        toast(`Audit failed: ${e.message}`, "err");
+      } finally {
+        runAuditBtn.disabled = false;
+        runAuditBtn.textContent = "Run Cross-Source Audit";
+      }
+    },
+  });
+
+  host.appendChild(el("div", { class: "grid-2" }, [
+    makeStat("Saved Event Radars", String(data.radar_count || 0), data.latest_radar?.file || "none yet"),
+    makeStat("Saved Cross-Source Audits", String(data.audit_count || 0), data.latest_audit?.file || "none yet"),
+  ]));
+
+  host.appendChild(el("div", { class: "card", style: "margin-top:14px;" }, [
+    el("div", { class: "between" }, [
+      el("div", {}, [
+        el("h3", { style: "margin:0;font-size:14px;", text: "Zero-Token Checks" }),
+        el("div", { class: "muted", style: "font-size:12px;", text: "Checks market-insights & rapid-results vs Upstox candles, and compares CSV vs financials page." }),
+      ]),
+      el("div", { class: "row" }, [runRadarBtn, tickerInp, runAuditBtn]),
+    ]),
+  ]));
+
+  host.appendChild(el("div", { class: "card", style: "margin-top:14px;" }, [
+    el("h3", { style: "margin:0 0 8px;font-size:14px;", text: `Latest Event Radar (${data.latest_radar?.file || "none"})` }),
+    makeMarkdownPre(data.latest_radar?.markdown, "No Event Radar report yet. Click 'Run Event Radar (0 tokens)' above."),
+  ]));
+
+  host.appendChild(el("div", { class: "card", style: "margin-top:14px;" }, [
+    el("h3", { style: "margin:0 0 8px;font-size:14px;", text: `Latest Cross-Source Audit (${data.latest_audit?.file || "none"})` }),
+    makeMarkdownPre(data.latest_audit?.markdown, "No Cross-Source Audit report yet. Click 'Run Cross-Source Audit' above."),
+  ]));
+}
+
+// ---------------------------------------------------------------------------
+// 2c. BACKTEST LAB VIEW (strict textContent, zero innerHTML)
+// ---------------------------------------------------------------------------
+async function renderBacktestsView() {
+  const host = document.getElementById("view-backtests");
+  clear(host);
+  host.appendChild(el("div", { class: "muted", text: "Loading Backtest Lab forensic leaderboard..." }));
+  let data;
+  try {
+    data = await api("/api/backtests");
+  } catch (err) {
+    clear(host);
+    host.appendChild(el("div", { class: "card", text: `Error: ${err.message}` }));
+    return;
+  }
+  clear(host);
+
+  const results = (data.results || []).filter((r) => (r.periods || 0) > 0)
+    .sort((a, b) => (b.net_cagr_1pct_rt ?? -999) - (a.net_cagr_1pct_rt ?? -999));
+  const best = results[0];
+
+  host.appendChild(el("div", { class: "grid-3" }, [
+    makeStat("Backtest CSVs Analyzed", String(results.length), data.updated_at ? `Updated ${String(data.updated_at).slice(0, 16)}` : ""),
+    makeStat("Top Net 1% RT CAGR", best ? `${best.net_cagr_1pct_rt.toFixed(2)}%` : "n/a", best ? `${best.label} (${best.freq})` : ""),
+    makeStat("Blocked Screeners", String(Object.keys(data.blockers || {}).length), "non-backtestable Trendlyne fields"),
+  ]));
+
+  const refreshBtn = el("button", {
+    class: "ghost-btn",
+    text: "Refresh Local CSVs",
+    onclick: async () => {
+      try {
+        const res = await api("/api/backtests/analyze", { method: "POST" });
+        toast(`Re-analyzed ${(res.results || []).length} CSV(s)`, "ok");
+        renderBacktestsView();
+      } catch (e) { toast(`Analyze failed: ${e.message}`, "err"); }
+    },
+  });
+  const syncBtn = el("button", {
+    class: "ghost-btn",
+    text: "Sync From Trendlyne",
+    onclick: async () => {
+      syncBtn.disabled = true;
+      syncBtn.textContent = "Syncing...";
+      try {
+        const res = await api("/api/backtests/fetch", { method: "POST" });
+        toast(`Synced; downloaded ${(res.downloaded || []).length} new CSV(s)`, "ok");
+        renderBacktestsView();
+      } catch (e) { toast(`Sync failed: ${e.message}`, "err"); }
+      finally { syncBtn.disabled = false; syncBtn.textContent = "Sync From Trendlyne"; }
+    },
+  });
+
+  const scrSel = el("select", {}, (data.screeners || ["under_valued", "quality_growth"]).map((s) => el("option", { value: s, text: s })));
+  if (scrSel.querySelector('option[value="under_valued"]')) scrSel.value = "under_valued";
+  const freqSel = el("select", {}, (data.freqs || ["12M", "6M", "3M", "1M", "1W"]).map((f) => el("option", { value: f, text: f })));
+  const grpSel = el("select", {}, (data.groups || ["MIDCAP", "SMALLCAP", "LARGECAP", "NSE", "NIFTY500"]).map((g) => el("option", { value: g, text: g })));
+  if (grpSel.querySelector('option[value="MIDCAP"]')) grpSel.value = "MIDCAP";
+
+  const queueBtn = el("button", {
+    class: "btn",
+    text: "Queue 1 Backtest",
+    onclick: async () => {
+      queueBtn.disabled = true;
+      queueBtn.textContent = "Queuing...";
+      try {
+        const res = await api("/api/backtests/run", {
+          method: "POST",
+          body: JSON.stringify({ screener_key: scrSel.value, freq: freqSel.value, group: grpSel.value }),
+        });
+        toast(`${res.status}: ${res.trendlyne_status || res.reason || res.screener}`, res.status === "queued" ? "ok" : "warn");
+      } catch (e) { toast(`Queue failed: ${e.message}`, "err"); }
+      finally { queueBtn.disabled = false; queueBtn.textContent = "Queue 1 Backtest"; }
+    },
+  });
+
+  host.appendChild(el("div", { class: "card", style: "margin-top:14px;" }, [
+    el("div", { class: "between" }, [
+      el("div", { class: "row" }, [refreshBtn, syncBtn]),
+      el("div", { class: "row" }, [scrSel, freqSel, grpSel, queueBtn]),
+    ]),
+  ]));
+
+  const tb = el("tbody");
+  for (const r of results) {
+    const verdictCls = String(r.verdict || "").includes("ROBUST_CANDIDATE") ? "green" : String(r.verdict || "").includes("CONCENTRATED") ? "amber" : "";
+    tb.appendChild(el("tr", {}, [
+      el("td", {}, el("button", {
+        class: "ticker-link",
+        style: "font-size:12px;",
+        text: r.label,
+        onclick: () => openDrawer(`Backtest: ${r.label}`, r),
+      })),
+      el("td", { class: "mono", text: r.freq }),
+      el("td", { class: "mono", text: `${r.gross_cagr_pct.toFixed(2)}%` }),
+      el("td", { class: "mono", text: `${r.net_cagr_1pct_rt.toFixed(2)}%` }),
+      el("td", { class: "mono", text: `${r.max_drawdown_pct.toFixed(1)}%` }),
+      el("td", { class: "mono", text: `${r.avg_stocks_per_period.toFixed(1)}` }),
+      el("td", { class: "mono", text: `${r.median_trade_pct >= 0 ? "+" : ""}${r.median_trade_pct.toFixed(2)}%` }),
+      el("td", { class: "mono", text: `${r.ex_top5_mean_pct >= 0 ? "+" : ""}${r.ex_top5_mean_pct.toFixed(2)}%` }),
+      el("td", { class: "mono", text: `${r.annualized_turnover_pct.toFixed(0)}%` }),
+      el("td", {}, el("span", { class: `badge ${r.tax_bucket === "LTCG" ? "green" : "amber"}`, text: r.tax_bucket })),
+      el("td", {}, el("span", { class: `badge ${verdictCls}`, text: r.verdict })),
+    ]));
+  }
+  host.appendChild(el("div", { class: "table-wrap", style: "margin-top:14px;" }, el("table", {}, [
+    el("thead", {}, el("tr", {}, ["Run", "Freq", "Gross", "Net 1% RT", "MaxDD", "Avg Stks", "Median", "Ex-Top5%", "Ann TO", "Tax", "Verdict"].map((h) => el("th", { text: h })))),
+    tb,
+  ])));
+
+  const blockerEntries = Object.entries(data.blockers || {});
+  if (blockerEntries.length) {
+    host.appendChild(el("div", { class: "card", style: "margin-top:14px;" }, [
+      el("h3", { style: "margin:0 0 8px;font-size:14px;", text: "Non-Backtestable Trendlyne Fields" }),
+      ...blockerEntries.map(([k, msg]) => el("div", { class: "muted", style: "font-size:12px;margin:4px 0;", text: `${k}: ${msg}` })),
+    ]));
+  }
+}
+
+// ---------------------------------------------------------------------------
 // 3. RUN LAB VIEW (Live SSE + Sandbox)
 // ---------------------------------------------------------------------------
 async function renderLabView() {
@@ -871,6 +1090,26 @@ async function renderCuriosityView() {
     ]));
   }
   host.appendChild(sg);
+
+  // Promoted Approved Plugins (auto-loaded with usage telemetry)
+  const plugins = data.approved_plugins || [];
+  if (plugins.length) {
+    host.appendChild(el("h3", { style: "margin:20px 0 8px;font-size:14px;", text: `Active Promoted Plugins (${plugins.length} Auto-Loaded)` }));
+    const ptb = el("tbody");
+    for (const p of plugins) {
+      ptb.appendChild(el("tr", {}, [
+        el("td", { class: "mono", style: "font-weight:600;", text: p.name }),
+        el("td", {}, el("span", { class: `badge ${p.status === "ok" ? "green" : "rose"}`, text: p.status })),
+        el("td", { text: p.track || "all" }),
+        el("td", { class: "mono", text: p.rank_preset || "" }),
+        el("td", { class: "mono", text: `${p.runs ?? 0} runs / ${p.hits ?? 0} hits` }),
+      ]));
+    }
+    host.appendChild(el("div", { class: "table-wrap" }, el("table", {}, [
+      el("thead", {}, el("tr", {}, ["Plugin", "Status", "Track", "Preset", "Telemetry"].map((h) => el("th", { text: h })))),
+      ptb,
+    ])));
+  }
 
   // Research Library
   const fws = data.research_library?.frameworks || [];

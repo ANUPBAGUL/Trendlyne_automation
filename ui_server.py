@@ -37,12 +37,16 @@ from fastapi.staticfiles import StaticFiles
 from langgraph.checkpoint.sqlite import SqliteSaver
 from pydantic import BaseModel, Field
 
+import audit_report
+import backtest_lab
 import config
+import event_radar
 import graph
 import journal_review
 import platform_scout
 import tools
 from tl_tools.approved import nse_announcements, stock_section, upstox_data
+from tl_tools.loader import discover_approved_plugins, load_tool_usage_stats
 from tl_tools.core.cache import TTLCache
 from tl_tools.core.journal import ResearchJournal
 from tool_promoter import APPROVED_DIR, STAGING_DIR, list_staged_tools, promote_staged_tool, validate_staged_tool
@@ -88,6 +92,21 @@ class ScoutRunRequest(BaseModel):
 
 class PromoteRequest(BaseModel):
     confirm: bool = False
+
+
+class BacktestRunRequest(BaseModel):
+    screener_key: str = Field(min_length=1, max_length=64)
+    freq: Literal["12M", "6M", "3M", "1M", "1W"] = "12M"
+    group: Literal["NSE", "ALL", "NIFTY500", "NIFTY50", "LARGECAP", "MIDCAP", "SMALLCAP", "MICROCAP"] = "MIDCAP"
+
+
+class EventRadarRunRequest(BaseModel):
+    max_stocks: int = Field(default=25, ge=5, le=60)
+
+
+class AuditRunRequest(BaseModel):
+    tickers: str = Field(default="", max_length=240)
+    max_stocks: int = Field(default=4, ge=1, le=8)
 
 
 app = FastAPI(title="Trendlyne Research Desk", docs_url=None, redoc_url=None)
@@ -669,6 +688,19 @@ def api_curiosity():
     approved_files = sorted(
         p.stem for p in APPROVED_DIR.glob("*.py") if not p.name.startswith("_")
     ) if APPROVED_DIR.is_dir() else []
+    plugin_meta = discover_approved_plugins(approved_dir=APPROVED_DIR)
+    usage_stats = load_tool_usage_stats(approved_dir=APPROVED_DIR)
+    approved_plugins = [
+        {
+            "name": p["name"],
+            "status": p.get("status", "ok"),
+            "track": p.get("track", ""),
+            "rank_preset": p.get("rank_preset", ""),
+            "runs": (usage_stats.get(p["name"]) or {}).get("runs", 0),
+            "hits": (usage_stats.get(p["name"]) or {}).get("hits", 0),
+        }
+        for p in plugin_meta
+    ]
 
     return {
         "latest_memo": memos[0] if memos else None,
@@ -678,6 +710,7 @@ def api_curiosity():
         "superstars": superstars,
         "staged_tools": staged,
         "approved_tools": approved_files,
+        "approved_plugins": approved_plugins,
     }
 
 
@@ -967,6 +1000,134 @@ def api_run_journal_review():
         )
     out_path = journal_review.save_reviews_summary(rows, out_path=REVIEWS_JSON_PATH)
     return {"status": status, "saved": str(out_path), "summary": journal_review.summarize_reviews_by_track(rows)}
+
+
+# ---------------------------------------------------------------------------
+# Backtest Lab & Event Radar / Cross-Source Audit endpoints
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/backtests")
+def api_get_backtests():
+    results_json = backtest_lab.DEFAULT_RESULTS_JSON
+    if results_json.is_file():
+        try:
+            data = json.loads(results_json.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("results"):
+                return _safe_json(
+                    {
+                        **data,
+                        "screeners": sorted(config.SCREENERS.keys()),
+                        "freqs": list(backtest_lab.FREQ_VALUES.keys()),
+                        "groups": list(backtest_lab.GROUP_VALUES.keys()),
+                    }
+                )
+        except Exception:
+            pass
+    local = backtest_lab.analyze_local(save_outputs=False)
+    return _safe_json(
+        {
+            "updated_at": local["updated_at"],
+            "results": local["results"],
+            "blockers": local.get("blockers") or {},
+            "screeners": sorted(config.SCREENERS.keys()),
+            "freqs": list(backtest_lab.FREQ_VALUES.keys()),
+            "groups": list(backtest_lab.GROUP_VALUES.keys()),
+        }
+    )
+
+
+@app.post("/api/backtests/analyze")
+def api_analyze_backtests_local():
+    local = backtest_lab.analyze_local(save_outputs=True)
+    return _safe_json(
+        {
+            "updated_at": local["updated_at"],
+            "results": local["results"],
+            "blockers": local.get("blockers") or {},
+            "report_path": local.get("report_path", ""),
+        }
+    )
+
+
+@app.post("/api/backtests/fetch")
+def api_fetch_backtests_live():
+    if not _RUN_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Browser mutex busy; try again shortly.")
+    try:
+        out = backtest_lab.fetch_all_live()
+        return _safe_json(
+            {
+                "updated_at": out["updated_at"],
+                "results": out["results"],
+                "blockers": out.get("blockers") or {},
+                "downloaded": out.get("downloaded") or [],
+                "report_path": out.get("report_path", ""),
+            }
+        )
+    finally:
+        _RUN_LOCK.release()
+
+
+@app.post("/api/backtests/run")
+def api_run_single_backtest(req: BacktestRunRequest):
+    if req.screener_key not in config.SCREENERS:
+        raise HTTPException(status_code=400, detail=f"Unknown screener key: {req.screener_key}")
+    if not _RUN_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Browser mutex busy; try again shortly.")
+    try:
+        res = backtest_lab.submit_single_backtest(req.screener_key, freq=req.freq, group=req.group)
+        return _safe_json(res)
+    finally:
+        _RUN_LOCK.release()
+
+
+@app.get("/api/radar")
+def api_get_radar_and_audit():
+    radar_files = sorted(config.EXPORTS_DIR.glob("event_radar_*.md"), reverse=True) if config.EXPORTS_DIR.is_dir() else []
+    audit_files = sorted(config.EXPORTS_DIR.glob("audit_*.md"), reverse=True) if config.EXPORTS_DIR.is_dir() else []
+    latest_radar = None
+    if radar_files:
+        fp = radar_files[0]
+        latest_radar = {"file": fp.name, "markdown": fp.read_text(encoding="utf-8", errors="ignore")}
+    latest_audit = None
+    if audit_files:
+        fp = audit_files[0]
+        latest_audit = {"file": fp.name, "markdown": fp.read_text(encoding="utf-8", errors="ignore")}
+    return {
+        "radar_count": len(radar_files),
+        "audit_count": len(audit_files),
+        "latest_radar": latest_radar,
+        "latest_audit": latest_audit,
+    }
+
+
+@app.post("/api/radar/run")
+def api_run_event_radar(req: EventRadarRunRequest):
+    if not _RUN_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Browser mutex busy; try again shortly.")
+    try:
+        report, out_path = event_radar.run_event_radar(max_stocks=req.max_stocks, save_report=True)
+        md = out_path.read_text(encoding="utf-8", errors="ignore") if out_path and out_path.is_file() else ""
+        return _safe_json({"file": out_path.name if out_path else "", "report": report, "markdown": md})
+    finally:
+        _RUN_LOCK.release()
+
+
+@app.post("/api/audit/run")
+def api_run_cross_source_audit(req: AuditRunRequest):
+    if not _RUN_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Browser mutex busy; try again shortly.")
+    try:
+        raw_tickers = [
+            re.sub(r"[^A-Z0-9._-]+", "", t.strip().upper())
+            for t in (req.tickers or "").split(",")
+            if t.strip()
+        ]
+        res = audit_report.run_audit(tickers=raw_tickers or None, max_stocks=req.max_stocks)
+        return _safe_json(res)
+    finally:
+        _RUN_LOCK.release()
 
 
 def main() -> None:
