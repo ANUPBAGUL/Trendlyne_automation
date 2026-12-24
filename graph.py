@@ -1008,8 +1008,19 @@ def build_graph(
                 sources.append("screener")
             applied = meta.get("applied_filters", state["active_filters"])
             skipped = list(meta.get("skipped_filters", []))
+            all_nan = list(meta.get("all_nan_columns", []))
             if skipped:
                 gaps.append(f"Skipped missing CSV filters on '{key}': {', '.join(skipped)}")
+            if all_nan:
+                gaps.append(f"All-NaN numeric column(s) on '{key}': {', '.join(all_nan)} (possible format drift)")
+                logs.append(f"[screener] WARNING all-NaN columns on '{key}': {', '.join(all_nan)}")
+            if meta.get("filter_wipeout"):
+                gaps.append(
+                    f"Filter wipeout on '{key}': {meta.get('raw_row_count', 0)} raw rows -> 0 passed {applied}"
+                )
+                logs.append(
+                    f"[screener] FILTER_WIPEOUT on '{key}': {meta.get('raw_row_count', 0)} raw -> 0 passed {applied}"
+                )
             if meta.get("raw_row_count") == 10:
                 gaps.append(f"Screener '{key}' exported only 10 rows (check Trendlyne Page Size).")
 
@@ -1542,12 +1553,17 @@ def build_graph(
         else:
             logs.append("[critic] Skipped (0 finalists >= bar or fallback mode — 0 tokens)")
 
-        # Zero-token deterministic hallucination guard + Critic hard caps
+        # Zero-token deterministic hallucination guard + Critic + skipped-required-filter hard caps
+        skipped_req = [
+            f for f in (state.get("skipped_filters") or [])
+            if f in getattr(config, "REQUIRED_FILTERS", set())
+        ]
         verified_evals, ver_results = verify_batch(
             raw_evals,
             evidence_by_ticker,
             executed_sources,
             critic_by_ticker=critic_by_ticker,
+            skipped_required_filters=skipped_req,
             min_conviction_for_action=min_score,
         )
         for item in verified_evals:

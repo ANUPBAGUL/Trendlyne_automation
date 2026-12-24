@@ -116,6 +116,7 @@ def verify_evaluation(
     executed_sources: set[str],
     *,
     critic_result: dict[str, Any] | None = None,
+    skipped_required_filters: list[str] | None = None,
     min_conviction_for_action: int = 7,
     tolerance: float = 0.1,
     rel_tolerance: float = 0.01,
@@ -216,6 +217,11 @@ def verify_evaluation(
         if capped_target is None:
             capped_target = "TRACK_WAIT_FOR_ENTRY" if is_v3_label else "ALERT_ONLY"
 
+    if skipped_required_filters:
+        gate_reasons.append(f"skipped_required_filters={sorted(set(skipped_required_filters))}")
+        if capped_target is None:
+            capped_target = "VERIFY_GAP" if is_v3_label else "ALERT_ONLY"
+
     action_downgraded = False
     if orig_action in _ACTIONABLE_LABELS:
         if score < min_conviction_for_action:
@@ -247,6 +253,7 @@ def verify_batch(
     executed_sources: set[str],
     *,
     critic_by_ticker: dict[str, dict[str, Any]] | None = None,
+    skipped_required_filters: list[str] | None = None,
     min_conviction_for_action: int = 7,
     tolerance: float = 0.1,
     rel_tolerance: float = 0.01,
@@ -276,6 +283,7 @@ def verify_batch(
             evidence_by_ticker[ticker],
             executed_sources,
             critic_result=critic_map.get(ticker),
+            skipped_required_filters=skipped_required_filters,
             min_conviction_for_action=min_conviction_for_action,
             tolerance=tolerance,
             rel_tolerance=rel_tolerance,

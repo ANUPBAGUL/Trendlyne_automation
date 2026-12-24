@@ -295,6 +295,8 @@ def filter_screener_csv_with_meta(
         "raw_row_count": len(df),
         "applied_filters": {},
         "skipped_filters": [],
+        "all_nan_columns": [],
+        "filter_wipeout": False,
         "csv_path": str(csv_path),
     }
 
@@ -316,6 +318,9 @@ def filter_screener_csv_with_meta(
             continue
 
         num_col = _clean_numeric_series(filtered[col_name])
+        if len(filtered) > 0 and num_col.notna().sum() == 0:
+            print(f"[tools] WARNING: Column '{col_name}' for filter '{key}' parsed as 100% NaN (format drift?)")
+            meta["all_nan_columns"].append(key)
         op = config.FILTER_OPS.get(key, "ge")
         if op == "le":
             mask = num_col.notna() & (num_col <= float(threshold))
@@ -327,6 +332,12 @@ def filter_screener_csv_with_meta(
         meta["applied_filters"][key] = threshold
 
     if filtered.empty:
+        if meta["raw_row_count"] > 0:
+            meta["filter_wipeout"] = True
+            print(
+                f"[tools] FILTER_WIPEOUT: {meta['raw_row_count']} raw rows -> 0 passed "
+                f"applied={meta['applied_filters']} (all_nan={meta['all_nan_columns']})"
+            )
         return [], meta
 
     # Sort descending by configured rank column if available
