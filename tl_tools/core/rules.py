@@ -866,6 +866,57 @@ def check_red_flags(bundle: dict[str, Any]) -> list[dict[str, str]]:
                 )
                 break
 
+    # Liquidity guard: catches illiquid small/microcaps from real 20d avg traded value (Rs Cr/day)
+    ut = snapshot.get("upstox_tech") or {}
+    avg_tv = _to_float(ut.get("avg_tv_cr_20d"))
+    if avg_tv is not None:
+        if avg_tv < 0.5:
+            flags.append(
+                {
+                    "code": "LOW_LIQUIDITY",
+                    "severity": "critical",
+                    "detail": f"Very thin liquidity (20d avg traded value Rs {avg_tv:.2f} Cr/day < 0.5 Cr); high slippage risk.",
+                }
+            )
+        elif avg_tv < 2.0:
+            flags.append(
+                {
+                    "code": "LOW_LIQUIDITY",
+                    "severity": "warning",
+                    "detail": f"Thin liquidity (20d avg traded value Rs {avg_tv:.2f} Cr/day < 2.0 Cr); use limit orders & small size.",
+                }
+            )
+
+    # Volatility / overnight gap guard from real ATR-14 & worst 20d gap-down
+    atr_pct = _to_float(ut.get("atr_14_pct"))
+    max_gap_dn = _to_float(ut.get("max_gap_down_20d_pct"))
+    vol_reasons: list[str] = []
+    if atr_pct is not None and atr_pct >= 5.0:
+        vol_reasons.append(f"ATR14 {atr_pct:.1f}%")
+    if max_gap_dn is not None and max_gap_dn <= -8.0:
+        vol_reasons.append(f"20d max gap-down {max_gap_dn:+.1f}%")
+    if vol_reasons:
+        flags.append(
+            {
+                "code": "EXTREME_VOLATILITY",
+                "severity": "warning",
+                "detail": f"Elevated swing/gap risk ({', '.join(vol_reasons)}); tighten sizing.",
+            }
+        )
+
+    # Portfolio / Bench sector crowding guard
+    book = bundle.get("book_context") or {}
+    crowded_n = int(book.get("sector_bench_count") or 0)
+    if crowded_n >= 3:
+        sec_label = str(book.get("sector") or metrics.get("Sector") or snapshot.get("sector") or "same sector")
+        flags.append(
+            {
+                "code": "SECTOR_CROWDING",
+                "severity": "warning",
+                "detail": f"Already tracking/holding {crowded_n} stock(s) in {sec_label} on the bench; watch factor concentration.",
+            }
+        )
+
     return flags
 
 
@@ -1016,3 +1067,60 @@ def compute_news_reaction_flag(
         "severity": "none",
         "detail": f"Event polarity={pol} with contained price reaction.",
     }
+
+
+SIZE_TIER_ORDER: tuple[str, ...] = ("NONE", "STARTER", "HALF", "FULL")
+
+
+def cap_size_tier(requested: str | None, max_allowed: str) -> str:
+    """Clamp requested size tier so it never exceeds the deterministic ceiling."""
+    req = str(requested or "NONE").strip().upper()
+    cap = str(max_allowed or "NONE").strip().upper()
+    if req not in SIZE_TIER_ORDER:
+        req = "NONE"
+    if cap not in SIZE_TIER_ORDER:
+        cap = "NONE"
+    return SIZE_TIER_ORDER[min(SIZE_TIER_ORDER.index(req), SIZE_TIER_ORDER.index(cap))]
+
+
+def compute_position_sizing_cap(
+    bundle: dict[str, Any] | None = None,
+    regime: dict[str, Any] | None = None,
+    red_flags: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Deterministically cap maximum position size tier from regime, liquidity, ATR & red flags."""
+    flags = red_flags if red_flags is not None else ((bundle or {}).get("red_flags") or [])
+    by_code = {str(f.get("code") or ""): str(f.get("severity") or "info") for f in flags}
+    stance = str((regime or {}).get("stance") or "NEUTRAL").strip().upper()
+
+    max_tier = "FULL"
+    reasons: list[str] = []
+
+    if any(str(f.get("severity") or "") == "critical" for f in flags):
+        max_tier = cap_size_tier(max_tier, "NONE")
+        crit_codes = sorted({str(f.get("code") or "") for f in flags if f.get("severity") == "critical"})
+        reasons.append(f"critical_flag:{','.join(crit_codes)}")
+
+    if stance == "RISK_OFF":
+        max_tier = cap_size_tier(max_tier, "HALF")
+        reasons.append("regime:RISK_OFF")
+
+    if "ASM_GSM_SURVEILLANCE" in by_code and by_code["ASM_GSM_SURVEILLANCE"] != "critical":
+        max_tier = cap_size_tier(max_tier, "STARTER")
+        reasons.append("ASM_GSM_SURVEILLANCE")
+
+    if "LOW_LIQUIDITY" in by_code and by_code["LOW_LIQUIDITY"] != "critical":
+        max_tier = cap_size_tier(max_tier, "STARTER")
+        reasons.append("LOW_LIQUIDITY")
+
+    for warn_code in ("SECTOR_HEADWIND", "SECTOR_CROWDING", "CYCLICAL_PEAK_RISK", "EXTREME_VOLATILITY"):
+        if warn_code in by_code:
+            max_tier = cap_size_tier(max_tier, "HALF")
+            reasons.append(warn_code)
+
+    # Extra step-down when volatility stacks on top of an already reduced cap (e.g., RISK_OFF + high ATR)
+    if "EXTREME_VOLATILITY" in by_code and max_tier == "HALF" and stance == "RISK_OFF":
+        max_tier = "STARTER"
+        reasons.append("RISK_OFF+EXTREME_VOLATILITY")
+
+    return {"max_size_tier": max_tier, "reasons": reasons}

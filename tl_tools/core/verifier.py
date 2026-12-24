@@ -17,6 +17,8 @@ _SOURCE_TAG_RE = re.compile(r"\[([a-z][a-z0-9_]{2,24})\]", re.I)
 _BAD_UNIT_RE = re.compile(r"(?:₹|Rs\.?\s*)\d+(?:\.\d+)?\s*(?:T|trillion|B|billion)\b", re.I)
 _RESERVED_TAGS = {"unverified_number", "contradiction", "unverified", "warning", "invalid_unit_scale"}
 
+from tl_tools.core.rules import cap_size_tier, compute_position_sizing_cap
+
 _ACTIONABLE_LABELS = {"ADD_TO_WATCHLIST", "PRIORITY_WATCHLIST"}
 
 
@@ -121,6 +123,7 @@ def verify_evaluation(
     min_conviction_for_action: int = 7,
     tolerance: float = 0.1,
     rel_tolerance: float = 0.01,
+    market_regime: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Verify one stock evaluation against real evidence & enforce hard caps (0 LLM tokens).
 
@@ -163,6 +166,19 @@ def verify_evaluation(
         m_unit = _BAD_UNIT_RE.search(line)
         if m_unit:
             contradictions.append(f"Suspicious non-Cr currency unit '{m_unit.group(0)}' (Indian filings use Rs Cr)")
+    # Sanity-check stop/invalidation price for actionable long setups (before hard gate!)
+    inv_px = updated.get("invalidation_price")
+    ut_ltp = ((evidence_bundle.get("snapshot") or {}).get("upstox_tech") or {}).get("ltp")
+    if str(updated.get("recommended_action", "")) in _ACTIONABLE_LABELS and inv_px is not None and ut_ltp is not None:
+        try:
+            inv_f = float(inv_px)
+            ltp_f = float(ut_ltp)
+            if inv_f <= 0 or inv_f >= ltp_f:
+                contradictions.append(
+                    f"Invalid stop/invalidation_price {inv_f:.2f} vs LTP {ltp_f:.2f} for long setup"
+                )
+        except (TypeError, ValueError):
+            pass
     contradictions = list(dict.fromkeys(contradictions))
 
     # 4. Hard deterministic action caps (override LLM recommendation unconditionally)
@@ -235,6 +251,16 @@ def verify_evaluation(
             updated["recommended_action"] = capped_target
             action_downgraded = True
 
+    # Deterministic position sizing ceiling (LLM may downgrade size, never inflate it)
+    sizing = compute_position_sizing_cap(evidence_bundle, market_regime, red_flags)
+    final_act = str(updated.get("recommended_action", "SKIP"))
+    if final_act not in _ACTIONABLE_LABELS:
+        updated["size_tier"] = "NONE"
+    else:
+        updated["size_tier"] = cap_size_tier(updated.get("size_tier"), sizing["max_size_tier"])
+    updated["size_tier_cap"] = sizing["max_size_tier"]
+    updated["size_cap_reasons"] = sizing["reasons"]
+
     passed = not (unverified_nums or invalid_sources or contradictions)
     result = {
         "ticker": ticker,
@@ -247,6 +273,8 @@ def verify_evaluation(
         "gate_reasons": gate_reasons,
         "action_downgraded": action_downgraded,
         "final_action": updated["recommended_action"],
+        "size_tier": updated["size_tier"],
+        "size_tier_cap": updated["size_tier_cap"],
     }
     return updated, result
 
@@ -261,6 +289,7 @@ def verify_batch(
     min_conviction_for_action: int = 7,
     tolerance: float = 0.1,
     rel_tolerance: float = 0.01,
+    market_regime: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Filter to allowlisted tickers and verify every evaluation deterministically."""
     verified_evals: list[dict[str, Any]] = []
@@ -291,6 +320,7 @@ def verify_batch(
             min_conviction_for_action=min_conviction_for_action,
             tolerance=tolerance,
             rel_tolerance=rel_tolerance,
+            market_regime=market_regime,
         )
         verified_evals.append(updated)
         results.append(res)

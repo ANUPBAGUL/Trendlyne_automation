@@ -334,6 +334,7 @@ def compute_technicals_from_candles(
         return {"status": "empty", "technicals_summary": "No OHLCV data"}
 
     closes = [float(c["close"]) for c in candles]
+    opens = [float(c.get("open", c["close"])) for c in candles]
     highs = [float(c["high"]) for c in candles]
     lows = [float(c["low"]) for c in candles]
     vols = [float(c["volume"]) for c in candles]
@@ -368,6 +369,36 @@ def compute_technicals_from_candles(
         if avg_vol > 0:
             vol_ratio_20d = round(vols[-1] / avg_vol, 2)
     volume_partial = _is_partial_intraday_bar(str(candles[-1]["date"]), now_ist=now_ist)
+
+    # Liquidity (₹ Cr/day over last 20 completed bars), ATR-14 %, 20d swing range & gap-down risk
+    done_end = len(candles) - 1 if volume_partial and len(candles) > 1 else len(candles)
+    tv_slice = [
+        (closes[i] * vols[i]) / 1e7
+        for i in range(max(0, done_end - 20), done_end)
+        if vols[i] >= 0 and closes[i] > 0
+    ]
+    avg_tv_cr_20d = round(sum(tv_slice) / len(tv_slice), 2) if tv_slice else None
+
+    atr_14_pct = None
+    if len(candles) >= 15 and ltp > 0:
+        trs: list[float] = []
+        for i in range(len(candles) - 14, len(candles)):
+            prev_c = closes[i - 1]
+            tr = max(highs[i] - lows[i], abs(highs[i] - prev_c), abs(lows[i] - prev_c))
+            trs.append(tr)
+        atr_14_pct = round(((sum(trs) / len(trs)) / ltp) * 100.0, 2)
+
+    lookback_20 = min(len(candles), 20)
+    swing_low_20d = round(min(lows[-lookback_20:]), 2)
+    swing_high_20d = round(max(highs[-lookback_20:]), 2)
+
+    gap_downs: list[float] = []
+    for i in range(max(1, len(candles) - 20), len(candles)):
+        if closes[i - 1] > 0:
+            gap_pct = ((opens[i] - closes[i - 1]) / closes[i - 1]) * 100.0
+            if gap_pct < 0:
+                gap_downs.append(gap_pct)
+    max_gap_down_20d_pct = round(min(gap_downs), 2) if gap_downs else 0.0
 
     ret_1w = _period_return(closes, 5)
     ret_1m = _period_return(closes, 21)
@@ -411,6 +442,10 @@ def compute_technicals_from_candles(
         parts.append(f"Vol20d: {vol_ratio_20d:.2f}x{tag}")
     if rs_1m is not None:
         parts.append(f"RS1M: {rs_1m:+.1f}%")
+    if avg_tv_cr_20d is not None:
+        parts.append(f"TV20d: {avg_tv_cr_20d:.1f}Cr")
+    if atr_14_pct is not None:
+        parts.append(f"ATR14: {atr_14_pct:.1f}%")
 
     return {
         "status": "ok",
@@ -429,6 +464,11 @@ def compute_technicals_from_candles(
         "fall_from_52w_high_pct": fall_from_52w,
         "vol_ratio_20d": vol_ratio_20d,
         "volume_partial": volume_partial,
+        "avg_tv_cr_20d": avg_tv_cr_20d,
+        "atr_14_pct": atr_14_pct,
+        "swing_low_20d": swing_low_20d,
+        "swing_high_20d": swing_high_20d,
+        "max_gap_down_20d_pct": max_gap_down_20d_pct,
         "ret_1w_pct": ret_1w,
         "ret_1m_pct": ret_1m,
         "ret_3m_pct": ret_3m,

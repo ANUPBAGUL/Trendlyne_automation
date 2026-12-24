@@ -1091,5 +1091,73 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def get_bench_exposure_summary(
+    db_path: Path | None = None,
+    max_tickers: int = 12,
+) -> dict[str, Any]:
+    """Read-only compact summary of active Tracking Bench positions for agent portfolio awareness."""
+    fp = Path(db_path) if db_path is not None else DEFAULT_JOURNAL_DB
+    empty = {
+        "total_active": 0,
+        "status_counts": {},
+        "sector_counts": {},
+        "active_tickers": [],
+        "brief_text": "",
+    }
+    if not fp.exists():
+        return empty
+    try:
+        with sqlite3.connect(str(fp), timeout=10.0) as conn:
+            conn.row_factory = sqlite3.Row
+            tbl = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tracked_positions'"
+            ).fetchone()
+            if not tbl:
+                return empty
+            rows = conn.execute(
+                "SELECT ticker, sector, bench_state FROM tracked_positions "
+                "WHERE bench_state != 'ARCHIVED' ORDER BY updated_at DESC"
+            ).fetchall()
+    except sqlite3.Error:
+        return empty
+
+    if not rows:
+        return empty
+
+    status_counts: dict[str, int] = {}
+    sector_counts: dict[str, int] = {}
+    active_tickers: list[str] = []
+    for r in rows:
+        tk = str(r["ticker"] or "").strip().upper()
+        st = str(r["bench_state"] or "WAIT_FOR_ENTRY").strip().upper()
+        sec = str(r["sector"] or "").strip().upper()
+        if tk:
+            active_tickers.append(tk)
+        status_counts[st] = status_counts.get(st, 0) + 1
+        if sec:
+            sector_counts[sec] = sector_counts.get(sec, 0) + 1
+
+    st_txt = ", ".join(f"{k}={v}" for k, v in sorted(status_counts.items()))
+    top_secs = sorted(sector_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:4]
+    sec_txt = ", ".join(f"{k}({v})" for k, v in top_secs)
+    tk_txt = ", ".join(active_tickers[:max_tickers])
+    if len(active_tickers) > max_tickers:
+        tk_txt += f" (+{len(active_tickers) - max_tickers} more)"
+
+    brief_parts = [f"Active Bench ({len(active_tickers)}): {st_txt}"]
+    if sec_txt:
+        brief_parts.append(f"Bench Sectors: {sec_txt}")
+    if tk_txt:
+        brief_parts.append(f"Tracked Tickers: {tk_txt}")
+
+    return {
+        "total_active": len(active_tickers),
+        "status_counts": status_counts,
+        "sector_counts": sector_counts,
+        "active_tickers": active_tickers,
+        "brief_text": " | ".join(brief_parts),
+    }
+
+
 if __name__ == "__main__":
     sys.exit(main())
