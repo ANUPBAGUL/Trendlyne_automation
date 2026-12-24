@@ -29,7 +29,9 @@ from pydantic import BaseModel, Field
 
 import config
 import tools
+from tl_tools.approved import asm_gsm_guard
 from tl_tools.approved import external_sentiment
+from tl_tools.approved import global_macro
 from tl_tools.approved import market_events
 from tl_tools.approved import market_pulse as mp_tool
 from tl_tools.approved import nse_announcements
@@ -43,6 +45,7 @@ from tl_tools.core.rules import (
     classify_quality_and_timing,
     compute_market_regime,
     compute_news_reaction_flag,
+    format_market_context_brief,
     rank_candidates,
     scan_diff,
 )
@@ -67,6 +70,7 @@ class ResearchState(TypedDict, total=False):
     skipped_filters: list[str]
     market_pulse: dict[str, Any]
     market_regime: dict[str, Any]
+    asm_gsm_data: dict[str, Any]
     market_events: dict[str, Any]
     preferred_plugins: list[str]
     approved_plugins_used: list[dict[str, Any]]
@@ -655,6 +659,9 @@ def format_markdown_report(state: ResearchState, execution_logs: list[str] | Non
     if regime:
         reasons = "; ".join(regime.get("reasons") or [])
         lines.append(f"**Market Regime**: `{regime.get('stance', 'NEUTRAL')}` (score {regime.get('score', 0)}, quality `{regime.get('data_quality', 'unknown')}`) — {reasons}")
+    brief_md = format_market_context_brief(state.get("market_pulse"), regime)
+    if brief_md and len(brief_md.splitlines()) > 1:
+        lines.extend(["", "## Market Context Brief (Consumed by Agents)", ""] + [f"- {ln}" for ln in brief_md.splitlines()] + [""])
     if state.get("plan_summary"):
         lines.append(f"**Research Plan**: {state['plan_summary']}")
     lines.append(f"**Applied Filters**: `{json.dumps(filter_summary)}`")
@@ -923,6 +930,41 @@ def build_graph(
                 except Exception as exc:
                     logs.append(f"[sentiment] Skipped external sentiment ({type(exc).__name__})")
 
+            # Enrich global cross-asset macro (USD/INR, Brent, US10Y, DXY, Gold, S&P500 — 0 Trendlyne pages, 1h cache)
+            if screener_fn is None:
+                try:
+                    c_store_gm = cache_store if cache_store is not None else TTLCache()
+                    gm = global_macro.fetch_global_macro(cache=c_store_gm)
+                    if gm.get("status") in ("ok", "partial"):
+                        pulse["global_macro"] = gm
+                        if "global_macro" not in sources:
+                            sources.append("global_macro")
+                        bd = gm.get("backdrop") or {}
+                        logs.append(
+                            f"[global_macro] {bd.get('stance', 'NEUTRAL')} "
+                            f"(assets={len(gm.get('assets') or {})}, headwinds={len(bd.get('headwinds') or [])})"
+                        )
+                except Exception as exc:
+                    logs.append(f"[global_macro] Skipped ({type(exc).__name__})")
+
+            # Fetch active ASM/GSM surveillance list (1 page/day cached, 0 LLM tokens)
+            asm_data: dict[str, Any] = {}
+            if screener_fn is None:
+                try:
+                    c_store_asm = cache_store if cache_store is not None else TTLCache()
+                    if pages_used + 1 <= max_pages or c_store_asm.get(asm_gsm_guard.CACHE_KEY) is not None:
+                        asm_data = asm_gsm_guard.get_asm_gsm_list(cache=c_store_asm)
+                        if not asm_data.get("cache_hit") and asm_data.get("status") == "ok":
+                            pages_used += 1
+                        if asm_data.get("status") == "ok":
+                            if "asm_gsm" not in sources:
+                                sources.append("asm_gsm")
+                            logs.append(f"[asm_gsm] Loaded {asm_data.get('count', 0)} active surveillance ticker(s) (cache_hit={asm_data.get('cache_hit', False)})")
+                except tools.AuthRequiredError:
+                    raise
+                except Exception as exc:
+                    logs.append(f"[asm_gsm] Skipped ({type(exc).__name__})")
+
             regime = compute_market_regime(pulse if (pulse.get("status") == "ok" or pulse.get("nifty_trend")) else None)
             logs.append(f"[regime] {regime['stance']} (score={regime['score']})")
 
@@ -956,6 +998,7 @@ def build_graph(
             return {
                 "market_pulse": pulse,
                 "market_regime": regime,
+                "asm_gsm_data": asm_data,
                 "market_events": events_bundle,
                 "page_loads_used": pages_used,
                 "max_page_loads": max_pages,
@@ -1086,11 +1129,12 @@ def build_graph(
             if last_scr and rot_hint and rot_hint != last_scr
             else ""
         )
+        market_brief = format_market_context_brief(pulse, regime)
         human_msg = HumanMessage(
             content=(
                 f"Goal: {state['user_goal']}\n"
                 f"Investment Horizon: {hz_key} ({hz_profile.get('label', hz_key)})\n"
-                f"Market Regime: {json.dumps(regime)}\n"
+                f"Market Context:\n{market_brief}\n"
                 f"Playbook Rules:\n{rules_txt}{radar_txt}{rot_txt}\n"
                 f"Default filters: {json.dumps(base_filters)}\n"
                 f"Page budget remaining: {int(state.get('max_page_loads', 18)) - int(state.get('page_loads_used', 0))}"
@@ -1548,6 +1592,10 @@ def build_graph(
             for s in snapshots
             if str(s.get("ticker", "")).strip()
         }
+        pulse_ctx = state.get("market_pulse") or {}
+        sec_rot_ctx = pulse_ctx.get("sector_rotation") or []
+        asm_ctx = state.get("asm_gsm_data") or {}
+        market_brief = format_market_context_brief(pulse_ctx, regime)
         evidence_by_ticker: dict[str, dict[str, Any]] = {}
         valid_names: dict[str, str] = {}
         for row in candidates:
@@ -1561,6 +1609,8 @@ def build_graph(
                 "metrics": row,
                 "snapshot": snap_d,
                 "financials": snap_d.get("financials_yoy") or {},
+                "sector_rotation": sec_rot_ctx,
+                "surveillance": asm_gsm_guard.check_ticker_surveillance(t, asm_ctx),
             }
             flags = check_red_flags(bundle)
             bundle["red_flags"] = flags
@@ -1605,7 +1655,8 @@ def build_graph(
                 content=(
                     f"User Goal: {state['user_goal']}\n"
                     f"Attempt: {state['attempt']} | Screener: {state['selected_screener']} | "
-                    f"Horizon: {hz_key} | Market Regime: {regime.get('stance', 'NEUTRAL')}\n"
+                    f"Horizon: {hz_key}\n"
+                    f"Market Context:\n{market_brief}\n"
                     f"{hz_line}"
                     f"Pre-computed Red Flags: {json.dumps(red_flag_summary)}\n\n"
                     "Screener Metrics:\n"
@@ -1759,8 +1810,12 @@ def build_graph(
                         "Return REJECT only when a specific observed flaw breaks the thesis or indicates a value trap."
                     )
                 )
+                critic_brief = format_market_context_brief(state.get("market_pulse"), state.get("market_regime"))
                 human_msg = HumanMessage(
-                    content=f"Finalists to attack:\n{wrap_untrusted_data(finalist_bundles)}"
+                    content=(
+                        f"Market Context:\n{critic_brief}\n\n"
+                        f"Finalists to attack:\n{wrap_untrusted_data(finalist_bundles)}"
+                    )
                 )
                 try:
                     c_batch: CriticBatch = invoke_with_backoff(c_chain, [sys_msg, human_msg])

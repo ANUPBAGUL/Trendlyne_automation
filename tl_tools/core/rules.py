@@ -264,6 +264,99 @@ def compute_market_regime(pulse: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
+def format_market_context_brief(pulse: dict[str, Any] | None, regime: dict[str, Any] | None = None) -> str:
+    """Render a compact (~110-150 token) brief consuming EVERY collected market signal."""
+    p = pulse or {}
+    r = regime or {}
+    lines: list[str] = []
+
+    stance = r.get("stance", "NEUTRAL")
+    score = r.get("score", 0.0)
+    dq = r.get("data_quality", "missing")
+    miss = r.get("missing_signals") or []
+    miss_txt = f" | missing={','.join(miss)}" if miss else ""
+    lines.append(f"Regime: {stance} (score={score}, quality={dq}{miss_txt})")
+
+    idx = p.get("indices") or {}
+    if idx:
+        lines.append("Today Indices: " + ", ".join(f"{k} {v}" for k, v in idx.items()))
+    if p.get("gift_nifty_note"):
+        lines.append(f"Gift Nifty: {p['gift_nifty_note']}")
+
+    b = p.get("breadth") or {}
+    sb = p.get("sensex_breadth") or {}
+    b_parts: list[str] = []
+    if b.get("advances") is not None:
+        b_parts.append(f"NIFTY50 {b['advances']}A/{b['declines']}D (ratio {b.get('ratio')})")
+    if sb.get("advances") is not None:
+        b_parts.append(f"SENSEX {sb['advances']}A/{sb['declines']}D (ratio {sb.get('ratio')})")
+    if p.get("india_vix") is not None:
+        v5 = p.get("india_vix_chg_5d_pct")
+        v_txt = f"India VIX {p['india_vix']}" + (f" (5D {v5:+.1f}%)" if v5 is not None else "")
+        b_parts.append(v_txt)
+    fd = p.get("fii_dii_net_cr") or {}
+    if fd.get("fii") is not None or fd.get("dii") is not None:
+        b_parts.append(f"FII {fd.get('fii', 'n/a')} Cr / DII {fd.get('dii', 'n/a')} Cr")
+    if b_parts:
+        lines.append("Internals: " + " | ".join(b_parts))
+
+    broad = p.get("broad_indices") or {}
+    if broad:
+        as_of = p.get("broad_indices_as_of") or next((str(v.get("as_of") or "") for v in broad.values() if v.get("as_of")), "")
+        items = [
+            f"{k} 1M {v.get('ret_1m_pct'):+.1f}% (50D {v.get('pct_vs_dma50'):+.1f}%)"
+            for k, v in broad.items()
+            if v.get("ret_1m_pct") is not None and v.get("pct_vs_dma50") is not None
+        ]
+        if items:
+            lines.append(f"Cap Structure ({as_of}): " + "; ".join(items))
+
+    sec_rot = p.get("sector_rotation") or []
+    if sec_rot:
+        top3 = ", ".join(f"{s['sector']} {s['ret_1m_pct']:+.1f}%" for s in sec_rot[:3] if s.get("ret_1m_pct") is not None)
+        bot3 = ", ".join(f"{s['sector']} {s['ret_1m_pct']:+.1f}%" for s in reversed(sec_rot[-3:]) if s.get("ret_1m_pct") is not None)
+        lines.append(f"Sector Rotation (1M): Leading [{top3}] | Lagging [{bot3}]")
+    elif p.get("weak_sectors") or p.get("top_sectors"):
+        lines.append(f"Sectors: Top={p.get('top_sectors') or []} | Weak={p.get('weak_sectors') or []}")
+
+    gm = p.get("global_macro") or {}
+    if gm.get("assets"):
+        bd = gm.get("backdrop") or {}
+        a = gm["assets"]
+        m_bits = [f"{k} {v['price']} ({v['chg_1m_pct']:+.1f}%)" for k, v in a.items() if v.get("price") is not None and v.get("chg_1m_pct") is not None]
+        lines.append(f"Global Macro ({bd.get('stance', 'NEUTRAL')}): " + ", ".join(m_bits))
+
+    mmi = p.get("tickertape_mmi") or {}
+    cnn = p.get("cnn_fear_greed") or {}
+    s_bits: list[str] = []
+    if mmi.get("value") is not None:
+        s_bits.append(f"MMI {mmi['value']} ({mmi.get('zone', '')})")
+    if cnn.get("score") is not None:
+        s_bits.append(f"US CNN F&G {cnn['score']} ({cnn.get('rating', '')})")
+    if s_bits:
+        lines.append("Mood: " + " | ".join(s_bits))
+
+    nh = p.get("new_52w_high") or []
+    nl = p.get("new_52w_low") or []
+    if nh or nl:
+        lines.append(f"52W Extremes: High={','.join(nh[:5])} | Low={','.join(nl[:5])}")
+
+    return "\n".join(lines)
+
+
+_SECTOR_ALIAS_TO_INDEX: dict[str, tuple[str, ...]] = {
+    "IT": ("software", "it consulting", "it software", "it services", "tech"),
+    "PHARMA": ("pharma", "pharmaceutical", "biotech", "healthcare", "hospital"),
+    "AUTO": ("auto", "automobile", "tyre", "2/3 wheeler", "commercial vehicle"),
+    "METAL": ("metal", "mining", "steel", "iron", "aluminium", "copper", "zinc", "ferro"),
+    "FMCG": ("fmcg", "packaged food", "personal product", "household", "beverage", "tobacco"),
+    "PSU_BANK": ("psu bank", "public sector bank"),
+    "PVT_BANK": ("private bank", "banking", "banks"),
+    "ENERGY": ("oil", "gas", "energy", "power", "refiner", "petro"),
+    "REALTY": ("realty", "real estate", "property"),
+}
+
+
 def rank_candidates(
     rows: list[dict[str, Any]],
     preset: str = "quality",
@@ -716,6 +809,43 @@ def check_red_flags(bundle: dict[str, Any]) -> list[dict[str, str]]:
                     "detail": str(reaction.get("detail") or r_code),
                 }
             )
+
+    # SEBI/Exchange ASM & GSM surveillance guard (critical protection for under_valued smallcaps!)
+    surv = bundle.get("surveillance")
+    if isinstance(surv, dict) and surv:
+        term = str(surv.get("term") or "ASM").strip()
+        stage = str(surv.get("stage") or "").strip()
+        is_crit = "gsm" in term.lower() or ("long term" in term.lower() and any(s in stage.lower() for s in ("ii", "iii", "iv", "2", "3", "4")))
+        flags.append(
+            {
+                "code": "ASM_GSM_SURVEILLANCE",
+                "severity": "critical" if is_crit else "warning",
+                "detail": f"Active surveillance list: {term} {stage} (since {surv.get('entry_date') or 'n/a'}). High liquidity/margin risk.",
+            }
+        )
+
+    # Sector headwind guard: warns when stock belongs to a lagging sector below its 50 DMA
+    sec_rot = bundle.get("sector_rotation") or []
+    sec_txt = f"{metrics.get('Sector', '')} {metrics.get('Industry', '')}".lower().strip()
+    if sec_rot and sec_txt and len(sec_rot) >= 3:
+        bottom_3 = sec_rot[-3:]
+        for s_item in bottom_3:
+            s_code = str(s_item.get("sector") or "")
+            s_vs50 = _to_float(s_item.get("pct_vs_dma50"))
+            s_1m = _to_float(s_item.get("ret_1m_pct"))
+            aliases = _SECTOR_ALIAS_TO_INDEX.get(s_code, ())
+            if aliases and any(a in sec_txt for a in aliases) and s_vs50 is not None and s_vs50 < 0.0:
+                flags.append(
+                    {
+                        "code": "SECTOR_HEADWIND",
+                        "severity": "warning",
+                        "detail": (
+                            f"Stock sector matches lagging {s_code} index "
+                            f"(1M {s_1m:+.1f}%, {s_vs50:+.1f}% vs 50DMA)."
+                        ),
+                    }
+                )
+                break
 
     return flags
 
