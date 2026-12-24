@@ -64,6 +64,7 @@ class StartRunRequest(BaseModel):
     goal: str = Field(default="Find strong long-term compounders and swing breakouts", min_length=3, max_length=240)
     dry_run: bool = True
     report_only: bool = True
+    horizon: Literal["auto", "swing_1w", "positional_1m", "long_term"] = "auto"
     screener_override: str | None = None
     max_page_loads: int = Field(default=18, ge=4, le=25)
 
@@ -413,6 +414,7 @@ def api_config_screeners():
     return {
         "screeners": config.SCREENERS,
         "profiles": getattr(config, "SCREENER_PROFILES", {}),
+        "horizons": getattr(config, "HORIZON_PROFILES", {}),
         "watchlists": config.WATCHLISTS,
         "default_max_page_loads": int(config.LIMITS.get("max_page_loads", 18)),
         "filters": config.FILTERS,
@@ -787,6 +789,7 @@ def api_start_run(req: StartRunRequest):
             app_g = graph.build_graph(checkpointer=saver)
             init_state: dict[str, Any] = {
                 "user_goal": req.goal,
+                "horizon": req.horizon,
                 "attempt": 1,
                 "selected_screener": req.screener_override or "quality_growth",
                 "screener_override": req.screener_override,

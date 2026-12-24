@@ -670,6 +670,12 @@ async function renderLabView() {
   if (!state.screenersCfg) state.screenersCfg = await api("/api/config/screeners");
 
   const goalInp = el("input", { type: "text", style: "width:100%;", value: "Find strong long-term compounders and swing breakouts for next month" });
+  const horizons = state.screenersCfg.horizons || {};
+  const hzSel = el("select", { style: "width:100%;" },
+    Object.keys(horizons).length
+      ? Object.entries(horizons).map(([k, v]) => el("option", { value: k, text: v.label || k }))
+      : [el("option", { value: "auto", text: "Auto (Balanced by Regime)" })]
+  );
   const profiles = state.screenersCfg.profiles || {};
   const scrSel = el("select", { style: "width:100%;" }, [
     el("option", { value: "", text: "Auto (Commander decides from regime & mood)" }),
@@ -693,6 +699,7 @@ async function renderLabView() {
         method: "POST",
         body: JSON.stringify({
           goal: goalInp.value.trim(),
+          horizon: hzSel.value || "auto",
           dry_run: dryChk.checked,
           report_only: repChk.checked,
           screener_override: scrSel.value || null,
@@ -761,6 +768,7 @@ async function renderLabView() {
     el("div", { class: "card stack" }, [
       el("div", { style: "font-weight:700;", text: "Launch Scan (SSE Live Stream)" }),
       el("label", { class: "muted", text: "Research Goal" }), goalInp,
+      el("label", { class: "muted", text: "Investment Timeline / Horizon" }), hzSel,
       el("label", { class: "muted", text: "Screener Override" }), scrSel,
       el("div", { class: "row" }, [
         el("label", { class: "row" }, [dryChk, document.createTextNode("Dry-Run (no watchlist writes)")]),

@@ -131,6 +131,77 @@ FILTERS: dict[str, float | int | None] = {
     "min_volume_shock": None,
 }
 
+# Investment Timeline / Horizon Profiles (selectable from UI Run Lab & CLI --horizon)
+HORIZON_PROFILES: dict[str, dict[str, object]] = {
+    "auto": {
+        "label": "Auto (Balanced by Regime)",
+        "track_default": "long_term",
+        "rank_preset": "quality",
+        "filters": dict(FILTERS),
+        "preferred_screeners": [],
+        "journal_horizons": [30, 90, 180],
+        "analyst_guidance": "Match recommendation horizon naturally to each stock's quality and timing.",
+    },
+    "swing_1w": {
+        "label": "1-Week Swing (3–7 trading days)",
+        "track_default": "swing",
+        "rank_preset": "swing",
+        "filters": {
+            "min_dvm_durability": 50,
+            "min_valuation_score": 25,
+            "max_pe": 90.0,
+            "min_market_cap": 500.0,
+            "min_roe": None,
+            "min_volume_shock": None,
+        },
+        "preferred_screeners": ["rel_momentum_leaders", "momentum_breakout", "smart_money"],
+        "journal_horizons": [5, 10, 20],
+        "analyst_guidance": (
+            "1-WEEK SWING HORIZON (3-7 days): Prioritize fresh catalyst, RS1W/RS1M > 0, "
+            "healthy RSI 52-68, and completed-bar volume confirmation. Always state a tight "
+            "stop-loss/invalidation level and Day 5-7 time stop; never chase ALREADY_PRICED_IN spikes."
+        ),
+    },
+    "positional_1m": {
+        "label": "1–3 Month Positional",
+        "track_default": "swing",
+        "rank_preset": "momentum",
+        "filters": {
+            "min_dvm_durability": 55,
+            "min_valuation_score": 40,
+            "max_pe": 60.0,
+            "min_market_cap": 300.0,
+            "min_roe": None,
+            "min_volume_shock": None,
+        },
+        "preferred_screeners": ["rel_sector_compounders", "rel_momentum_leaders", "smart_money", "quality_growth"],
+        "journal_horizons": [20, 30, 60],
+        "analyst_guidance": (
+            "1-3 MONTH POSITIONAL HORIZON: Prioritize earnings beats, sector leadership, "
+            "trend above 50/200 DMA, and institutional accumulation with clear invalidation."
+        ),
+    },
+    "long_term": {
+        "label": "Long-Term Compounder (6–24m+)",
+        "track_default": "long_term",
+        "rank_preset": "long_term",
+        "filters": {
+            "min_dvm_durability": 60,
+            "min_valuation_score": 45,
+            "max_pe": 65.0,
+            "min_market_cap": 500.0,
+            "min_roe": None,
+            "min_volume_shock": None,
+        },
+        "preferred_screeners": ["quality_growth", "ocf_compounders_5y", "rel_sector_compounders", "self_pe_reset_compounders", "backup_value"],
+        "journal_horizons": [90, 180, 365],
+        "analyst_guidance": (
+            "LONG-TERM HORIZON (6-24m+): Prioritize durable ROE/ROCE, 5Y operating cashflow, "
+            "low debt/pledge, healthy ICR, and self-PE reset vs historical average."
+        ),
+    },
+}
+
 # Hard safety bounds enforced when merging LLM filter overrides (prevents loosening disqualifiers)
 FILTER_BOUNDS: dict[str, tuple[float | None, float | None]] = {
     "min_dvm_durability": (30.0, 95.0),

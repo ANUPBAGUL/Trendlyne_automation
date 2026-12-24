@@ -56,6 +56,7 @@ from tl_tools.registry import render_tool_menu
 
 class ResearchState(TypedDict, total=False):
     user_goal: str
+    horizon: str
     attempt: int
     selected_screener: str
     screener_override: str | None
@@ -538,6 +539,9 @@ def format_markdown_report(state: ResearchState, execution_logs: list[str] | Non
         f"**Goal**: {state.get('user_goal', '')}",
         f"**Screener**: `{state.get('selected_screener', '')}` (Attempt {state.get('attempt', 1)}, Preset `{state.get('rank_preset', 'quality')}`)",
     ]
+    hz = str(state.get("horizon") or "auto")
+    hz_label = (getattr(config, "HORIZON_PROFILES", {}).get(hz) or {}).get("label", hz)
+    lines.append(f"**Timeline / Horizon**: `{hz}` ({hz_label})")
     if regime:
         reasons = "; ".join(regime.get("reasons") or [])
         lines.append(f"**Market Regime**: `{regime.get('stance', 'NEUTRAL')}` (score {regime.get('score', 0)}, quality `{regime.get('data_quality', 'unknown')}`) — {reasons}")
@@ -851,14 +855,23 @@ def build_graph(
                 + ["[commander] ERROR: No configured screener URLs found in config.SCREENERS."],
             }
 
-        base_filters = dict(config.FILTERS)
+        hz_key = str(state.get("horizon") or "auto")
+        hz_profiles = getattr(config, "HORIZON_PROFILES", {})
+        hz_profile = hz_profiles.get(hz_key) or hz_profiles.get("auto") or {}
+        base_filters = _safe_merge_filters(dict(config.FILTERS), hz_profile.get("filters") or {})
         regime = state.get("market_regime") or compute_market_regime(None)
         pulse = state.get("market_pulse") or {}
         stance = str(regime.get("stance", "NEUTRAL"))
         defensive = is_defensive_market(regime, pulse)
+        hz_goal_hint = str(state.get("user_goal") or "")
+        if hz_key == "swing_1w" and "swing" not in hz_goal_hint.lower():
+            hz_goal_hint = f"{hz_goal_hint} swing breakout".strip()
         default_screener = choose_default_screener_for_regime(
-            regime, available, user_goal=str(state.get("user_goal") or ""), pulse=pulse
+            regime, available, user_goal=hz_goal_hint, pulse=pulse
         )
+        hz_prefs = [k for k in (hz_profile.get("preferred_screeners") or []) if k in available]
+        if hz_prefs and not defensive and hz_key != "auto":
+            default_screener = hz_prefs[0]
         playbook_rules = load_matching_playbook_rules(stance)
         profiles = getattr(config, "SCREENER_PROFILES", {})
 
@@ -932,6 +945,7 @@ def build_graph(
         human_msg = HumanMessage(
             content=(
                 f"Goal: {state['user_goal']}\n"
+                f"Investment Horizon: {hz_key} ({hz_profile.get('label', hz_key)})\n"
                 f"Market Regime: {json.dumps(regime)}\n"
                 f"Playbook Rules:\n{rules_txt}{radar_txt}{rot_txt}\n"
                 f"Default filters: {json.dumps(base_filters)}\n"
@@ -1429,11 +1443,15 @@ def build_graph(
                 for t, b in evidence_by_ticker.items()
                 if b["red_flags"]
             }
+            hz_key = str(state.get("horizon") or "auto")
+            hz_guidance = str((getattr(config, "HORIZON_PROFILES", {}).get(hz_key) or {}).get("analyst_guidance") or "")
+            hz_line = f"Horizon Guidance: {hz_guidance}\n" if hz_guidance else ""
             human_msg = HumanMessage(
                 content=(
                     f"User Goal: {state['user_goal']}\n"
                     f"Attempt: {state['attempt']} | Screener: {state['selected_screener']} | "
-                    f"Market Regime: {regime.get('stance', 'NEUTRAL')}\n"
+                    f"Horizon: {hz_key} | Market Regime: {regime.get('stance', 'NEUTRAL')}\n"
+                    f"{hz_line}"
                     f"Pre-computed Red Flags: {json.dumps(red_flag_summary)}\n\n"
                     "Screener Metrics:\n"
                     f"{wrap_untrusted_data(candidates)}\n\n"
@@ -1740,6 +1758,12 @@ def main() -> int:
         action="store_true",
         help="Non-interactive mode for scheduled runs: save report without blocking on input()",
     )
+    parser.add_argument(
+        "--horizon",
+        choices=("auto", "swing_1w", "positional_1m", "long_term"),
+        default="auto",
+        help="Investment timeline profile (auto|swing_1w|positional_1m|long_term)",
+    )
     parser.add_argument("--yes", action="store_true", help="Auto-approve prompt (use with caution)")
     args = parser.parse_args()
 
@@ -1758,6 +1782,7 @@ def main() -> int:
         if not args.resume:
             initial_state: ResearchState = {
                 "user_goal": args.goal,
+                "horizon": args.horizon,
                 "attempt": 1,
                 "selected_screener": "quality_growth",
                 "active_filters": dict(config.FILTERS),
