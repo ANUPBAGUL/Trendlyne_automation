@@ -1198,12 +1198,19 @@ def build_graph(
                 chosen = default_screener
                 screener_overridden = True
                 guard_note = f" [defensive guardrail overrode '{orig}' -> '{chosen}']"
-            # Deterministic goal/horizon vs screener sanity check
-            intent_blob = f"{state.get('user_goal', '')} {summary}".lower()
-            wants_long_term = hz_key == "long_term" or any(
-                k in intent_blob for k in ("long-term", "long term", "compounder", "multibagger", "1-2 year", "24m")
-            )
-            wants_swing = (hz_key == "swing_1w" or any(k in intent_blob for k in ("swing", "breakout", "1-week", "1 week"))) and not wants_long_term
+            # Deterministic goal/horizon vs screener sanity check (explicit hz_key wins over LLM prose)
+            if hz_key == "long_term":
+                wants_long_term, wants_swing = True, False
+            elif hz_key == "swing_1w":
+                wants_long_term, wants_swing = False, True
+            else:
+                intent_blob = f"{state.get('user_goal', '')} {summary}".lower()
+                wants_long_term = any(
+                    k in intent_blob for k in ("long-term", "long term", "compounder", "multibagger", "1-2 year", "24m")
+                )
+                wants_swing = any(
+                    k in intent_blob for k in ("swing", "breakout", "1-week", "1 week")
+                ) and not wants_long_term
             if not screener_overridden and wants_long_term and (profiles.get(chosen) or {}).get("breakout_risk"):
                 non_bo = [k for k in hz_prefs if not (profiles.get(k) or {}).get("breakout_risk")]
                 fallback_lt = (

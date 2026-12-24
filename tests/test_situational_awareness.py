@@ -258,3 +258,63 @@ def test_session_header_commander_guard_critic_context_and_vol_sizing():
     assert "leading" in seen_critic and "METAL" in seen_critic
     assert out["evaluations"][0]["suggested_weight_pct"] is not None
 
+
+
+def test_explicit_swing_horizon_ignores_compounder_prose_and_starter_clamps_weight(tmp_path: Path):
+    """Explicit horizon='swing_1w' must NOT flip to long_term if LLM prose mentions 'compounder'."""
+    from tl_tools.core.rules import compute_deterministic_position_plan
+    from tl_tools.approved import market_pulse as mp_mod
+    from tl_tools.approved import upstox_data
+    from tl_tools.core.cache import TTLCache
+
+    class FakeSwingProseCmd:
+        def invoke(self, _msgs):
+            return graph.CommanderDecision(
+                selected_screener="under_valued",
+                rank_preset="value",
+                filter_overrides={},
+                plan_summary="Find swing compounders breaking out",
+            )
+
+    app = graph.build_graph(
+        screener_fn=lambda *_a, **_kw: [],
+        market_pulse_fn=lambda: {"status": "ok", "indices": {"NIFTY50": "+0.8%"}, "india_vix": 12.0},
+        commander_chain=FakeSwingProseCmd(),
+    )
+    out = app.invoke(
+        {"user_goal": "1-week setup", "horizon": "swing_1w", "attempt": 1, "active_filters": {}},
+        config={"configurable": {"thread_id": "swing_hz_wins"}},
+    )
+    assert out["selected_screener"] not in ("under_valued", "backup_value")
+    assert any("swing guardrail overrode" in ln for ln in out["execution_logs"])
+
+    # STARTER cap (LOW_LIQUIDITY) must clamp suggested_weight_pct <= 2.9% (never STARTER ~5.6%)
+    bundle_liq = {
+        "metrics": {},
+        "snapshot": {
+            "url": "https://trendlyne.com/equity/1/ILLIQ/illiq/",
+            "upstox_tech": {"ltp": 100.0, "atr_14_pct": 2.5, "swing_low_20d": 92.0, "avg_tv_cr_20d": 0.5},
+        },
+        "red_flags": [],
+    }
+    warn = [{"code": "LOW_LIQUIDITY", "severity": "warning", "detail": "thin volume"}]
+    plan_liq = compute_deterministic_position_plan(bundle_liq, {"stance": "RISK_ON"}, warn, {"invalidation_price": 90.0})
+    assert plan_liq["size_tier"] == "STARTER"
+    assert plan_liq["size_tier_cap"] == "STARTER"
+    assert plan_liq["suggested_weight_pct"] <= 2.9
+
+    # Cached market_pulse missing india_vix backfills cleanly via Upstox VIX
+    cache = TTLCache(db_path=tmp_path / "mp.db")
+    cache.set(mp_mod.CACHE_KEY, {"status": "ok", "indices": {"NIFTY50": "+0.2%"}, "india_vix": None}, ttl_sec=600)
+    orig_fetch = upstox_data.fetch_daily_candles
+    try:
+        upstox_data.fetch_daily_candles = lambda *_a, **_kw: (
+            [{"date": f"2026-12-{10+i:02d}", "close": 14.0 + i * 0.2} for i in range(6)],
+            "ok",
+        )
+        mp_out = mp_mod.get_market_pulse(cache=cache)
+        assert mp_out["india_vix"] == 15.0
+        assert mp_out["india_vix_source"] == "upstox"
+        assert cache.get(mp_mod.CACHE_KEY)["india_vix"] == 15.0
+    finally:
+        upstox_data.fetch_daily_candles = orig_fetch

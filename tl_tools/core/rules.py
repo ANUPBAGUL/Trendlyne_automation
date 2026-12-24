@@ -1275,6 +1275,12 @@ def compute_deterministic_position_plan(
     else:
         raw_tier = "FULL"
     final_tier = cap_size_tier(raw_tier, max_tier)
+    # Keep numeric weight mathematically consistent with the capped tier ceiling
+    tier_ceilings = {"NONE": 0.0, "STARTER": 2.9, "HALF": 6.4, "FULL": max_single_weight_pct}
+    tier_cap_wt = tier_ceilings.get(final_tier, max_single_weight_pct)
+    if wt > tier_cap_wt:
+        wt = round(tier_cap_wt, 1)
+        basis_bits.append(f"capped {final_tier} <= {wt:.1f}%")
 
     return {
         "size_tier": final_tier,

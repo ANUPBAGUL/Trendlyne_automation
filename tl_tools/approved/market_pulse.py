@@ -8,6 +8,7 @@ DOM extraction if any field reports unavailable.
 from __future__ import annotations
 
 import json
+import logging
 import re
 from datetime import datetime
 from typing import Any
@@ -210,6 +211,29 @@ def parse_market_pulse_from_text(
     return _cap_dict(pulse, max_chars=cap)
 
 
+def _backfill_upstox_vix(pulse: dict[str, Any], store: TTLCache) -> bool:
+    """Backfill India VIX from read-only Upstox V3 when omitted by Trendlyne Markets Today."""
+    if pulse.get("india_vix") is not None:
+        return False
+    try:
+        from tl_tools.approved import upstox_data
+
+        v_candles, v_st = upstox_data.fetch_daily_candles(
+            upstox_data.INDIA_VIX_KEY, days=30, cache=store
+        )
+        if v_st in ("ok", "cache_hit") and v_candles:
+            latest_vix = round(float(v_candles[-1]["close"]), 2)
+            pulse["india_vix"] = latest_vix
+            pulse["india_vix_source"] = "upstox"
+            if len(v_candles) >= 6 and float(v_candles[-6]["close"]) > 0:
+                prev_vix = float(v_candles[-6]["close"])
+                pulse["india_vix_chg_5d_pct"] = round(((latest_vix - prev_vix) / prev_vix) * 100.0, 2)
+            return True
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Upstox India VIX fallback failed: %s", exc)
+    return False
+
+
 def get_market_pulse(
     cache: TTLCache | None = None,
     *,
@@ -226,6 +250,8 @@ def get_market_pulse(
         if cached is not None:
             out = dict(cached)
             out["cache_hit"] = True
+            if _backfill_upstox_vix(out, store) and out.get("status") == "ok":
+                store.set(CACHE_KEY, out, ttl_sec=ttl_sec)
             return out
 
     with tools.open_trendlyne_page() as page:
@@ -240,23 +266,7 @@ def get_market_pulse(
         pulse = parse_market_pulse_from_text(body_text, url=page.url)
         pulse["cache_hit"] = False
 
-    # Trendlyne Markets Today omits India VIX from body text; fall back to read-only Upstox VIX
-    if pulse.get("india_vix") is None:
-        try:
-            from tl_tools.approved import upstox_data
-
-            v_candles, v_st = upstox_data.fetch_daily_candles(
-                upstox_data.INDIA_VIX_KEY, days=30, cache=store
-            )
-            if v_st in ("ok", "cache_hit") and v_candles:
-                latest_vix = round(float(v_candles[-1]["close"]), 2)
-                pulse["india_vix"] = latest_vix
-                pulse["india_vix_source"] = "upstox"
-                if len(v_candles) >= 6 and float(v_candles[-6]["close"]) > 0:
-                    prev_vix = float(v_candles[-6]["close"])
-                    pulse["india_vix_chg_5d_pct"] = round(((latest_vix - prev_vix) / prev_vix) * 100.0, 2)
-        except Exception:
-            pass
+    _backfill_upstox_vix(pulse, store)
 
     if pulse.get("status") == "ok":
         store.set(CACHE_KEY, pulse, ttl_sec=ttl_sec)
