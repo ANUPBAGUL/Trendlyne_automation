@@ -42,3 +42,8 @@ def test_new_dashboard_endpoints_respond_cleanly():
     cur_data = r_cur.json()
     plugin_names = {p["name"] for p in cur_data.get("approved_plugins", [])}
     assert {"ocf_compounders_5y", "rel_sector_compounders", "self_pe_reset_compounders"}.issubset(plugin_names)
+
+    r_bn = client.get("/api/bench")
+    assert r_bn.status_code == 200
+    assert "positions" in r_bn.json()
+    assert "cap" in r_bn.json()

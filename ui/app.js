@@ -15,6 +15,7 @@ const state = {
 const VIEW_META = {
   story: ["Research Story", "Honest step-by-step conversation across nodes, critics, and zero-token guards"],
   shortlist: ["Recommended Stocks", "All unique flagged picks grouped by Priority, Radar (Wait-for-Entry), and Alert Only"],
+  bench: ["Tracking Bench", "Persistent lifecycle tracker (0 LLM tokens, completed Upstox EOD bars, 2-close hysteresis)"],
   dossier: ["Stock Dossier", "Unified view of cached DVM, Upstox technicals, BSE/NSE filings, Trendlyne tabs, and journal"],
   radar: ["Radar & Audit", "Zero-token Event Radar (priced-in checks) and Cross-Source Forensic Auditor"],
   backtests: ["Backtest Lab", "13.8-year Trendlyne forensic leaderboard (Net 1% RT, Ex-Top5%, Tax, Drawdown & Liquidity)"],
@@ -108,6 +109,7 @@ function switchView(name) {
 
   if (name === "story") renderStoryView();
   else if (name === "shortlist") renderShortlistView();
+  else if (name === "bench") renderBenchView();
   else if (name === "dossier") renderDossierView(state.activeTicker);
   else if (name === "radar") renderRadarView();
   else if (name === "backtests") renderBacktestsView();
@@ -663,6 +665,180 @@ function buildSparklineCard(ticker, candles) {
     ]),
     svg,
   ]);
+}
+
+// ---------------------------------------------------------------------------
+// 2a. TRACKING BENCH VIEW (Persistent Lifecycle — zero innerHTML)
+// ---------------------------------------------------------------------------
+const benchFilter = { state: "", includeArchived: false };
+
+function badgeClassForBenchState(st) {
+  if (st === "ENTRY_READY" || st === "HOLDING") return "green";
+  if (st === "PULLBACK_ZONE" || st === "PROFIT_REVIEW") return "sky";
+  if (st === "EXIT_REVIEW" || st === "STALE_REVIEW") return "rose";
+  return "amber";
+}
+
+async function renderBenchView() {
+  const host = document.getElementById("view-bench");
+  clear(host);
+  host.appendChild(el("div", { class: "muted", text: "Loading Tracking Bench..." }));
+  let data;
+  try {
+    const qs = new URLSearchParams();
+    if (benchFilter.state) qs.set("state", benchFilter.state);
+    if (benchFilter.includeArchived) qs.set("include_archived", "true");
+    data = await api(`/api/bench?${qs.toString()}`);
+  } catch (err) {
+    clear(host);
+    host.appendChild(el("div", { class: "card", text: `Error: ${err.message}` }));
+    return;
+  }
+  clear(host);
+
+  const counts = data.counts || {};
+  host.appendChild(el("div", { class: "grid-4" }, [
+    makeStat("Active Bench", `${data.total_active || 0} / ${data.cap || 40}`, "unique vetted tickers"),
+    makeStat("Entry Ready", String(counts.ENTRY_READY || 0), "2-close confirmed"),
+    makeStat("Pullback Zone", String(counts.PULLBACK_ZONE || 0), "near 50DMA support"),
+    makeStat("Holding / Exit Rev", `${counts.HOLDING || 0} / ${counts.EXIT_REVIEW || 0}`, "post-entry stop watch"),
+  ]));
+
+  const syncBtn = el("button", {
+    class: "ghost-btn",
+    text: "Sync From Journal",
+    onclick: async () => {
+      try {
+        const res = await api("/api/bench/sync", { method: "POST" });
+        toast(`Enrolled ${res.enrolled?.length || 0}, refreshed ${res.refreshed?.length || 0}`, "ok");
+        renderBenchView();
+      } catch (e) { toast(`Sync failed: ${e.message}`, "err"); }
+    },
+  });
+  const checkBtn = el("button", {
+    class: "btn",
+    text: "Run EOD Check (0 tokens)",
+    onclick: async () => {
+      checkBtn.disabled = true;
+      checkBtn.textContent = "Checking Upstox...";
+      try {
+        const res = await api("/api/bench/check", { method: "POST", body: JSON.stringify({ send_telegram: false }) });
+        toast(`Checked ${res.checked || 0} | ${res.transitions?.length || 0} transition(s) | status=${res.status}`, res.status === "ok" ? "ok" : "warn");
+        renderBenchView();
+      } catch (e) { toast(`Check failed: ${e.message}`, "err"); }
+      finally { checkBtn.disabled = false; checkBtn.textContent = "Run EOD Check (0 tokens)"; }
+    },
+  });
+
+  const stateSel = el("select", {}, [
+    ["", "All Active States"],
+    ["ENTRY_READY", "ENTRY_READY"],
+    ["PULLBACK_ZONE", "PULLBACK_ZONE"],
+    ["WAIT_FOR_ENTRY", "WAIT_FOR_ENTRY"],
+    ["HOLDING", "HOLDING"],
+    ["EXIT_REVIEW", "EXIT_REVIEW"],
+    ["PROFIT_REVIEW", "PROFIT_REVIEW"],
+    ["STALE_REVIEW", "STALE_REVIEW"],
+    ["ARCHIVED", "ARCHIVED"],
+  ].map(([val, lbl]) => el("option", { value: val, text: lbl })));
+  stateSel.value = benchFilter.state;
+  stateSel.addEventListener("change", () => {
+    benchFilter.state = stateSel.value;
+    benchFilter.includeArchived = stateSel.value === "ARCHIVED";
+    renderBenchView();
+  });
+
+  host.appendChild(el("div", { class: "card", style: "margin-top:14px;" }, [
+    el("div", { class: "between" }, [
+      el("div", { class: "row" }, [syncBtn, checkBtn]),
+      el("div", { class: "row" }, [stateSel]),
+    ]),
+  ]));
+
+  const rows = data.positions || [];
+  if (!rows.length) {
+    host.appendChild(el("div", { class: "card", style: "margin-top:14px;", text: "No tracked positions in this filter. Click 'Sync From Journal' to enroll vetted A/B picks." }));
+    return;
+  }
+
+  const tb = el("tbody");
+  for (const p of rows) {
+    const retCall = p.ret_since_call_pct !== null && p.ret_since_call_pct !== undefined
+      ? `${p.ret_since_call_pct >= 0 ? "+" : ""}${p.ret_since_call_pct.toFixed(1)}%` : "—";
+    const buyBtn = p.bench_state !== "HOLDING" && p.bench_state !== "ARCHIVED"
+      ? el("button", {
+          class: "ok-btn",
+          style: "padding:4px 8px;font-size:11px;",
+          text: "Bought",
+          onclick: async () => {
+            const raw = window.prompt(`Entry price for ${p.ticker} (default ${p.last_ltp || p.first_called_price || ""}):`, String(p.last_ltp || p.first_called_price || ""));
+            if (raw === null) return;
+            const px = Number(raw);
+            if (!Number.isFinite(px) || px <= 0) return toast("Invalid price", "err");
+            try {
+              await api(`/api/bench/${encodeURIComponent(p.ticker)}/action`, { method: "POST", body: JSON.stringify({ action: "buy", price: px }) });
+              toast(`Marked ${p.ticker} HOLDING @ ₹${px}`, "ok");
+              renderBenchView();
+            } catch (e) { toast(e.message, "err"); }
+          },
+        })
+      : null;
+    const archBtn = p.bench_state !== "ARCHIVED"
+      ? el("button", {
+          class: "ghost-btn",
+          style: "padding:4px 8px;font-size:11px;",
+          text: "Archive",
+          onclick: async () => {
+            if (!window.confirm(`Archive ${p.ticker}?`)) return;
+            try {
+              await api(`/api/bench/${encodeURIComponent(p.ticker)}/action`, { method: "POST", body: JSON.stringify({ action: "archive" }) });
+              toast(`Archived ${p.ticker}`, "ok");
+              renderBenchView();
+            } catch (e) { toast(e.message, "err"); }
+          },
+        })
+      : el("button", {
+          class: "ghost-btn",
+          style: "padding:4px 8px;font-size:11px;",
+          text: "Re-activate",
+          onclick: async () => {
+            try {
+              await api(`/api/bench/${encodeURIComponent(p.ticker)}/action`, { method: "POST", body: JSON.stringify({ action: "reactivate" }) });
+              toast(`Re-activated ${p.ticker}`, "ok");
+              renderBenchView();
+            } catch (e) { toast(e.message, "err"); }
+          },
+        });
+    const histBtn = el("button", {
+      class: "ghost-btn",
+      style: "padding:4px 8px;font-size:11px;",
+      text: "Log",
+      onclick: async () => {
+        try {
+          const ev = await api(`/api/bench/${encodeURIComponent(p.ticker)}/events`);
+          openDrawer(`${p.ticker} — Lifecycle History`, { position: p, events: ev.events });
+        } catch (e) { toast(e.message, "err"); }
+      },
+    });
+    const flagsBox = el("div", { class: "badges-row", style: "margin:0;" }, [
+      ...(p.flags || []).slice(0, 3).map((f) => el("span", { class: "badge amber", style: "font-size:10px;", text: f })),
+      p.data_status && p.data_status !== "OK" ? el("span", { class: "badge rose", style: "font-size:10px;", text: p.data_status }) : null,
+    ]);
+    tb.appendChild(el("tr", {}, [
+      el("td", {}, el("button", { class: "ticker-link", style: "font-size:12.5px;", text: p.ticker, onclick: () => { state.activeTicker = p.ticker; switchView("dossier"); } })),
+      el("td", {}, el("span", { class: `badge ${badgeClassForBenchState(p.bench_state)}`, text: p.bench_state })),
+      el("td", { class: "mono", text: `${p.quality_grade || "?"} / ${p.horizon}` }),
+      el("td", { class: "mono", text: p.last_ltp ? `₹${Number(p.last_ltp).toFixed(1)}` : "—" }),
+      el("td", { class: "mono", text: p.rsi_14 ? Number(p.rsi_14).toFixed(1) : "—" }),
+      el("td", { class: "mono", text: retCall }),
+      el("td", {}, flagsBox),
+      el("td", {}, el("div", { class: "row", style: "gap:4px;" }, [buyBtn, archBtn, histBtn])),
+    ]));
+  }
+  host.appendChild(el("div", { class: "table-wrap", style: "margin-top:14px;" }, el("table", {}, [
+    el("thead", {}, el("tr", {}, ["Ticker", "State", "Grade/Hz", "LTP", "RSI", "vs Call", "Flags", "Actions"].map((h) => el("th", { text: h })))),
+    tb,
+  ])));
 }
 
 // ---------------------------------------------------------------------------

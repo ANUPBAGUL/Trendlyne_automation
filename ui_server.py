@@ -39,6 +39,7 @@ from pydantic import BaseModel, Field
 
 import audit_report
 import backtest_lab
+import bench_tracker
 import config
 import event_radar
 import graph
@@ -107,6 +108,18 @@ class EventRadarRunRequest(BaseModel):
 class AuditRunRequest(BaseModel):
     tickers: str = Field(default="", max_length=240)
     max_stocks: int = Field(default=4, ge=1, le=8)
+
+
+class BenchActionRequest(BaseModel):
+    action: Literal["buy", "sell", "archive", "reactivate", "mark_audited", "note"]
+    price: float | None = None
+    entry_date: str | None = None
+    horizon: Literal["swing_1w", "positional_1m", "long_term"] | None = None
+    note: str = Field(default="", max_length=240)
+
+
+class BenchCheckRequest(BaseModel):
+    send_telegram: bool = False
 
 
 app = FastAPI(title="Trendlyne Research Desk", docs_url=None, redoc_url=None)
@@ -1128,6 +1141,64 @@ def api_run_cross_source_audit(req: AuditRunRequest):
         return _safe_json(res)
     finally:
         _RUN_LOCK.release()
+
+
+# ---------------------------------------------------------------------------
+# Persistent Tracking Bench endpoints (0 LLM tokens, Upstox V3 EOD only)
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/bench")
+def api_get_bench(state: str = Query(default=""), include_archived: bool = Query(default=False)):
+    bt = bench_tracker.BenchTracker(JOURNAL_DB)
+    all_active = bt.list_positions(include_archived=False)
+    counts: dict[str, int] = {}
+    for p in all_active:
+        st = str(p.get("bench_state") or "WAIT_FOR_ENTRY")
+        counts[st] = counts.get(st, 0) + 1
+    rows = bt.list_positions(state=state or None, include_archived=include_archived)
+    return _safe_json({"positions": rows, "counts": counts, "total_active": len(all_active), "cap": bench_tracker.DEFAULT_BENCH_CAP})
+
+
+@app.post("/api/bench/sync")
+def api_bench_sync():
+    bt = bench_tracker.BenchTracker(JOURNAL_DB)
+    return _safe_json(bt.sync_from_journal())
+
+
+@app.post("/api/bench/check")
+def api_bench_check(req: BenchCheckRequest):
+    bt = bench_tracker.BenchTracker(JOURNAL_DB)
+    regime = bench_tracker._detect_current_regime()
+    res = bt.run_check(regime_stance=regime, send_telegram=req.send_telegram)
+    return _safe_json({**res, "regime": regime})
+
+
+@app.get("/api/bench/{ticker}/events")
+def api_bench_events(ticker: str):
+    bt = bench_tracker.BenchTracker(JOURNAL_DB)
+    sym = re.sub(r"[^A-Z0-9._-]+", "", ticker.strip().upper())
+    return _safe_json({"ticker": sym, "events": bt.get_events(sym)})
+
+
+@app.post("/api/bench/{ticker}/action")
+def api_bench_action(ticker: str, req: BenchActionRequest):
+    bt = bench_tracker.BenchTracker(JOURNAL_DB)
+    sym = re.sub(r"[^A-Z0-9._-]+", "", ticker.strip().upper())
+    try:
+        res = bt.apply_user_action(
+            sym,
+            req.action,
+            price=req.price,
+            entry_date=req.entry_date,
+            horizon=req.horizon,
+            note=req.note,
+        )
+        return _safe_json(res)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 def main() -> None:
