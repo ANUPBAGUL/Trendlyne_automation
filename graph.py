@@ -1821,11 +1821,25 @@ def main() -> int:
                     str(r.get("ticker", "")).strip().upper(): r
                     for r in state_vals.get("filtered_candidates", [])
                 }
+                snaps_map = {
+                    str(s.get("ticker", "")).strip().upper(): s
+                    for s in state_vals.get("deep_snapshots", [])
+                }
                 regime_stance = (state_vals.get("market_regime") or {}).get("stance", "NEUTRAL")
                 entries = []
                 for e in state_vals.get("evaluations", []):
                     t = str(e.get("ticker", "")).upper()
                     row = cands_map.get(t, {})
+                    snap = snaps_map.get(t, {})
+                    ltp = (
+                        row.get("LTP")
+                        or row.get("Current Price")
+                        or row.get("Last Price")
+                        or row.get("Close")
+                        or row.get("CMP")
+                        or snap.get("ltp")
+                        or (snap.get("upstox") or {}).get("latest_close")
+                    )
                     entries.append(
                         {
                             "ticker": t,
@@ -1834,7 +1848,7 @@ def main() -> int:
                             "is_bfsi": e.get("is_bfsi", False),
                             "track": e.get("track", "long_term"),
                             "regime": regime_stance,
-                            "ltp_at_call": row.get("LTP"),
+                            "ltp_at_call": ltp,
                             "quality_grade": e.get("quality_grade", ""),
                             "entry_timing": e.get("entry_timing", ""),
                             "conviction_score": e.get("conviction_score"),
@@ -1849,8 +1863,8 @@ def main() -> int:
                     )
                 if entries:
                     journal.log_entries(thread_id, entries)
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"[journal] warning: failed to persist entries: {exc}")
 
         if "executor" in (snapshot.next or ()):
             _print_approval_table(state_vals)
