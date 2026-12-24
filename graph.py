@@ -1838,6 +1838,7 @@ def main() -> int:
                         or row.get("Close")
                         or row.get("CMP")
                         or snap.get("ltp")
+                        or (snap.get("upstox_tech") or {}).get("ltp")
                         or (snap.get("upstox") or {}).get("latest_close")
                     )
                     entries.append(

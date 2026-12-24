@@ -174,7 +174,7 @@ HORIZON_PROFILES: dict[str, dict[str, object]] = {
             "min_roe": None,
             "min_volume_shock": None,
         },
-        "preferred_screeners": ["rel_sector_compounders", "rel_momentum_leaders", "smart_money", "quality_growth"],
+        "preferred_screeners": ["rel_sector_compounders", "under_valued", "rel_momentum_leaders", "smart_money", "quality_growth"],
         "journal_horizons": [20, 30, 60],
         "analyst_guidance": (
             "1-3 MONTH POSITIONAL HORIZON: Prioritize earnings beats, sector leadership, "
@@ -193,7 +193,7 @@ HORIZON_PROFILES: dict[str, dict[str, object]] = {
             "min_roe": None,
             "min_volume_shock": None,
         },
-        "preferred_screeners": ["quality_growth", "ocf_compounders_5y", "rel_sector_compounders", "self_pe_reset_compounders", "backup_value"],
+        "preferred_screeners": ["under_valued", "quality_growth", "ocf_compounders_5y", "rel_sector_compounders", "self_pe_reset_compounders", "backup_value"],
         "journal_horizons": [90, 180, 365],
         "analyst_guidance": (
             "LONG-TERM HORIZON (6-24m+): Prioritize durable ROE/ROCE, 5Y operating cashflow, "
