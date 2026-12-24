@@ -247,4 +247,10 @@ def run_matching_approved_plugins(
                 "top_tickers": top_tickers,
             }
         )
-    return {"used": used, "consensus_by_ticker": consensus}
+    ok_lists = [tuple(u["top_tickers"]) for u in used if u.get("status") == "ok" and u.get("top_tickers")]
+    degenerate = len(ok_lists) >= 2 and len(ok_lists[0]) >= 2 and len(set(ok_lists)) == 1
+    return {
+        "used": used,
+        "consensus_by_ticker": {} if degenerate else consensus,
+        "degenerate_identical": degenerate,
+    }

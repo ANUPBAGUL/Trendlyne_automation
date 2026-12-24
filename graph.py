@@ -960,7 +960,13 @@ def build_graph(
                 orig = chosen
                 chosen = default_screener
                 guard_note = f" [defensive guardrail overrode '{orig}' -> '{chosen}']"
-            merged = _safe_merge_filters(base_filters, decision.filter_overrides)
+            if hz_key != "auto":
+                # Preserve user's explicitly selected horizon filter baseline
+                merged = dict(base_filters)
+                if decision.filter_overrides:
+                    guard_note += f" [horizon '{hz_key}' kept base filters over LLM overrides]"
+            else:
+                merged = _safe_merge_filters(base_filters, decision.filter_overrides)
             preset = getattr(decision, "rank_preset", "quality") or "quality"
             if guard_note:
                 preset = str((profiles.get(chosen) or {}).get("preset") or "value")
@@ -1530,8 +1536,46 @@ def build_graph(
             # In offline tests where analyst_chain is injected without critic_chain, skip live Critic API call
             c_chain = critic_chain if critic_chain is not None else (None if analyst_chain is not None else _get_critic_chain())
             if c_chain is not None:
-                finalist_bundles = {
-                    str(e["ticker"]).upper(): {
+                finalist_bundles = {}
+                for e in finalists:
+                    tk = str(e["ticker"]).upper()
+                    b = evidence_by_ticker[tk]
+                    m = b.get("metrics") or {}
+                    snap = b.get("snapshot") or {}
+                    fin = b.get("financials") or {}
+                    sh = b.get("shareholding") or {}
+                    ut = snap.get("upstox_tech") or {}
+                    compact_metrics = {
+                        k: m.get(k)
+                        for k in (
+                            "Durability Score",
+                            "Valuation Score",
+                            "Momentum Score",
+                            "PE TTM",
+                            "PBV Adjusted",
+                            "ROE Annual %",
+                            "ROCE Annual %",
+                            "Market Cap",
+                            "Debt/Equity",
+                            "Total Debt to Total Equity Annual",
+                            "Revenue YoY Growth %",
+                            "Net Profit YoY Growth %",
+                            "Revenue Growth Annual YoY %",
+                            "Net Profit Annual YoY Growth %",
+                            "PAT YoY Gr Qtr%",
+                            "Rev YoY Gr Qtr%",
+                            "Prom Pledge Qtr%",
+                            "Piotroski Score",
+                            "Sector",
+                        )
+                        if m.get(k) is not None and m.get(k) != ""
+                    }
+                    compact_tech = {
+                        k: ut.get(k)
+                        for k in ("ltp", "rsi_14", "ret_1w_pct", "ret_1m_pct", "pct_vs_dma50", "pct_vs_dma200", "vol_ratio_20d", "volume_partial", "rs_1m_pct")
+                        if ut.get(k) is not None
+                    }
+                    finalist_bundles[tk] = {
                         "eval": {
                             "conviction_score": e.get("conviction_score"),
                             "action": e.get("recommended_action"),
@@ -1539,18 +1583,27 @@ def build_graph(
                             "bull_points": e.get("bull_points"),
                             "verdict": e.get("one_line_verdict"),
                         },
-                        "red_flags": evidence_by_ticker[str(e["ticker"]).upper()].get("red_flags", []),
-                        "classification": evidence_by_ticker[str(e["ticker"]).upper()].get("classification", {}),
+                        "metrics": compact_metrics,
+                        "financials": fin,
+                        "shareholding": {
+                            k: sh.get(k)
+                            for k in ("promoter_pct", "promoter_pledge_pct", "fii_qoq_change", "mf_qoq_change")
+                            if sh.get(k) is not None
+                        },
+                        "upstox_tech": compact_tech,
+                        "news_reaction": snap.get("news_reaction") or {},
+                        "red_flags": b.get("red_flags", []),
+                        "classification": b.get("classification", {}),
                     }
-                    for e in finalists
-                }
                 sys_msg = SystemMessage(
                     content=(
-                        "You are an independent Red-Team Critic trying to break bullish stock theses. "
-                        "Check for value traps, falling knives, seasonal distortions, missing ROE/CFO/D-E, "
-                        "and earnings-quality divergence. Keep every field concise. "
-                        "Use CONFIRM only if evidence is clean, DOWNGRADE_TO_WAIT if timing/data needs patience, "
-                        "or REJECT if it looks like a value trap or broken thesis."
+                        "You are an independent Red-Team Critic reviewing grounded Indian equity evidence. "
+                        "Inspect the ACTUAL metrics, financials, shareholding, upstox_tech, news_reaction, and red_flags provided. "
+                        "Check for value traps, cyclical peaks, falling knives, annual-vs-quarterly deceleration, and earnings-quality divergence. "
+                        "Keep every field concise. Return CONFIRM when the evidence genuinely supports the thesis and entry timing is clean "
+                        "(do NOT invent flaws or downgrade solely for optional fields not exported in the table). "
+                        "Return DOWNGRADE_TO_WAIT only when a specific observed timing/valuation/data issue warrants patience. "
+                        "Return REJECT only when a specific observed flaw breaks the thesis or indicates a value trap."
                     )
                 )
                 human_msg = HumanMessage(

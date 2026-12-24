@@ -457,6 +457,25 @@ def check_red_flags(bundle: dict[str, Any]) -> list[dict[str, str]]:
             }
         )
 
+    # Annual-vs-Quarterly deceleration guard (catches SKMEGGPROD / COFORGE stale-annual illusions)
+    ann_rev_yoy = _to_float(metrics.get("Revenue Growth Annual YoY %"))
+    qtr_rev_yoy = _to_float(financials.get("revenue_yoy_pct") or metrics.get("Rev YoY Gr Qtr%"))
+    ann_pat_yoy = _to_float(metrics.get("Net Profit Annual YoY Growth %"))
+    qtr_pat_yoy = _to_float(financials.get("pat_yoy_pct") or metrics.get("PAT YoY Gr Qtr%"))
+    decel_bits: list[str] = []
+    if ann_rev_yoy is not None and qtr_rev_yoy is not None and ann_rev_yoy >= 20.0 and qtr_rev_yoy < 0.0:
+        decel_bits.append(f"Rev annual {ann_rev_yoy:+.1f}% vs latest Qtr YoY {qtr_rev_yoy:+.1f}%")
+    if ann_pat_yoy is not None and qtr_pat_yoy is not None and ann_pat_yoy >= 20.0 and qtr_pat_yoy < 0.0:
+        decel_bits.append(f"PAT annual {ann_pat_yoy:+.1f}% vs latest Qtr YoY {qtr_pat_yoy:+.1f}%")
+    if decel_bits:
+        flags.append(
+            {
+                "code": "QTR_DECEL_WARNING",
+                "severity": "warning",
+                "detail": f"Stale annual growth vs negative latest quarter ({'; '.join(decel_bits)}).",
+            }
+        )
+
     # Non-BFSI balance sheet & cash-flow checks (explicitly excluded for Banks/NBFCs/Insurers)
     if bfsi:
         pbv = _to_float(metrics.get("PBV Adjusted"))

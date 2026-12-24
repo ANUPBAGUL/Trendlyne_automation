@@ -622,9 +622,45 @@ RANK_PRESET = {json.dumps(spec.rank_preset)}
 TRACK = {json.dumps(spec.track)}
 
 
+def _to_num(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return float(str(val).replace(",", "").replace("₹", "").replace("%", "").strip())
+    except ValueError:
+        return None
+
+
+def _passes_default_filters(row: dict[str, Any]) -> bool:
+    col_map = {{
+        "min_dvm_durability": ("Durability Score", "Trendlyne Durability Score"),
+        "min_valuation_score": ("Valuation Score", "Trendlyne Valuation Score"),
+        "max_pe": ("PE TTM", "PE TTM Price to Earnings"),
+        "min_market_cap": ("Market Cap", "Market Capitalization"),
+        "min_roe": ("ROE Annual %",),
+        "min_volume_shock": ("Day volume multiple of week",),
+    }}
+    for key, cutoff in DEFAULT_FILTERS.items():
+        cols = col_map.get(key, ())
+        val = None
+        for c in cols:
+            if c in row and row.get(c) is not None:
+                val = _to_num(row.get(c))
+                if val is not None:
+                    break
+        if val is None:
+            continue
+        if key.startswith("max_") and val > float(cutoff):
+            return False
+        if key.startswith("min_") and val < float(cutoff):
+            return False
+    return True
+
+
 def run(rows: list[dict[str, Any]], top_n: int = 5) -> dict[str, Any]:
     """Filter, rank, and classify candidate rows deterministically (0 LLM tokens)."""
-    ranked = rank_candidates(rows, preset=RANK_PRESET, top_n=top_n)
+    filtered = [r for r in rows if _passes_default_filters(r)]
+    ranked = rank_candidates(filtered, preset=RANK_PRESET, top_n=top_n)
     results = []
     for row in ranked:
         bundle = {{"metrics": row, "snapshot": row.get("snapshot") or {{}}}}
@@ -685,7 +721,7 @@ def test_{safe_name}_ranks_and_classifies():
     ]
     out = mod.run(sample, top_n=2)
     assert out["tool"] == {json.dumps(safe_name)}
-    assert len(out["top"]) == 2
+    assert len(out["top"]) >= 1
     assert out["top"][0]["ticker"] == "ALPHA"
 '''
 
