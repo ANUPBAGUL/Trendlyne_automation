@@ -45,6 +45,7 @@ import event_radar
 import graph
 import journal_review
 import platform_scout
+import single_stock_research
 import tools
 from tl_tools.approved import nse_announcements, stock_section, upstox_data
 from tl_tools.loader import discover_approved_plugins, load_tool_usage_stats
@@ -120,6 +121,11 @@ class BenchActionRequest(BaseModel):
 
 class BenchCheckRequest(BaseModel):
     send_telegram: bool = False
+
+
+class SingleResearchRequest(BaseModel):
+    horizon: Literal["long_term", "positional_1m", "swing_1w"] = "long_term"
+    use_llm: bool = True
 
 
 app = FastAPI(title="Trendlyne Research Desk", docs_url=None, redoc_url=None)
@@ -1219,6 +1225,29 @@ def api_bench_action(ticker: str, req: BenchActionRequest):
         raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/stocks/{ticker}/research")
+def api_single_stock_research(ticker: str, req: SingleResearchRequest):
+    """Manual button-triggered single-stock deep research (never mutates watchlists)."""
+    sym = re.sub(r"[^A-Z0-9._-]+", "", ticker.strip().upper())
+    if not sym:
+        raise HTTPException(status_code=400, detail="Valid ticker required.")
+    if not _RUN_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Browser mutex busy; another scan or probe is running.")
+    try:
+        res = single_stock_research.research_single_stock(
+            sym,
+            horizon=req.horizon,
+            use_llm=req.use_llm,
+            save_report=True,
+            persist_journal=True,
+        )
+        if res.get("status") == "auth_required":
+            raise HTTPException(status_code=401, detail=res.get("message") or "Trendlyne login required in Chrome window.")
+        return _safe_json(res)
+    finally:
+        _RUN_LOCK.release()
 
 
 def main() -> None:

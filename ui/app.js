@@ -518,8 +518,13 @@ async function renderDossierView(ticker) {
     state.tickers = res.tickers || [];
   }
   const input = el("input", { type: "search", placeholder: "Ticker (e.g. INFY, HINDZINC)", value: ticker || state.activeTicker || "" });
+  const dHzSel = el("select", {}, [
+    el("option", { value: "long_term", text: "Long-Term" }),
+    el("option", { value: "positional_1m", text: "1-3M Positional" }),
+    el("option", { value: "swing_1w", text: "1-Week Swing" }),
+  ]);
   const goBtn = el("button", {
-    class: "btn",
+    class: "ghost-btn",
     text: "Load Dossier",
     onclick: () => {
       const sym = input.value.trim().toUpperCase();
@@ -529,9 +534,37 @@ async function renderDossierView(ticker) {
       }
     },
   });
+  const researchBtn = el("button", {
+    class: "btn",
+    text: "Research This Stock",
+    onclick: async () => {
+      const sym = input.value.trim().toUpperCase();
+      if (!sym) return toast("Enter a ticker first", "warn");
+      researchBtn.disabled = true;
+      researchBtn.textContent = `Researching ${sym}...`;
+      try {
+        const res = await api(`/api/stocks/${encodeURIComponent(sym)}/research`, {
+          method: "POST",
+          body: JSON.stringify({ horizon: dHzSel.value, use_llm: true }),
+        });
+        toast(`${sym}: ${res.evaluation?.conviction_score ?? "?"}/10 (${res.evaluation?.recommended_action || "done"})`, "ok");
+        openDrawer(`${sym} — Deep Research (${res.horizon})`, res.markdown || res);
+        state.activeTicker = sym;
+        if (!state.tickers.includes(sym)) state.tickers.unshift(sym);
+        loadDossier(sym);
+      } catch (e) {
+        toast(`Research failed: ${e.message}`, "err");
+      } finally {
+        researchBtn.disabled = false;
+        researchBtn.textContent = "Research This Stock";
+      }
+    },
+  });
   input.addEventListener("keydown", (e) => { if (e.key === "Enter") goBtn.click(); });
   actions.appendChild(input);
   actions.appendChild(goBtn);
+  actions.appendChild(dHzSel);
+  actions.appendChild(researchBtn);
 
   const pickDefault = state.tickers.find((t) => !/^\d+$/.test(t)) || state.tickers[0] || "";
   const sym = (ticker || state.activeTicker || pickDefault).toUpperCase();
@@ -820,6 +853,29 @@ async function renderBenchView() {
         } catch (e) { toast(e.message, "err"); }
       },
     });
+    const resBtn = el("button", {
+      class: "btn",
+      style: "padding:4px 8px;font-size:11px;",
+      text: "Research",
+      onclick: async () => {
+        resBtn.disabled = true;
+        resBtn.textContent = "...";
+        try {
+          const res = await api(`/api/stocks/${encodeURIComponent(p.ticker)}/research`, {
+            method: "POST",
+            body: JSON.stringify({ horizon: p.horizon || "long_term", use_llm: true }),
+          });
+          toast(`${p.ticker}: ${res.evaluation?.conviction_score ?? "?"}/10 (${res.evaluation?.recommended_action || "done"})`, "ok");
+          openDrawer(`${p.ticker} — Deep Research`, res.markdown || res);
+          renderBenchView();
+        } catch (e) {
+          toast(`Research failed: ${e.message}`, "err");
+        } finally {
+          resBtn.disabled = false;
+          resBtn.textContent = "Research";
+        }
+      },
+    });
     const flagsBox = el("div", { class: "badges-row", style: "margin:0;" }, [
       ...(p.flags || []).slice(0, 3).map((f) => el("span", { class: "badge amber", style: "font-size:10px;", text: f })),
       p.data_status && p.data_status !== "OK" ? el("span", { class: "badge rose", style: "font-size:10px;", text: p.data_status }) : null,
@@ -832,7 +888,7 @@ async function renderBenchView() {
       el("td", { class: "mono", text: p.rsi_14 ? Number(p.rsi_14).toFixed(1) : "—" }),
       el("td", { class: "mono", text: retCall }),
       el("td", {}, flagsBox),
-      el("td", {}, el("div", { class: "row", style: "gap:4px;" }, [buyBtn, archBtn, histBtn])),
+      el("td", {}, el("div", { class: "row", style: "gap:4px;" }, [resBtn, buyBtn, archBtn, histBtn])),
     ]));
   }
   host.appendChild(el("div", { class: "table-wrap", style: "margin-top:14px;" }, el("table", {}, [
@@ -1085,6 +1141,47 @@ async function renderLabView() {
   const budgetInp = el("input", { type: "number", min: "4", max: "25", value: String(state.screenersCfg.default_max_page_loads || 18), style: "width:80px;" });
   const feed = el("div", { class: "live-feed" }, [el("div", { class: "empty", text: "Live node events will stream here via SSE when you start a scan." })]);
   const startBtn = el("button", { class: "btn", text: "Start Live Scan" });
+
+  // Manual click-only Single-Stock Deep Research card (0 auto-runs, 0 watchlist writes)
+  const srTicker = el("input", { type: "text", placeholder: "Ticker (e.g. HINDZINC, PETRONET)", style: "min-width:220px;" });
+  const srHz = el("select", {}, [
+    el("option", { value: "long_term", text: "Long-Term" }),
+    el("option", { value: "positional_1m", text: "1-3M Positional" }),
+    el("option", { value: "swing_1w", text: "1-Week Swing" }),
+  ]);
+  const srLlm = el("input", { type: "checkbox", checked: "checked", id: "sr-llm" });
+  const srBtn = el("button", {
+    class: "btn",
+    text: "Research This Stock",
+    onclick: async () => {
+      const sym = srTicker.value.trim().toUpperCase();
+      if (!sym) return toast("Enter a ticker to research", "warn");
+      srBtn.disabled = true;
+      srBtn.textContent = `Researching ${sym}...`;
+      try {
+        const res = await api(`/api/stocks/${encodeURIComponent(sym)}/research`, {
+          method: "POST",
+          body: JSON.stringify({ horizon: srHz.value, use_llm: srLlm.checked }),
+        });
+        toast(`${sym}: ${res.evaluation?.conviction_score ?? "?"}/10 (${res.evaluation?.recommended_action || "done"})`, "ok");
+        openDrawer(`${sym} — Deep Research (${res.horizon})`, res.markdown || res);
+      } catch (e) {
+        toast(`Research failed: ${e.message}`, "err");
+      } finally {
+        srBtn.disabled = false;
+        srBtn.textContent = "Research This Stock";
+      }
+    },
+  });
+  host.appendChild(el("div", { class: "card", style: "margin-bottom:14px;" }, [
+    el("div", { class: "between" }, [
+      el("div", {}, [
+        el("h3", { style: "margin:0;font-size:14px;", text: "Single-Stock Deep Research (Button Only)" }),
+        el("div", { class: "muted", style: "font-size:12px;", text: "Runs Trendlyne snapshot + financials + shareholding + Upstox + filings + Analyst/Critic/Verifier on one stock. Never mutates watchlists." }),
+      ]),
+      el("div", { class: "row" }, [srTicker, srHz, el("label", { class: "row", style: "gap:5px;font-size:12px;" }, [srLlm, "Use LLM"]), srBtn]),
+    ]),
+  ]));
 
   startBtn.addEventListener("click", async () => {
     startBtn.disabled = true;
