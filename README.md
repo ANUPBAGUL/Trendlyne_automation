@@ -6,6 +6,9 @@ A **₹0**, local-first multi-agent system on **Windows 10/11** that autonomousl
 > **Research Automation Only — Not Financial Advice or Auto-Trading.**
 > No broker connections, no automated orders. Every watchlist addition and alert is gated by `interrupt_before=["executor"]` for explicit `y/n` approval.
 
+> [!TIP]
+> **New here or sharing this repo?** Start with **[SETUP.md](SETUP.md)** — it has step-by-step fresh-clone Windows setup, Trendlyne screener/watchlist instructions, a full repo map, and a paste-ready onboarding prompt for your friend's coding agent.
+
 ---
 
 ## Core Design Principles
@@ -39,6 +42,7 @@ A **₹0**, local-first multi-agent system on **Windows 10/11** that autonomousl
 
 | Document | Purpose |
 | --- | --- |
+| [SETUP.md](SETUP.md) | **Fresh-clone onboarding (human + coding agent)**: step-by-step install, `.env`, Trendlyne setup, repo map, and paste-ready agent prompt |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | System diagram, directory structure, component specs (`config.py`, `tools.py`, `graph.py`, `tl_tools/`, `platform_scout.py`) |
 | [AGENTS.md](AGENTS.md) | LangGraph `ResearchState`, node specs, Gemini/Groq fallback, Critic, 2-pass retry loop, HITL gate |
 | [TRENDLYNE_AUTOMATION.md](TRENDLYNE_AUTOMATION.md) | Chrome CDP (`9222`), CSV export workflow, autocomplete ticker lookup, `.dropdown-menu.wldd` watchlist flow, live query gotchas |

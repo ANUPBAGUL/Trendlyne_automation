@@ -1,0 +1,247 @@
+# Fresh-Clone Setup & Onboarding Guide (Human + Coding Agent)
+
+Welcome! This guide gets a **brand-new Windows 10/11 machine** from `git clone` to a working, safe, ₹0 local multi-agent Indian equity research desk — written so **both you and your coding agent** can understand the entire repository in 5 minutes.
+
+> [!IMPORTANT]
+> **Research Assistant Only — Not Financial Advice & Zero Auto-Trading.**
+> No broker order endpoints are used. Upstox integration is strictly read-only daily candles (`GET`). Every Trendlyne watchlist addition is paused behind an explicit human `y/n` gate (`interrupt_before=["executor"]`). Never bypass login, 2FA, CAPTCHA, or paywalls.
+
+---
+
+## 1. Prerequisites (Free)
+
+| Requirement | Notes |
+| --- | --- |
+| **Windows 10/11** | Scripts use Windows PowerShell 5.1 & `.bat` launchers (no hardcoded user paths). |
+| **Python 3.11 or 3.12** | Check `"Add python.exe to PATH"` during install. |
+| **Google Chrome** | Standard install at `C:\Program Files\Google\Chrome\Application\chrome.exe`. |
+| **Trendlyne Account** | Standard web login (no MCP add-on required). |
+| **Google AI Studio Key** *(free)* | For `commander` / fallback `analyst` / `critic` (`gemini-3.1-flash-lite`). |
+| **Groq API Key** *(free)* | Primary `analyst` (`openai/gpt-oss-120b`). |
+| **Upstox Access Token** *(optional, free)* | Read-only V3 daily candles (DMA/RSI/MACD/RS, India VIX, `avg_tv_cr_20d`, `atr_14_pct`, 9-sector rotation). Expires daily. |
+| **Telegram Bot** *(optional, free)* | Receives report digests & Tracking Bench transition alerts. |
+
+---
+
+## 2. Step-by-Step Fresh Install (PowerShell)
+
+```powershell
+# 1. Clone the repository
+git clone https://github.com/ANUPBAGUL/Trendlyne_automation.git
+cd Trendlyne_automation
+
+# 2. (Recommended) Create & activate a virtual environment
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+
+# 3. Install dependencies & Chromium binary
+python -m pip install -r requirements.txt
+python -m playwright install chromium
+
+# 4. Create your local .env from the template (NEVER commit .env!)
+Copy-Item .env.example .env
+notepad .env
+```
+
+Fill in `.env` (only `GOOGLE_API_KEY` and `GROQ_API_KEY` are needed to start; `UPSTOX_ACCESS_TOKEN` and `TELEGRAM_*` are optional):
+
+```env
+GOOGLE_API_KEY=your_google_ai_studio_key
+GROQ_API_KEY=your_groq_api_key
+TELEGRAM_BOT_TOKEN=
+TELEGRAM_CHAT_ID=
+UPSTOX_ACCESS_TOKEN=
+```
+
+> **Verify offline tests work immediately (0 API keys, 0 browser needed):**
+> ```powershell
+> python -m pytest -q
+> ```
+> Expected baseline: **`179 passed, 2 warnings`**.
+
+---
+
+## 3. First-Time Browser, Trendlyne & Upstox Setup
+
+### Option A — One-Click Launcher (Recommended)
+Double-click **`setup_system.bat`** (or run `.\setup_system.bat` in PowerShell). It automatically:
+1. Checks Python, `.env`, and required packages.
+2. Starts a dedicated local debug Chrome window on `127.0.0.1:9222` using `chrome_profile/`.
+3. Checks/prompts for your read-only Upstox V3 token (`python upstox_auth.py --check` / `--oauth`).
+4. Syncs `Tracking Bench` (`bench_tracker.py --sync`).
+5. Starts the local dashboard (`http://127.0.0.1:8765`) and opens it in your browser.
+
+### Manual Trendlyne Setup (Do Once)
+1. **Sign into Trendlyne** manually inside the `Trendlyne Debug Chrome` window (cookies persist inside gitignored `chrome_profile/`).
+2. **Create these 4 watchlists** in your Trendlyne account (if you plan to approve watchlist adds):
+   - `AI_Research_Shortlist` (`PRIORITY_WATCHLIST`)
+   - `AI_LongTerm_Core` (`LONG_TERM`)
+   - `AI_Swing_Setups` (`SWING`)
+   - `AI_Research_Radar` (`TRACK_WAIT_FOR_ENTRY`)
+3. **Check `config.SCREENERS`** in [config.py](config.py):
+   - 8 of the 9 URLs point to the original author's Trendlyne saved screener IDs (`904152`, `904153`, `904161`, `904154`, `904263–904266`). `under_valued` (`865818`) is a public Trendlyne screener.
+   - If any personal screener URL returns empty/access-denied on your account, create your own equivalent screener inside Trendlyne, **set `Page Size: 50`**, include these columns (`NSE Code`, `BSE Code`, `ISIN`, `PE TTM`, `Trendlyne Durability Score`, `Trendlyne Valuation Score`, `ROE Annual %`, `ROCE Annual %`, `Debt/Equity`, `Market Cap`), and paste your URLs into `config.SCREENERS`.
+
+### Refreshing Upstox Read-Only Token (Daily When Using Upstox)
+```powershell
+python upstox_auth.py --check               # validate current token (read-only)
+python upstox_auth.py --update-token --open # paste new token cleanly (masked, updates .env)
+python upstox_auth.py --oauth               # guided OAuth login flow
+```
+*(The NSE symbol → Upstox instrument map downloads automatically to `data/upstox_nse_map.json` with a 7-day cache.)*
+
+---
+
+## 4. Your First Safe Test Runs (Exact Order)
+
+Keep the `Trendlyne Debug Chrome` window open and run these in order:
+
+```powershell
+# 1. Dry-run full multi-agent scan (NO watchlist edits, NO Telegram push)
+python -u graph.py --horizon long_term --report-only --dry-run
+
+# 2. Inspect the generated Markdown report in exports/report_*.md
+#    (Resume later for HITL y/n only if you actually want watchlist writes:)
+#    python graph.py --thread-id <scan_id> --resume
+
+# 3. Single-stock deep dive (click-only parity engine)
+python single_stock_research.py HINDZINC --horizon long_term --no-llm
+
+# 4. EOD Tracking Bench check (0 LLM tokens, uses Upstox V3 daily candles)
+python bench_tracker.py --sync --check --list
+
+# 5. Offline Backtest Lab (analyzes any exports/backtest_*.csv locally)
+python backtest_lab.py --analyze-local
+
+# 6. Start the local web dashboard manually anytime (if not using setup_system.bat)
+python ui_server.py --port 8765
+# Open http://127.0.0.1:8765
+```
+
+### Optional Windows Scheduled Tasks
+- **Tracking Bench EOD check (Mon–Fri 16:00)**: `.\run_bench.ps1` (supports `-Telegram` and task registration — inspect [run_bench.ps1](run_bench.ps1) before scheduling).
+- **Weekly Platform Scout (Sundays 10:00 AM)**: `.\run_scout.ps1 -Dynamic -StageTop 1 -RegisterWeeklyTask`.
+
+---
+
+## 5. How the System Works (Architecture at a Glance)
+
+```text
+  [market_pulse]  Trendlyne Markets Today (breadth, GIFT NIFTY, FII/DII, 52W extremes)
+                  + Upstox V3 (India VIX, 4 broad cap indices, 9-sector 1M rotation)
+                  + Yahoo Finance JSON (global_macro: USDINR, BRENT, US10Y, DXY, GOLD, SP500)
+                  + Tickertape MMI & CNN Fear & Greed (external_sentiment)
+                  + Trendlyne ASM/GSM surveillance list (803 tickers, 24h cache)
+                  + Official NSE /api/event-calendar JSON (upcoming binary events, 6h cache)
+         │
+         ▼
+  [commander]     gemini-3.1-flash-lite picks screener + horizon-locked filters
+                  (explicit RISK_OFF & long_term/swing guardrails block mismatched breakouts)
+         │
+         ▼
+  [screener]      Deterministic Playwright CDP CSV export + pandas filter + rank_candidates
+         │
+         ▼
+  [researcher]    Deterministic top-5 snapshots (<=2,500 chars each, sector/industry DOM fallback)
+                  + Upstox OHLCV (DMA/RSI/MACD/RS, avg_tv_cr_20d, atr_14_pct, 20d swing/gap-down)
+                  + Primary BSE/NSE filings + Trendlyne finalist sections
+         │
+         ▼
+  [analyst]       groq openai/gpt-oss-120b (fallback gemini-3.1-flash-lite)
+                  Sees ONLY snapshotted finalists + Market Context Brief + Active Bench Brief
+                  (Heavy raw datasets stay 100% in Python — total prompt ~4.4k tokens)
+         │
+         ▼
+  [critic]        Red-teams conviction >= 7 finalists with surveillance, upcoming_events,
+                  sector_rotation, and book_context
+         │
+         ▼
+  [verifier]      ZERO-TOKEN deterministic guard: numeric grounding, source tags, ₹Cr unit ban,
+                  invalidation_price < LTP, hard action downgrades, and PURE PYTHON vol/drawdown
+                  position sizing (LLM never guesses size_tier)
+         │
+         ▼
+  [HITL PAUSE]    interrupt_before=["executor"] -> saved to data/checkpoints.db
+                  Approve y/n -> optional watchlist add + exports/report_*.md + Telegram alert
+```
+
+---
+
+## 6. Repository Map (For Humans & Coding Agents)
+
+### Top-Level Entry Points
+| File | Purpose |
+| --- | --- |
+| `setup_system.bat` | One-click Windows setup + Chrome CDP + Upstox check + UI launcher. |
+| `open_chrome.bat` / `open_ui.bat` | Standalone debug Chrome (`9222`) / dashboard (`8765`) launchers. |
+| `config.py` | Central paths (`BASE_DIR`), `SCREENERS`, `WATCHLISTS`, `HORIZON_PROFILES`, `FILTER_BOUNDS`, `LIMITS`. |
+| `graph.py` | Main LangGraph multi-agent pipeline (`commander` → `screener` → `researcher` → `analyst` → `critic` → `verifier` → HITL `executor`). |
+| `tools.py` | Deterministic Chrome CDP automation, CSV exports, autocomplete navigation, `sector`/`industry` extraction, snapshots, watchlist adds, Telegram alerts. |
+| `single_stock_research.py` | On-demand single-stock deep dive with full guard & sizing parity. |
+| `bench_tracker.py` | Persistent `tracked_positions` + `position_events` lifecycle tracker (`NSE_EQ` + `BSE_EQ|<ISIN>` CSV fallback). |
+| `backtest_lab.py` | Offline forensic Trendlyne backtest CSV analyzer (`Net 1% RT`, `Ex-Top5%`, `STCG/LTCG`, cash yrs, regime split). |
+| `upstox_auth.py` | Read-only Upstox V3 token validator, masked updater, and OAuth helper. |
+| `ui_server.py` + `ui/` | Loopback-only FastAPI backend (`403` cross-origin guard) + `.innerHTML`-free zero-build SPA. |
+| `event_radar.py`, `audit_report.py`, `journal_review.py` | Event Radar triggers, grounded report auditing, and 30/90/180/365d forward outcome checks. |
+| `platform_scout.py`, `screener_builder.py`, `tool_smith.py`, `page_profiler.py`, `tool_promoter.py` | Offline curiosity & safe staged tool-factory (`staging/` → AST/`pytest`/smoke/`y/n` → `approved/`). |
+
+### Internal Packages (`tl_tools/`)
+- **`tl_tools/core/`**: `cache.py` (SQLite TTL cache + `remaining_ttl`), `rules.py` (regime, session header, red flags, deterministic vol/drawdown sizing), `verifier.py` (zero-token hallucination guard), `journal.py` (`data/journal.db`), `memory.py` (`playbook.json` / `examples.json`), `read_only_fetch.py` (SSRF-safe HTTPS fetcher).
+- **`tl_tools/approved/`**: Live-verified read-only modules (`market_pulse.py`, `upstox_data.py`, `global_macro.py`, `external_sentiment.py`, `asm_gsm_guard.py`, `upcoming_events.py`, `nse_announcements.py`, `market_events.py`, `stock_section.py`, `superstars_feed.py`) + 3 promoted screener plugins (`ocf_compounders_5y`, `rel_sector_compounders`, `self_pe_reset_compounders`).
+- **`tl_tools/staging/`**: Draft plugins awaiting review/promotion (never auto-promoted).
+- **`tl_tools/loader.py`**: Auto-discovers, AST-rechecks, runs, and computes multi-tool consensus for approved plugins.
+
+### Local Gitignored Folders (Created Automatically on Your Machine)
+| Path | Created When | Safe to Share? |
+| --- | --- | --- |
+| `.env` | You copy `.env.example` | **NO** (API keys & tokens) |
+| `chrome_profile/` | Debug Chrome launches | **NO** (logged-in session cookies) |
+| `data/` | First run (`cache.db`, `journal.db`, `checkpoints.db`, `upstox_nse_map.json`) | **NO** (personal DB/logs) |
+| `exports/` | First scan/backtest (`*.csv`, `report_*.md`) | Optional (your scan outputs) |
+
+> **Note about optional `data/*.json` files**: Because all of `data/` is gitignored, optional memory/catalog files (`playbook.json`, `examples.json`, `research_library.json`, `trendlyne_params_india*.json`) are **not** included in a fresh clone. The core pipeline (`graph.py`, `single_stock_research.py`, `bench_tracker.py`, `ui_server.py`) runs cleanly without them using built-in defaults.
+
+---
+
+## 7. Honest Expectations (Read This Before Trusting Signals!)
+
+- **This is a disciplined research & trap-avoidance copilot, NOT proven alpha yet.**
+  - Backtests (e.g., `under_valued` `SMALLCAP 12M #600327` showing `43.55%` net / `3.6%` DD) suffer from **survivorship & lookahead bias** (Trendlyne filters history using today's smallcap bucket). `All NSE 12M #600194` (`28.14%` net / `64.9%` DD) is cleaner, and realistic expectations are lower (`~15–22%` with steep drawdowns).
+  - Real proof comes only from **30 / 90 / 180 / 365-day forward paper tracking** inside `Tracking Bench` (`bench_tracker.py`) and `journal_review.py`.
+- **Known limits**: `add_to_trendlyne_watchlist` is still dry-run/unverified live; free feeds do not provide intraday order-book depth or stock-level F&O OI/options chains.
+
+---
+
+## 8. Common Troubleshooting (Fresh Clone)
+
+| Issue | Fix |
+| --- | --- |
+| `CDP: OFFLINE` | Run `open_chrome.bat` or `setup_system.bat` and leave the debug Chrome window open. |
+| `[AUTH_PAUSED]` / login redirect / CAPTCHA | Log into Trendlyne manually inside the debug Chrome window (never bypass). |
+| Screener URL returns empty / 403 / missing columns | Replace the personal screener URL in `config.SCREENERS` with your own saved screener (`Page Size: 50`, include `PE TTM`, `Durability`, `Valuation`, `NSE Code`, `BSE Code`, `ISIN`). |
+| `upstox_auth.py --check` says `auth_expired` | Run `python upstox_auth.py --update-token --open` (daily token expiry). |
+| `ExecutionPolicy` blocks `.ps1` scripts | Run `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\run_bench.ps1` (or `run_scout.ps1`). |
+| Chrome path differs from default | Edit `CHROME_EXE` inside `open_chrome.bat` / `setup_system.bat`. |
+
+---
+
+## 9. Paste-Ready Prompt for Your Friend's Coding Agent
+
+Copy and paste this into your coding agent (Antigravity, Claude Code, Codex, Cursor, etc.) right after opening the cloned folder:
+
+```text
+You are working in the Trendlyne Zero-Cost Multi-Agent Stock Researcher repo.
+Before making any change, read AGENTS.md, SETUP.md, and TESTING_STRATEGY.md completely.
+
+Hard rules:
+1. Read-only Upstox V3 GET market data only (never add broker/order endpoints).
+2. Zero-bypass browser automation: never bypass login, 2FA, CAPTCHA, or paywalls.
+3. Never mutate real Trendlyne watchlists without explicit human y/n approval.
+4. Never commit or print .env, chrome_profile/, data/, exports/, or *.db.
+5. Keep ui/app.js strictly .innerHTML-free (textContent / DOM APIs only).
+6. Run `python -m pytest -q` after edits and separate offline pytest, live read-only smoke,
+   UI/SSE audit, and 30/90/180/365d forward edge honestly in every status report.
+
+First task: run `python -m pytest -q`, verify `.env` setup (do NOT print secret values),
+check `python upstox_auth.py --check`, and summarize what is configured vs still needed on my machine.
+```
