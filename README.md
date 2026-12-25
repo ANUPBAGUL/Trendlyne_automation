@@ -52,30 +52,29 @@ A **₹0**, local-first multi-agent system on **Windows 10/11** that autonomousl
 
 ---
 
-## Current Status (2026-12-23)
+## Current Status (2026-12-25)
 
-**Workspace**: `d:\Projects\trendlyne_automation_researcher` (git initialized; initial commit `a5f710d`; all paths resolve from `BASE_DIR`).
+**Workspace**: `d:\Projects\trendlyne_automation_researcher` (`origin/master` at `https://github.com/ANUPBAGUL/Trendlyne_automation.git`; all paths resolve from `BASE_DIR`).
 
-- **Implemented & Verified (`72/72 pytest` passing)**:
-  - **Local Research Desk Story UI**: `ui_server.py` (FastAPI loopback `127.0.0.1:8765`, zero-secret-leak APIs, SSE streaming, mutex-guarded Chrome actions, human-gated HITL & tool promotion) + zero-build SPA (`ui/index.html`, `ui/styles.css`, `ui/app.js`, strict `textContent` XSS safety) + 1-click `open_ui.bat`.
-  - **Core v1–v3 Pipeline**: `config.py`, `sprint1.py`, `tools.py`, `graph.py`, `journal_review.py`, `run_scan.ps1`, `open_chrome.bat`, `pytest.ini`.
-  - **Deterministic Core (`tl_tools/core/`)**: `cache.py` (SQLite TTL cache), `rules.py` (market regime w/ Upstox NIFTY DMA, YoY-first seasonality, BFSI track, `rank_candidates`, `scan_diff`, `check_red_flags`, `classify_quality_and_timing`), `verifier.py` (zero-token hallucination guard + hard caps), `journal.py` (`data/journal.db`), `memory.py` (`examples.json`, `playbook.json`).
-  - **Approved Read-Only Tools (`tl_tools/approved/`)**:
-    - `market_pulse.py` — live-verified on `/markets-today-loggedin/`.
-    - `upstox_data.py` — live-verified read-only Upstox V3 daily candles, DMA/RSI/MACD/RS, Radar triggers.
-    - `nse_announcements.py` — live-verified finalist-only BSE/NSE corporate announcements & concall/risk alerts (`6h` TTL cache).
-    - `market_events.py` — live-verified `market_insights` (`2h`, filters hype), `rapid_results` (`4h`), `conference_calls` (`6h`), `corp_announcements` (`4h`), and `recommended` (`4h`) feeds paired with zero-token `compute_news_reaction_flag(...)` priced-in/sell-the-news verifier gates.
-    - `stock_section.py` — live-verified 7 finalist Trendlyne section readers: `shareholding` (`24h`), `monthly_mf` (`24h`, filters arbitrage noise), `financials` (`7d`), `deals` (`12h`, skips intraday flips), `buy_sell_zone` (`24h`), `research_reports` (`24h`), `corporate_actions` (`7d`).
-    - `superstars_feed.py` — live-verified Superstar shareholders recent buys/sells discovery feed (`7d` cache, read by `platform_scout.py`).
-  - **Catalog-Validated Screener Factory & Staged Tools**:
-    - `data/trendlyne_params_india.json` (**116** curated core) + `data/trendlyne_params_india_full.json` (**1,373** eligible `No`+`Basic Plan` params, **799** backtestable).
-    - `data/research_library.json` (**8** cited frameworks: NIFTY200 Quality 30, NIFTY200 Momentum 30, NIFTY Alpha Low-Vol 30, NIFTY500 Value 50, PEAD, Piotroski/Sloan/Altman, Promoter Alignment, Stage-2 Swing).
-    - `screener_builder.py` (`--preset all`, `--max-tier "Basic Plan"`) + `tool_promoter.py` (AST audit + `py_compile` + `pytest` + human `y/n`).
-    - 4 core presets (`lt_compounders`, `lt_bfsi_quality`, `swing_breakouts`, `smart_money_accumulation`) live-previewed on Trendlyne (**18–25+ results each**).
-  - **Offline Curiosity & Audit Loop**:
-    - `platform_scout.py` (`--dynamic`, `--stage-top N`, `--offline`) + `run_scout.ps1` (`-Dynamic`, `-RegisterWeeklyTask`) audits `journal.db`, `exports/`, `cache.db`, `playbook.json`, and full catalog coverage with **pre-computed Python percentages**, ranks frameworks by regime/track/outcomes, generates **novel research-backed screeners** dynamically (null-trap guarded), and auto-stages validated drafts to `tl_tools/staging/` (e.g., `pe_pbv_buy_zone_quality`, `cashflow_margin_expanders`, `risk_adjusted_momentum_pro` — all passed & live-previewed `1–25` results).
-- **Remaining Manual / Next Steps**:
-  1. Create the 4 target watchlists in Trendlyne (`AI_Research_Shortlist`, `AI_LongTerm_Core`, `AI_Swing_Setups`, `AI_Research_Radar`), then re-run `python tools.py --add-watchlist --ticker INFY` to confirm end-to-end add. *(Live check confirmed `.dropdown-menu.wldd` detection cleanly returns `FAILED_MODAL_TARGET_NOT_FOUND` until those watchlists exist.)*
-  2. Save your chosen Trendlyne screeners (**set `Page Size: 50`** before exporting CSVs) and paste their URLs into `config.SCREENERS`.
-  3. Promote desired staged bundles via `python tool_promoter.py --promote <name>`.
-  4. Optional: schedule weekly Scout (`.\run_scout.ps1 -RegisterWeeklyTask`), add `TELEGRAM_*` in `.env`, and update placeholder git identity (`user.name` / `user.email`).
+- **Implemented & Verified (`179 passed` offline `pytest` + live read-only smokes)**:
+  - **One-Click Setup & Auth**: `setup_system.bat` (Chrome CDP + Upstox token check + UI launcher) and `upstox_auth.py` (`--check`, masked `--update-token`, `--oauth`).
+  - **Local Research Desk Story UI**: `ui_server.py` (FastAPI loopback `127.0.0.1:8765`, `_loopback_origin_guard` `403` cross-origin, zero-secret-leak APIs, SSE streaming, human-gated HITL & tool promotion) + zero-build `.innerHTML`-free SPA (`ui/index.html`, `ui/styles.css`, `ui/app.js`) with Run Lab, Horizon selector (`auto`, `swing_1w`, `positional_1m`, `long_term`), Tracking Bench, Backtest Lab, Radar & Audit, and click-only **Research This Stock** button.
+  - **Core Pipeline & On-Demand Single-Stock Engine**: `graph.py` (`SqliteSaver`, `all_candidates`/`all_snapshots`, IST session/results-season header, `RISK_OFF` retry block, explicit horizon precedence guard, trimmed Analyst prompt, Critic with full `surveillance`/`upcoming_events`/`sector_rotation`/`book_context`, pure Python vol/drawdown sizing) + `single_stock_research.py` (full guard & deterministic sizing parity, refreshes bench audit date).
+  - **Tracking Bench & Backtest Lab**: `bench_tracker.py` (**`21/21` live Upstox EOD coverage** via CSV ISIN fallback for both `NSE_EQ` and `BSE_EQ|<ISIN>`, **`21/21` Trendlyne sectors populated**, structured `trigger_rule_json`, scheduled task `TrendlyneBenchTracker` Mon–Fri 16:00) + `backtest_lab.py` (forensic CSV metrics: `Net 1% RT`, `Ex-Top5%`, `STCG/LTCG`, cash yrs, regime split).
+  - **Deterministic Core (`tl_tools/core/`)**: `cache.py` (incl. `remaining_ttl`), `rules.py` (`LOW_LIQUIDITY`, `EXTREME_VOLATILITY`, `SECTOR_HEADWIND`, `SECTOR_CROWDING`, `ASM_GSM_SURVEILLANCE`, `BINARY_EVENT_NEAR`, `CYCLICAL_PEAK_RISK`, `QTR_DECEL_WARNING`, `compute_deterministic_position_plan`), `verifier.py` (zero-token grounding, `₹T`/`₹B` unit ban, `invalidation_price >= LTP` gate, hard action caps), `journal.py`, `memory.py`.
+  - **Approved Read-Only Data Modules (`tl_tools/approved/`)**:
+    - `market_pulse.py` — live NIFTY50/SENSEX A/D breadth, GIFT NIFTY, FII/DII, 52W extremes + standalone Upstox `india_vix` backfill (`30m` TTL).
+    - `upstox_data.py` — read-only V3 daily candles, DMA/RSI/MACD/RS, India VIX, 4 broad indices, 9-sector 1M rotation, **`avg_tv_cr_20d`, `atr_14_pct`, 20d swing/gap-down** (`6h` TTL).
+    - `global_macro.py` — public Yahoo Finance JSON (`USDINR`, `BRENT`, `US10Y`, `DXY`, `GOLD`, `SP500`, `1h` TTL, `HEADWIND`/`NEUTRAL`/`TAILWIND`).
+    - `external_sentiment.py` — Tickertape MMI & CNN Fear & Greed (`1h` TTL, `0` Trendlyne pages).
+    - `asm_gsm_guard.py` — Trendlyne active ASM/GSM surveillance list (**`803`** tickers, `24h` TTL).
+    - `upcoming_events.py` — official NSE `/api/event-calendar` JSON (**`59`** upcoming tickers, `0` Trendlyne pages, `6h` TTL, `BINARY_EVENT_NEAR`).
+    - `nse_announcements.py`, `market_events.py`, `stock_section.py` (7 finalist sections), `superstars_feed.py`.
+  - **Approved Screener Plugins (`tl_tools/approved/`)**: `ocf_compounders_5y`, `rel_sector_compounders`, `self_pe_reset_compounders` (auto-run by `tl_tools/loader.py`).
+  - **Offline Meta / Curiosity**: `platform_scout.py` (`TrendlynePlatformScout` Sundays 10:00 AM), `screener_builder.py`, `tool_smith.py`, `page_profiler.py`, `tool_promoter.py`.
+- **Honest Remaining Limits (Not Code Bugs)**:
+  1. **30 / 90 / 180-day forward proof**: `data/journal.db` spans only `2` days (`2026-12-23` -> `2026-12-24`) — forward live tracking validates real edge; backtests only filter hypotheses.
+  2. **Live watchlist write (`add_to_trendlyne_watchlist`)**: Still dry-run/unverified live (deliberately not mutating real Trendlyne watchlists until target watchlists exist and you confirm).
+  3. **Free-data limits**: No stock-level F&O OI/options chain or real-time intraday order-book depth.
+  4. **Staging cleanup**: `18` folders remain in `tl_tools/staging/` (`3` already promoted to `approved/`).
+  5. **Git identity**: Update placeholder `user.name` / `user.email` if desired.

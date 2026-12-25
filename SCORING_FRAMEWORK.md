@@ -54,3 +54,21 @@ To minimize LLM tokens and prevent forced bullish picks:
 | `verifier.py` (Hallucination Guard) | Zero-token numeric grounding (`±1%` relative tol, `0.1` floor), source verification (incl. `filings`, `upstox`, `red_flag`), per-line contradiction rules, and hard deterministic action caps |
 | Conditional Cross-Model `critic` | Runs `gemini-3.1-flash-lite` red-team review ONLY on finalists with `conviction_score >= 7` (0 tokens when no finalists clear bar) |
 | **5-State Action Taxonomy** | `PRIORITY_WATCHLIST`, `TRACK_WAIT_FOR_ENTRY` (`AI_Research_Radar`), `VERIFY_GAP`, `SKIP`, `NO_ACTION` (plus v1 compatibility) |
+
+## 2026-12-25 Guardrails & Deterministic Sizing Additions
+
+- **Expanded Red Flags (`tl_tools/core/rules.py`)**:
+  - `ASM_GSM_SURVEILLANCE` (`warning` for Short Term ASM / Stage I; `critical` for GSM or Long Term Stage II–IV)
+  - `BINARY_EVENT_NEAR` (`warning` when an official NSE binary event is `<= 7` days away)
+  - `SECTOR_HEADWIND` (`warning` when stock sector/industry matches a bottom-3 lagging sector trading `< 50 DMA`)
+  - `SECTOR_CROWDING` (`warning` when `>= 3` active bench positions share the same sector)
+  - `LOW_LIQUIDITY` (`warning` if `avg_tv_cr_20d < 2.0 Cr/day`; `critical` if `< 0.5 Cr/day`)
+  - `EXTREME_VOLATILITY` (`warning` if `atr_14_pct >= 5.0%` or `max_gap_down_20d_pct <= -8.0%`)
+  - `CYCLICAL_PEAK_RISK` & `QTR_DECEL_WARNING` (`warning`)
+- **Purely Deterministic Volatility/Drawdown Sizing (`compute_deterministic_position_plan`)**:
+  - LLMs do **not** choose `size_tier`. Python computes `stop_distance_pct` (`invalidation_price` -> `swing_low_20d` -> `2x ATR-14`), applies an illustrative `0.75%` portfolio risk unit (capped at `10%` single-stock), multiplies by `RISK_OFF 0.5x` and warning multipliers (`0.75x` / `0.6x`), enforces hard tier caps (`NONE | STARTER | HALF | FULL`), and mathematically clamps `suggested_weight_pct` to tier ceilings (`NONE: 0.0%`, `STARTER: <= 2.9%`, `HALF: <= 6.4%`, `FULL: <= 10.0%`).
+- **Additional Verifier Gates (`tl_tools/core/verifier.py`)**:
+  - Rejects hallucinated non-Cr currency units (`₹T`/`₹B`/Trillion/Billion).
+  - Enforces `invalidation_price < LTP` for actionable long setups **before** the hard action gate (downgrading invalid setups to `VERIFY_GAP` + `size_tier = "NONE"`).
+- **Backtest Honesty Rule (`backtest_lab.py`)**:
+  - `under_valued` `SMALLCAP 12M #600327` (`43.55%` net / `3.6%` DD) carries proven universe survivorship/lookahead bias; use `All NSE 12M #600194` (`28.14%` net / `64.9%` DD, further discounted to `~15–22%` expectations) as the honest reference hypothesis. Only 30/90/180/365-day forward outcomes validate true edge.

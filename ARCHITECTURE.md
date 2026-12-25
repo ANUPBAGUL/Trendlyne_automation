@@ -171,8 +171,15 @@ Every browser function attaches to `http://127.0.0.1:9222` (`config.CDP_URL`) vi
 
 ---
 
-## Local Environment Status (Verified 2026-12-23)
+## Local Environment Status (Verified 2026-12-25)
 
 - **Python**: `3.12.6`
 - **Chrome**: `C:\Program Files\Google\Chrome\Application\chrome.exe` (present)
-- **Installed dependencies**: pinned compatible ranges in `requirements.txt` (`playwright`, `pandas`, `langgraph`, `langgraph-checkpoint-sqlite`, `langchain-groq`, `langchain-google-genai`, `python-dotenv`, `requests`, `pytest`).
+- **Installed dependencies**: pinned compatible ranges in `requirements.txt` (includes `fastapi`, `uvicorn`, `pydantic`, `playwright`, `pandas`, `langgraph`, `langgraph-checkpoint-sqlite`, `langchain-groq`, `langchain-google-genai`, `python-dotenv`, `requests`, `pytest`).
+
+## 2026-12-25 Architecture Delta
+
+- **New Approved Read-Only Modules (`tl_tools/approved/`)**: `global_macro.py` (Yahoo Finance 6-asset macro backdrop), `asm_gsm_guard.py` (`803` active ASM/GSM surveillance tickers, `24h` cache), `upcoming_events.py` (official NSE `/api/event-calendar` JSON, `59` upcoming tickers, `6h` cache), plus standalone Upstox `india_vix` backfill with TTL-safe `remaining_ttl` in `market_pulse.py`.
+- **Upstox Enrichment (`upstox_data.py`)**: Added `fetch_market_internals` (India VIX, 4 broad cap indices, 9-sector 1M rotation), `avg_tv_cr_20d`, `atr_14_pct`, `swing_low_20d`, `swing_high_20d`, `max_gap_down_20d_pct`, and `BSE_EQ|<ISIN>` compatibility.
+- **New Entry Points**: `setup_system.bat`, `upstox_auth.py`, `single_stock_research.py` (full guard & sizing parity), `bench_tracker.py` (`21/21` NSE+BSE CSV ISIN resolution + `TrendlyneBenchTracker` scheduled task), `backtest_lab.py`.
+- **Pipeline Hardening (`graph.py`)**: IST date/session/results-season header, `all_candidates`/`all_snapshots` cross-pass retention, explicit `HORIZON_PROFILES` precedence guard, trimmed Analyst prompt (snapshotted finalists only), Critic enriched with `surveillance`/`upcoming_events`/`sector_rotation`/`book_context`, and purely deterministic vol/drawdown position sizing (`179 passed` offline `pytest`).

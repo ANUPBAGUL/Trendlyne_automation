@@ -198,8 +198,15 @@ python tool_promoter.py --promote rel_sector_compounders   # asks explicit y/n
 
 ## 6. Weekly Maintenance & Real Edge Tracking
 
+### On-Demand Single-Stock Research (`single_stock_research.py`, click-only)
+Runs the same deterministic guards, `asm_gsm`, `upcoming_events`, `sector_rotation`, `book_context`, Upstox V3 technicals, filings, Analyst/Critic, verifier, and deterministic vol/drawdown sizing for **one** ticker (also triggered via the UI **Research This Stock** button):
+```powershell
+python single_stock_research.py HINDZINC --horizon long_term
+python single_stock_research.py HINDZINC --horizon long_term --no-llm
+```
+
 ### Persistent Tracking Bench (`bench_tracker.py`, 0 LLM tokens)
-Stop guessing entries in one-shot scans — track vetted `A/B` ideas across weeks until completed EOD candles hit entry or exit rules:
+Stop guessing entries in one-shot scans — track vetted `A/B` ideas across weeks until completed EOD candles hit entry or exit rules (**`21/21` live Upstox coverage** via CSV ISIN fallback for both `NSE_EQ` and `BSE_EQ|<ISIN>`, plus `21/21` real Trendlyne sectors):
 ```powershell
 python bench_tracker.py --sync                  # auto-enroll vetted A/B picks from journal.db (cap 40)
 python bench_tracker.py --check --list          # EOD Upstox check (2-close hysteresis, 0 Trendlyne hits)
@@ -208,6 +215,12 @@ python bench_tracker.py --buy HINDZINC --price 532.95
 python bench_tracker.py --sell HINDZINC --price 610
 python bench_tracker.py --archive HINDZINC
 ```
+Scheduled as Windows task **`TrendlyneBenchTracker`** (Mon–Fri `16:00`, `run_bench.ps1 -Telegram`).
+
+### Situational-Awareness Guards (All Deterministic, 0 Extra LLM Calls)
+- **Market Context Brief**: IST date/session/results-season header, NIFTY50/SENSEX A/D breadth, Upstox `india_vix` (+5D chg), FII/DII, 4 broad cap indices, 9-sector 1M rotation, `global_macro` (`USDINR`, `BRENT`, `US10Y`, `DXY`, `GOLD`, `SP500`), MMI/CNN, and 52W extremes.
+- **Red-Flag Guards**: `ASM_GSM_SURVEILLANCE` (`asm_gsm_guard.py`, `803` tickers), `BINARY_EVENT_NEAR` (`upcoming_events.py`, official NSE `/api/event-calendar`, `<=7d`), `SECTOR_HEADWIND` (using snapshot `sector`/`industry` fallback), `SECTOR_CROWDING` (`>=3` active bench tickers in same sector), `LOW_LIQUIDITY` (`<2.0 Cr/day` warn / `<0.5 Cr/day` crit), `EXTREME_VOLATILITY` (`ATR14 >= 5%` or 20d gap-down `<= -8%`), `CYCLICAL_PEAK_RISK`, `QTR_DECEL_WARNING`.
+- **Deterministic Position Sizing**: Pure Python volatility/drawdown sizing (`0.75%` illustrative risk unit ÷ stop distance, `RISK_OFF 0.5x`, warning multipliers, tier-consistent weight clamping; LLMs never guess `size_tier`).
 
 ### Offline Backtest Lab (`backtest_lab.py`, 0 LLM tokens)
 Audit Trendlyne backtests honestly (slippage, turnover, `LTCG`/`STCG`, `<₹50` liquidity, `2013–2019` vs `2020+`):
@@ -239,18 +252,23 @@ Get-ScheduledTask -TaskName "TrendlynePlatformScout" | Get-ScheduledTaskInfo
 
 | Screener | Universe | Cumulative | CAGR | Win / Loss | Max Drawdown | Avg Stocks / Qtr | Cash Qtrs |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`under_valued` (`#865818`)** | `SMALLCAP` (12M, `#600327`) | — | `44.37%` *(43.55% net)* | `66.7%` | `3.6%` | `6.4` | `2 / 14` |
+| **`under_valued` (`#865818`)** | `All NSE` (12M, `#600194`) | — | `29.13%` *(28.14% net)* | `59.3%` | `64.9%` | `18.4` | `0 / 14` |
 | **`under_valued` (`#865818`)** | `All NSE` | `+4,621.10%` | `32.20%` | `436 / 286` (`60.4%`) | `69.85%` | `19.91` | `0 / 55` |
 | `under_valued` (`#865818`) | `NIFTY500` | `+2,353.10%` | `26.08%` | `51 / 29` (`63.8%`) | `51.46%` | `2.00` | `13 / 55` |
 | `quality_growth` (`#904152`) | `NIFTY500` | `+1,010.31%` | `19.05%` | `60 / 31` (`65.9%`) | `82.22%` | `3.68` | `11 / 55` |
 | **`quality_growth` (`#904152`)** | `All NSE` | `+701.04%` | `16.26%` | `234 / 240` (`49.4%`) | `69.97%` | `19.48` | `1 / 55` |
 
-> **Honest caveats**: Haircut `All NSE` headlines for microcap slippage, circuits, and quarterly STCG taxes. Never concentrate 100% into 1–2 qualifying names, and watch for commodity/cyclical peak traps (`CYCLICAL_PEAK_RISK`). The other 7 screeners cannot backtest directly on Trendlyne due to non-backtestable fields (e.g. `Relative returns vs Nifty500`, `Industry PE`, `PE 3/5/10Yr Avg`, `MF 3M%`, `Dividend yield 1yr %`, `Gross/Net NPA`).
+> **Honest caveats**:
+> - **`SMALLCAP 12M #600327` (`43.55%` net / `3.6%` DD) has proven survivorship/lookahead bias**: year-by-year overlap shows Trendlyne filtered 2013–2025 picks using *today's* 2026 surviving smallcaps (dropping losers that blew up and dodging COVID in cash). Trust **`All NSE 12M #600194`** (`28.14%` net, `64.9%` DD) far more, and still haircut to `~15–22%` realistic expectations with steep drawdowns.
+> - Haircut `All NSE` headlines for microcap slippage, circuits, and STCG taxes; never concentrate 100% into 1–2 qualifying names, and watch for `CYCLICAL_PEAK_RISK`.
+> - The other 7 screeners cannot backtest directly on Trendlyne due to non-backtestable fields (e.g. `Relative returns vs Nifty500`, `Industry PE`, `PE 3/5/10Yr Avg`, `MF 3M%`, `Dividend yield 1yr %`, `Gross/Net NPA`).
 
 ### Offline Verification Suite (After Any Code Edit)
 ```powershell
 python -m pytest -q
 ```
-Expected baseline: **`140 passed, 0 failed`**. Follow [TESTING_STRATEGY.md](TESTING_STRATEGY.md) for any coding changes.
+Expected baseline: **`179 passed, 2 warnings`**. Follow [TESTING_STRATEGY.md](TESTING_STRATEGY.md) for any coding changes.
 
 ---
 

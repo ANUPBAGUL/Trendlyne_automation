@@ -150,3 +150,11 @@ Persisted automatically to `data/checkpoints.db` keyed by `thread_id` (e.g., `sc
 | `data/scout_memos/*.json` | Structured weekly Platform Scout archive | Yes |
 | `data/screenshots/*.png` | Watchlist confirmation & auth/error screenshots | Yes |
 | `chrome_profile/` | Dedicated signed-in Chrome profile | Yes |
+
+## 2026-12-25 Schema Additions
+
+- **`journal_entries` (in `data/journal.db`)**: Added `trigger_rule_json` (`price_above`, `price_below`, `dma_reclaim`, `rsi_above`, `rsi_below`, `macd_positive`, `vol_ratio_above`, `rs_1m_positive`, `manual_fundamental`), populated `sector` via snapshot DOM fallback, and reliable `ltp_at_call` fallback.
+- **`tracked_positions` & `position_events` (in `data/journal.db`, `bench_tracker.py`)**: Persistent lifecycle state machine (`WAIT_FOR_ENTRY`, `HOLDING`, `EXIT_REVIEW`, `PROFIT_REVIEW`, `ARCHIVED`) storing `sector`, `avg_tv_cr`, `last_ltp`, `dma_50`, `dma_200`, `rsi_14`, `vol_ratio_20d`, `rs_1m_pct`, `trigger_rule_json`, `data_status`, and `flags_json` (`21/21` active positions covered via `NSE_EQ`/`BSE_EQ` ISIN fallback).
+- **`ResearchState` additions (`graph.py`)**: `horizon`, `all_candidates`, `all_snapshots`, `asm_gsm_data`, `upcoming_events_data`, plus `market_pulse` enrichments (`breadth`, `sensex_breadth`, `india_vix_source`, `broad_indices`, `broad_indices_as_of`, `sector_rotation`, `global_macro`, `new_52w_high`, `new_52w_low`).
+- **Evaluation trade-plan fields**: `entry_zone`, `invalidation_price`, `why_now_vs_cash`, plus deterministic-only `size_tier`, `size_tier_cap`, `suggested_weight_pct`, `stop_distance_pct`, `sizing_basis`, and `size_cap_reasons` (`size_tier` removed from LLM output schema).
+- **Cache keys (`data/cache.db`)**: Added `global_macro:latest` (`1h`), `asm_gsm:active_list` (`24h`), `nse:upcoming_event_calendar` (`6h`), and `TTLCache.remaining_ttl(key)`.

@@ -142,13 +142,32 @@ Runs in pure Python immediately after `Analyst / Critic` (**0 tokens** on clean 
 
 ## Active Read-Only Data Modules (`tl_tools/approved/`)
 
-- `market_pulse.py`: Live-verified `/markets-today-loggedin/` parser (`30m` TTL cache).
+- `market_pulse.py`: Live-verified `/markets-today-loggedin/` parser (NIFTY50/SENSEX A/D breadth, GIFT NIFTY, FII/DII, 52W extremes) + standalone Upstox `india_vix` backfill with TTL-safe `remaining_ttl` (`30m` TTL cache).
+- `global_macro.py`: Live-verified public Yahoo Finance JSON (`USDINR`, `BRENT`, `US10Y`, `DXY`, `GOLD`, `SP500`) with deterministic `HEADWIND`/`NEUTRAL`/`TAILWIND` backdrop (`1h` TTL, `0` Trendlyne pages).
 - `external_sentiment.py`: Live-verified public HTTP `GET` Tickertape MMI (India `0–100`) & CNN Fear & Greed (US macro) (`1h` TTL cache, `0` Trendlyne pages).
-- `upstox_data.py`: Live-verified strictly read-only Upstox V3 daily candles, DMA/RSI/MACD/RS, and Radar triggers (`6h` TTL cache).
+- `upstox_data.py`: Live-verified strictly read-only Upstox V3 daily candles, DMA/RSI/MACD/RS, India VIX, 4 broad indices, 9-sector 1M rotation, **`avg_tv_cr_20d`**, **`atr_14_pct`**, 20d swing/gap-down, and Radar triggers (`6h` TTL cache).
+- `asm_gsm_guard.py`: Live-verified Trendlyne active ASM/GSM surveillance list (**`803`** tickers, `24h` TTL cache -> `ASM_GSM_SURVEILLANCE`).
+- `upcoming_events.py`: Live-verified official NSE `/api/event-calendar` JSON (**`59`** upcoming tickers, `0` Trendlyne pages, `6h` TTL cache -> `BINARY_EVENT_NEAR` within `<= 7` days).
 - `nse_announcements.py`: Live-verified finalist-only BSE/NSE corporate announcements & concall/risk alerts (`6h` TTL cache; zero bypass).
 - `market_events.py`: Live-verified read-only feeds (`market_insights` `2h`, `rapid_results` `4h`, `conference_calls` `6h`, `corp_announcements` `4h`, `recommended` `4h`) paired with zero-token `compute_news_reaction_flag(...)` (`ALREADY_PRICED_IN`, `SELL_THE_NEWS_RISK`, `FRESH_CATALYST_SETUP`, `UNPRICED_BAD_NEWS`) and hard `verifier.py` downgrade gates.
 - `stock_section.py`: Live-verified 7 finalist readers: `shareholding` (`24h`), `monthly_mf` (`24h`, flags/filters arbitrage funds), `financials` (`7d`), `deals` (`12h`, skips intraday flips), `buy_sell_zone` (`24h`), `research_reports` (`24h`), and `corporate_actions` (`7d`).
 - `superstars_feed.py`: Live-verified Superstar shareholders recent buys/sells discovery feed (`7d` cache, consumed by `platform_scout.py`).
+
+## Additional Implemented Entry Points (Dec 24–25)
+
+- `setup_system.bat` & `upstox_auth.py`: One-click Windows launcher + read-only Upstox token checker/masked updater (`--check`, `--update-token`, `--oauth`).
+- `single_stock_research.py`: Click-only single-stock deep dive (CLI + UI button) with full guard parity (`asm_gsm`, `upcoming_events`, `sector_rotation`, `book_context`, `market_regime`, deterministic sizing).
+- `bench_tracker.py`: Persistent `tracked_positions` + `position_events` lifecycle tracker (**`21/21` live Upstox EOD coverage** via CSV ISIN fallback for `NSE_EQ` and `BSE_EQ|<ISIN>`, **`21/21` Trendlyne sectors**; scheduled `TrendlyneBenchTracker` Mon–Fri 16:00).
+- `backtest_lab.py`: Offline forensic Trendlyne backtest CSV analyzer (`Net 1% RT`, `Ex-Top5%`, `STCG/LTCG`, `<₹50` liquidity, regime splits).
+- **Guardrails in `graph.py`, `rules.py`, `verifier.py`**:
+  - `format_session_header()` (IST date/session/results-season) + full Market Context Brief.
+  - Explicit `HORIZON_PROFILES` precedence (`swing_1w`/`long_term` overrides LLM prose) and `RISK_OFF` breakout/retry blocking.
+  - Analyst receives **only** snapshotted finalists (`~750` fewer noisy tokens); Critic receives `surveillance`, `upcoming_events`, `sector_rotation`, and `book_context`.
+  - Purely deterministic vol/drawdown position sizing (`compute_deterministic_position_plan`, tier-consistent weight clamping; `size_tier` removed from LLM schema).
+  - Snapshot `SECTOR :` / `INDUSTRY :` DOM fallback in `tools.py` powers `SECTOR_HEADWIND` and `SECTOR_CROWDING`.
+  - Additional red flags: `LOW_LIQUIDITY`, `EXTREME_VOLATILITY`, `SECTOR_HEADWIND`, `SECTOR_CROWDING`, `ASM_GSM_SURVEILLANCE`, `BINARY_EVENT_NEAR`, `CYCLICAL_PEAK_RISK`, `QTR_DECEL_WARNING`.
+  - `verifier.py` also bans non-Cr currency units (`₹T`/`₹B`) and enforces `invalidation_price < LTP` before the hard action gate.
+  - **Current baseline**: **`179 passed, 2 warnings`** (offline `pytest`).
 
 ---
 
