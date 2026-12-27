@@ -50,6 +50,7 @@ import single_stock_research
 import tools
 from tl_tools.approved import nse_announcements, stock_section, upstox_data
 from tl_tools.loader import discover_approved_plugins, load_tool_usage_stats
+from tl_tools.core import portfolio as portfolio_mod
 from tl_tools.core.cache import TTLCache
 from tl_tools.core.journal import ResearchJournal
 from tool_promoter import APPROVED_DIR, STAGING_DIR, list_staged_tools, promote_staged_tool, validate_staged_tool
@@ -193,6 +194,85 @@ def _open_checkpoints():
     return conn, SqliteSaver(conn)
 
 
+def _list_export_csvs_newest() -> list[Path]:
+    """Return exported screener CSVs sorted by actual modification time (newest first)."""
+    if not config.EXPORTS_DIR.is_dir():
+        return []
+    files = list(config.EXPORTS_DIR.glob("*.csv"))
+    return sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)
+
+
+def _check_sqlite_health(db_path: Path, table: str) -> dict[str, Any]:
+    if not db_path.is_file():
+        return {"ok": False, "exists": False, "count": 0, "error": f"{db_path.name} missing"}
+    try:
+        with sqlite3.connect(str(db_path), timeout=5.0) as conn:
+            tbl = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+            ).fetchone()
+            if not tbl:
+                return {"ok": False, "exists": True, "count": 0, "error": f"Table '{table}' missing in {db_path.name}"}
+            cnt = int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+        return {"ok": True, "exists": True, "count": cnt, "error": ""}
+    except Exception as exc:
+        logger.warning("DB health check failed for %s: %s", db_path, exc)
+        return {"ok": False, "exists": True, "count": 0, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _probe_upstox_health() -> dict[str, Any]:
+    """Honest non-network Upstox status: env presence + latest cached bar date (never burns API quota)."""
+    configured = bool(os.getenv("UPSTOX_ACCESS_TOKEN", "").strip())
+    if not configured:
+        return {"configured": False, "status": "missing", "latest_bar_date": "", "cache_age_hours": None}
+    if not CACHE_DB.is_file():
+        return {"configured": True, "status": "set_unverified", "latest_bar_date": "", "cache_age_hours": None}
+    try:
+        with sqlite3.connect(str(CACHE_DB), timeout=5.0) as conn:
+            row = conn.execute(
+                "SELECT created_at, payload_json FROM cache_entries "
+                "WHERE key LIKE 'upstox:daily:%' ORDER BY created_at DESC LIMIT 1"
+            ).fetchone()
+        if not row:
+            return {"configured": True, "status": "set_unverified", "latest_bar_date": "", "cache_age_hours": None}
+        created_at, payload_json = row
+        age_h = round(max(0.0, (time.time() - float(created_at)) / 3600.0), 1) if created_at else None
+        latest_bar = ""
+        try:
+            loaded = json.loads(payload_json)
+            candles = loaded if isinstance(loaded, list) else (loaded.get("candles") or [])
+            if candles and isinstance(candles[-1], dict):
+                latest_bar = str(candles[-1].get("date") or candles[-1].get("timestamp") or "")[:10]
+        except Exception:
+            pass
+        status = "cached_stale" if (age_h is not None and age_h > 48.0) else "cached_ok"
+        return {"configured": True, "status": status, "latest_bar_date": latest_bar, "cache_age_hours": age_h}
+    except Exception as exc:
+        logger.warning("Upstox cache health probe failed: %s", exc)
+        return {"configured": True, "status": "error", "latest_bar_date": "", "cache_age_hours": None, "error": str(exc)}
+
+
+def _is_approved_module_wired(mod_name: str) -> bool:
+    """Check whether top-level runtime entry points actually import `tl_tools.approved.<mod_name>`."""
+    pat = re.compile(
+        rf"\b(?:"
+        rf"from\s+tl_tools\.approved\s+import\s+[^#\n]*\b{re.escape(mod_name)}\b"
+        rf"|from\s+tl_tools\.approved\.{re.escape(mod_name)}\s+import\b"
+        rf"|import\s+tl_tools\.approved\.{re.escape(mod_name)}\b"
+        rf")"
+    )
+    for script in ("graph.py", "bench_tracker.py", "single_stock_research.py", "platform_scout.py", "event_radar.py", "audit_report.py", "tools.py", "ui_server.py"):
+        fp = config.BASE_DIR / script
+        if not fp.is_file():
+            continue
+        try:
+            txt = fp.read_text(encoding="utf-8", errors="ignore")
+            if pat.search(txt):
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def _list_thread_ids() -> list[str]:
     if not config.CHECKPOINTS_DB.is_file():
         return []
@@ -200,7 +280,8 @@ def _list_thread_ids() -> list[str]:
         with sqlite3.connect(str(config.CHECKPOINTS_DB)) as conn:
             rows = conn.execute("SELECT DISTINCT thread_id FROM checkpoints").fetchall()
         return sorted((str(r[0]) for r in rows), reverse=True)
-    except Exception:
+    except Exception as exc:
+        logger.warning("Failed to list checkpoints thread_ids: %s", exc)
         return []
 
 
@@ -221,7 +302,8 @@ def _read_cache_key(key: str) -> dict[str, Any] | None:
         if not row:
             return None
         return json.loads(row[0])
-    except Exception:
+    except Exception as exc:
+        logger.warning("Failed to read cache key %s: %s", key, exc)
         return None
 
 
@@ -267,23 +349,48 @@ def _build_story_from_history(thread_id: str, tuples: list[Any], final_state: An
                     "pass_num": attempt,
                     "title": "Market Pulse & Tape Check",
                     "message": lg.replace("[market_pulse] ", ""),
-                    "badges": [str(regime.get("stance", "NEUTRAL")), f"Score {regime.get('score', '?')}"],
+                    "badges": [str(regime.get("stance") or "UNKNOWN"), f"Score {regime.get('score', '?')}"],
                     "evidence_packet": _safe_json({"market_pulse": pulse, "market_regime": regime}),
                     "timestamp": ts,
                 })
             elif lg.startswith("[regime]"):
                 regime = cv.get("market_regime") or {}
                 reasons = regime.get("reasons") or []
+                stance = str(regime.get("stance") or "UNKNOWN")
+                tape_1d = str(regime.get("tape_1d") or "unknown")
+                struct = str(regime.get("structural_trend") or "unknown")
                 events.append({
                     "id": f"reg_{len(events)}",
                     "kind": "bubble",
                     "speaker": "Regime Engine",
                     "role": "rules",
                     "pass_num": attempt,
-                    "title": f"Regime Classified: {regime.get('stance', 'NEUTRAL')}",
+                    "title": f"Regime Classified: {stance}",
                     "message": " | ".join(reasons) if reasons else lg.replace("[regime] ", ""),
-                    "badges": ["0 tokens", str(regime.get("stance", "NEUTRAL"))],
+                    "badges": ["0 tokens", stance, f"tape_1d: {tape_1d}", f"structural: {struct}"],
                     "evidence_packet": _safe_json(regime),
+                    "timestamp": ts,
+                })
+            elif lg.startswith(("[sentiment]", "[global_macro]", "[asm_gsm]", "[events_cal]", "[market_events]", "[plugins]")):
+                tag_map = {
+                    "[sentiment]": ("Sentiment", "market", "0 Trendlyne pages"),
+                    "[global_macro]": ("Global Macro", "market", "Yahoo Finance JSON"),
+                    "[asm_gsm]": ("ASM/GSM Guard", "verifier", "24h TTL"),
+                    "[events_cal]": ("NSE Events Cal", "filings", "0 Trendlyne pages"),
+                    "[market_events]": ("Market Events", "filings", "TTL cached"),
+                    "[plugins]": ("Approved Plugins", "screener", "SIGNATURE_COLUMNS"),
+                }
+                prefix = next(p for p in tag_map if lg.startswith(p))
+                spk, role, b_label = tag_map[prefix]
+                events.append({
+                    "id": f"ctx_{len(events)}",
+                    "kind": "note",
+                    "speaker": spk,
+                    "role": role,
+                    "pass_num": attempt,
+                    "title": spk,
+                    "message": re.sub(r"^\[[^\]]+\]\s*", "", lg),
+                    "badges": [b_label],
                     "timestamp": ts,
                 })
             elif lg.startswith("[commander]"):
@@ -424,6 +531,9 @@ def _build_story_from_history(thread_id: str, tuples: list[Any], final_state: An
     cv_final = final_state.values if final_state else {}
     next_nodes = tuple(final_state.next) if final_state else ()
     paused_at_exec = "executor" in next_nodes
+    mp_final = cv_final.get("market_pulse") or {}
+    mp_date = str(mp_final.get("captured_at") or "")[:10]
+    eod_date = str(mp_final.get("broad_indices_as_of") or "")[:10]
 
     return {
         "thread_id": thread_id,
@@ -431,6 +541,8 @@ def _build_story_from_history(thread_id: str, tuples: list[Any], final_state: An
         "selected_screener": cv_final.get("selected_screener", ""),
         "attempt": int(cv_final.get("attempt") or 1),
         "market_regime": _safe_json(cv_final.get("market_regime") or {}),
+        "market_pulse_date": mp_date,
+        "upstox_eod_date": eod_date,
         "page_loads_used": int(cv_final.get("page_loads_used") or 0),
         "max_page_loads": int(cv_final.get("max_page_loads") or config.LIMITS.get("max_page_loads", 18)),
         "applied_filters": _safe_json(cv_final.get("applied_filters") or {}),
@@ -439,6 +551,10 @@ def _build_story_from_history(thread_id: str, tuples: list[Any], final_state: An
         "evaluations": _safe_json(cv_final.get("evaluations") or []),
         "proposed_actions": _safe_json(cv_final.get("proposed_actions") or []),
         "verification_results": _safe_json(cv_final.get("verification_results") or []),
+        "approved_plugins_used": _safe_json(cv_final.get("approved_plugins_used") or []),
+        "plugin_consensus": _safe_json(cv_final.get("plugin_consensus") or {}),
+        "llm_fallback_used": bool(cv_final.get("llm_fallback_used")),
+        "history_truncated": len(tuples) >= 60,
         "paused_at_executor": paused_at_exec,
         "auth_paused": bool(cv_final.get("auth_paused")),
         "dry_run": bool(cv_final.get("dry_run")),
@@ -459,34 +575,51 @@ def serve_index():
 @app.get("/api/health")
 def api_health():
     cdp = _check_cdp_status()
-    j_count = 0
-    if JOURNAL_DB.is_file():
+    db_cp = _check_sqlite_health(config.CHECKPOINTS_DB, "checkpoints")
+    db_j = _check_sqlite_health(JOURNAL_DB, "journal_entries")
+    db_c = _check_sqlite_health(CACHE_DB, "cache_entries")
+    upstox_info = _probe_upstox_health()
+    pf = portfolio_mod.load_portfolio()
+    latest_sq = None
+    errors: list[str] = []
+    for lbl, info in (("checkpoints.db", db_cp), ("journal.db", db_j), ("cache.db", db_c)):
+        if info.get("error"):
+            errors.append(f"{lbl}: {info['error']}")
+    if pf.get("errors"):
+        errors.extend([f"portfolio.json: {e}" for e in pf["errors"]])
+    if db_j["ok"]:
         try:
-            with sqlite3.connect(str(JOURNAL_DB)) as conn:
-                j_count = int(conn.execute("SELECT COUNT(*) FROM journal_entries").fetchone()[0])
-        except Exception:
-            pass
-    c_count = 0
-    if CACHE_DB.is_file():
-        try:
-            with sqlite3.connect(str(CACHE_DB)) as conn:
-                c_count = int(conn.execute("SELECT COUNT(*) FROM cache_entries").fetchone()[0])
-        except Exception:
-            pass
+            rows = ResearchJournal(JOURNAL_DB).list_scan_quality(limit=1)
+            latest_sq = rows[0] if rows else None
+        except Exception as exc:
+            errors.append(f"scan_quality: {exc}")
+
     return {
         "cdp": cdp,
         "keys": {
             "google_configured": bool(os.getenv("GOOGLE_API_KEY", "").strip()),
             "groq_configured": bool(os.getenv("GROQ_API_KEY", "").strip()),
-            "upstox_configured": bool(os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()),
+            "upstox_configured": upstox_info["configured"],
             "telegram_configured": bool(os.getenv("TELEGRAM_BOT_TOKEN", "").strip() and os.getenv("TELEGRAM_CHAT_ID", "").strip()),
         },
+        "upstox": upstox_info,
+        "db_health": {"checkpoints": db_cp, "journal": db_j, "cache": db_c},
+        "portfolio": {
+            "configured": bool(pf.get("configured")),
+            "summary": portfolio_mod.format_portfolio_summary(pf),
+            "held_count": int(pf.get("held_count") or 0),
+            "cash_pct": pf.get("cash_pct"),
+            "current_drawdown_pct": pf.get("current_drawdown_pct"),
+            "errors": pf.get("errors") or [],
+        },
+        "latest_scan_quality": _safe_json(latest_sq),
+        "errors": errors,
         "models": config.MODELS,
         "run_active": _RUN_LOCK.locked(),
         "counts": {
             "runs": len(_list_thread_ids()),
-            "journal_entries": j_count,
-            "cache_keys": c_count,
+            "journal_entries": db_j["count"],
+            "cache_keys": db_c["count"],
             "staged_tools": len(list_staged_tools()),
         },
     }
@@ -508,9 +641,10 @@ def api_config_screeners():
 def api_runs(limit: int = Query(default=20, ge=1, le=100)):
     thread_ids = _list_thread_ids()[:limit]
     if not thread_ids:
-        return {"runs": []}
+        return {"runs": [], "errors": []}
     conn, saver = _open_checkpoints()
     runs: list[dict[str, Any]] = []
+    errors: list[str] = []
     try:
         app_ro = graph.build_graph(checkpointer=saver)
         for tid in thread_ids:
@@ -522,26 +656,36 @@ def api_runs(limit: int = Query(default=20, ge=1, le=100)):
                     status = "auth_paused"
                 elif "executor" in nxt:
                     status = "dry_run_paused" if cv.get("dry_run") else "paused_hitl"
+                elif not cv.get("evaluations"):
+                    status = "empty_or_incomplete"
                 else:
                     status = "completed"
+                v_flags = sum(
+                    1
+                    for vr in (cv.get("verification_results") or [])
+                    if isinstance(vr, dict) and (not vr.get("passed", True) or vr.get("action_downgraded"))
+                )
                 runs.append({
                     "thread_id": tid,
                     "user_goal": str(cv.get("user_goal") or ""),
                     "selected_screener": str(cv.get("selected_screener") or ""),
                     "attempt": int(cv.get("attempt") or 1),
-                    "regime": str((cv.get("market_regime") or {}).get("stance", "NEUTRAL")),
+                    "regime": str((cv.get("market_regime") or {}).get("stance") or "UNKNOWN"),
                     "eval_count": len(cv.get("evaluations") or []),
                     "proposed_count": len(cv.get("proposed_actions") or []),
                     "page_loads_used": int(cv.get("page_loads_used") or 0),
                     "max_page_loads": int(cv.get("max_page_loads") or 18),
+                    "llm_fallback_used": bool(cv.get("llm_fallback_used")),
+                    "verifier_flags_count": v_flags,
                     "status": status,
                     "dry_run": bool(cv.get("dry_run")),
                 })
-            except Exception:
-                continue
+            except Exception as exc:
+                errors.append(f"{tid}: {type(exc).__name__}: {exc}")
+                logger.warning("Failed to load run state for %s: %s", tid, exc)
     finally:
         conn.close()
-    return {"runs": runs}
+    return {"runs": runs, "errors": errors}
 
 
 @app.get("/api/runs/{thread_id}/story")
@@ -564,14 +708,15 @@ def api_run_story(thread_id: str):
 @app.get("/api/stocks")
 def api_stocks():
     tickers: set[str] = set()
+    errors: list[str] = []
     if JOURNAL_DB.is_file():
         try:
             with sqlite3.connect(str(JOURNAL_DB)) as conn:
                 for (t,) in conn.execute("SELECT DISTINCT ticker FROM journal_entries").fetchall():
                     if t:
                         tickers.add(str(t).upper())
-        except Exception:
-            pass
+        except Exception as exc:
+            errors.append(f"journal.db: {exc}")
     if CACHE_DB.is_file():
         try:
             with sqlite3.connect(str(CACHE_DB)) as conn:
@@ -580,9 +725,9 @@ def api_stocks():
                         parts = k.split(":")
                         if len(parts) >= 2 and parts[1]:
                             tickers.add(parts[1].upper())
-        except Exception:
-            pass
-    for csv_fp in sorted(config.EXPORTS_DIR.glob("*.csv"), reverse=True)[:4]:
+        except Exception as exc:
+            errors.append(f"cache.db: {exc}")
+    for csv_fp in _list_export_csvs_newest()[:6]:
         try:
             df = pd.read_csv(csv_fp)
             df.columns = [" ".join(str(c).split()) for c in df.columns]
@@ -591,14 +736,15 @@ def api_stocks():
                     s = val.strip().upper()
                     if s and s not in ("NAN", "NONE", "-"):
                         tickers.add(s)
-        except Exception:
+        except Exception as exc:
+            errors.append(f"{csv_fp.name}: {exc}")
             continue
-    return {"tickers": sorted(tickers)}
+    return {"tickers": sorted(tickers), "errors": errors}
 
 
 def _lookup_csv_row(sym: str) -> tuple[dict[str, Any] | None, str, str]:
-    """Search exported CSVs newest-first for `sym` to retrieve latest row + ISIN."""
-    for csv_fp in sorted(config.EXPORTS_DIR.glob("*.csv"), reverse=True):
+    """Search exported CSVs by mtime (newest first) for `sym` to retrieve latest row + ISIN."""
+    for csv_fp in _list_export_csvs_newest():
         try:
             df = pd.read_csv(csv_fp)
             df.columns = [" ".join(str(c).split()) for c in df.columns]
@@ -610,7 +756,8 @@ def _lookup_csv_row(sym: str) -> tuple[dict[str, Any] | None, str, str]:
                 raw_d = hit.iloc[0].to_dict()
                 clean = {k: (None if pd.isna(v) else v) for k, v in raw_d.items()}
                 return clean, csv_fp.name, str(clean.get("ISIN") or "").strip()
-        except Exception:
+        except Exception as exc:
+            logger.warning("Failed reading CSV %s while looking up %s: %s", csv_fp.name, sym, exc)
             continue
     return None, "", ""
 
@@ -642,6 +789,7 @@ def _summarize_node_update(node_name: str, out: dict[str, Any]) -> str:
 def api_stock_dossier(ticker: str):
     sym = ticker.strip().upper()
     journal_rows: list[dict[str, Any]] = []
+    errors: list[str] = []
     if JOURNAL_DB.is_file():
         try:
             with sqlite3.connect(str(JOURNAL_DB)) as conn:
@@ -653,6 +801,7 @@ def api_stock_dossier(ticker: str):
                     ).fetchall()
                 ]
         except Exception as exc:
+            errors.append(f"journal.db: {exc}")
             logger.warning("Failed to load journal history for %s: %s", sym, exc)
 
     sections: dict[str, Any] = {}
@@ -664,6 +813,11 @@ def api_stock_dossier(ticker: str):
     filings = _read_cache_key(f"announcements:{sym}:45d")
 
     csv_row, csv_source, isin = _lookup_csv_row(sym)
+    csv_mtime = ""
+    if csv_source:
+        fp = config.EXPORTS_DIR / csv_source
+        if fp.is_file():
+            csv_mtime = datetime.fromtimestamp(fp.stat().st_mtime).isoformat(timespec="minutes")
 
     # Load cached Upstox daily candles for sparkline & technical summary
     candles: list[dict[str, Any]] = []
@@ -685,43 +839,52 @@ def api_stock_dossier(ticker: str):
                             candles = raw_candles[-90:]
                             technicals = upstox_data.compute_technicals_from_candles(raw_candles)
         except Exception as exc:
+            errors.append(f"upstox_cache: {exc}")
             logger.warning("Failed to load cached Upstox candles for %s: %s", sym, exc)
+
+    sec_guess = str((csv_row or {}).get("Sector") or (csv_row or {}).get("Sector Name") or (journal_rows[0].get("sector") if journal_rows else "") or "")
+    pf_ctx = portfolio_mod.get_ticker_portfolio_context(sym, sec_guess)
 
     return {
         "ticker": sym,
         "csv_source": csv_source,
+        "csv_mtime": csv_mtime,
         "csv_row": _safe_json(csv_row),
         "technicals": _safe_json(technicals),
         "candles": _safe_json(candles),
         "sections": _safe_json(sections),
         "filings": _safe_json(filings),
         "journal_history": _safe_json(journal_rows),
+        "portfolio_context": _safe_json(pf_ctx),
+        "errors": errors,
     }
 
 
 @app.get("/api/curiosity")
 def api_curiosity():
     memos: list[dict[str, Any]] = []
+    errors: list[str] = []
     if SCOUT_MEMOS_DIR.is_dir():
         for fp in sorted(SCOUT_MEMOS_DIR.glob("scout_memo_*.json"), reverse=True)[:10]:
             try:
                 memos.append(json.loads(fp.read_text(encoding="utf-8")))
-            except Exception:
+            except Exception as exc:
+                errors.append(f"{fp.name}: {exc}")
                 continue
 
     backlog = {}
     if BACKLOG_PATH.is_file():
         try:
             backlog = json.loads(BACKLOG_PATH.read_text(encoding="utf-8"))
-        except Exception:
-            pass
+        except Exception as exc:
+            errors.append(f"curiosity_backlog.json: {exc}")
 
     library = {}
     if RESEARCH_LIBRARY_PATH.is_file():
         try:
             library = json.loads(RESEARCH_LIBRARY_PATH.read_text(encoding="utf-8"))
-        except Exception:
-            pass
+        except Exception as exc:
+            errors.append(f"research_library.json: {exc}")
 
     superstars = _read_cache_key("superstars:latest")
 
@@ -733,8 +896,8 @@ def api_curiosity():
         if (SPECS_DIR / f"{name}.json").is_file():
             try:
                 spec_json = json.loads((SPECS_DIR / f"{name}.json").read_text(encoding="utf-8"))
-            except Exception:
-                pass
+            except Exception as exc:
+                errors.append(f"spec {name}: {exc}")
         if (s_dir / "SPEC.md").is_file():
             spec_md = (s_dir / "SPEC.md").read_text(encoding="utf-8", errors="ignore")
         # Fast static check (skip subprocess pytest on read-only listing for instant UI load)
@@ -753,6 +916,10 @@ def api_curiosity():
     approved_files = sorted(
         p.stem for p in APPROVED_DIR.glob("*.py") if not p.name.startswith("_")
     ) if APPROVED_DIR.is_dir() else []
+    approved_module_status = [
+        {"name": mod_name, "wired": _is_approved_module_wired(mod_name)}
+        for mod_name in approved_files
+    ]
     plugin_meta = discover_approved_plugins(approved_dir=APPROVED_DIR)
     usage_stats = load_tool_usage_stats(approved_dir=APPROVED_DIR)
     approved_plugins = [
@@ -761,6 +928,7 @@ def api_curiosity():
             "status": p.get("status", "ok"),
             "track": p.get("track", ""),
             "rank_preset": p.get("rank_preset", ""),
+            "signature_columns": list(p.get("signature_columns") or ()),
             "runs": (usage_stats.get(p["name"]) or {}).get("runs", 0),
             "hits": (usage_stats.get(p["name"]) or {}).get("hits", 0),
         }
@@ -776,8 +944,11 @@ def api_curiosity():
         "staged_tools": staged,
         "unpromoted_staged_count": sum(1 for s in staged if not s.get("already_approved")),
         "approved_tools": approved_files,
+        "approved_module_status": approved_module_status,
         "approved_plugins": approved_plugins,
         "approved_plugin_count": len(approved_plugins),
+        "plugin_telemetry_note": "Cumulative runs/hits include historical pre-SIGNATURE_COLUMNS scans; live scans skip plugins with missing columns.",
+        "errors": errors,
     }
 
 
@@ -790,6 +961,8 @@ def api_journal(
 ):
     rows: list[dict[str, Any]] = []
     available_decisions: list[str] = []
+    errors: list[str] = []
+    scan_quality: list[dict[str, Any]] = []
     if JOURNAL_DB.is_file():
         try:
             with sqlite3.connect(str(JOURNAL_DB)) as conn:
@@ -819,17 +992,34 @@ def api_journal(
                 sql = f"SELECT * FROM journal_entries {where} ORDER BY id DESC LIMIT 200"
                 rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
         except Exception as exc:
+            errors.append(f"journal.db: {exc}")
             logger.warning("Failed to query journal_entries: %s", exc)
+        try:
+            scan_quality = ResearchJournal(JOURNAL_DB).list_scan_quality(limit=20)
+        except Exception as exc:
+            errors.append(f"scan_quality: {exc}")
 
-    open_radar = ResearchJournal(JOURNAL_DB).get_open_radar_triggers(limit=15) if JOURNAL_DB.is_file() else []
+    open_radar: list[dict[str, Any]] = []
+    if JOURNAL_DB.is_file():
+        try:
+            open_radar = ResearchJournal(JOURNAL_DB).get_open_radar_triggers(limit=15)
+        except Exception as exc:
+            errors.append(f"open_radar: {exc}")
     reviews = None
     if REVIEWS_JSON_PATH.is_file():
         try:
             reviews = json.loads(REVIEWS_JSON_PATH.read_text(encoding="utf-8"))
-        except Exception:
-            pass
+        except Exception as exc:
+            errors.append(f"journal_reviews.json: {exc}")
 
-    return {"entries": rows, "open_radar": open_radar, "reviews": reviews, "available_decisions": available_decisions}
+    return {
+        "entries": rows,
+        "open_radar": open_radar,
+        "scan_quality": _safe_json(scan_quality),
+        "reviews": reviews,
+        "available_decisions": available_decisions,
+        "errors": errors,
+    }
 
 
 @app.get("/api/shortlist")
@@ -840,8 +1030,9 @@ def api_shortlist():
         "radar": [],
         "alert": [],
     }
+    errors: list[str] = []
     if not JOURNAL_DB.is_file():
-        return {"buckets": buckets, "total_unique": 0}
+        return {"buckets": buckets, "total_unique": 0, "counts": {k: 0 for k in buckets}, "errors": ["journal.db not found"]}
     try:
         with sqlite3.connect(str(JOURNAL_DB)) as conn:
             conn.row_factory = sqlite3.Row
@@ -852,8 +1043,9 @@ def api_shortlist():
                 ORDER BY id DESC
                 """
             ).fetchall()
-    except Exception:
-        return {"buckets": buckets, "total_unique": 0}
+    except Exception as exc:
+        logger.warning("Failed to load shortlist from journal.db: %s", exc)
+        return {"buckets": buckets, "total_unique": 0, "counts": {k: 0 for k in buckets}, "errors": [f"journal.db: {exc}"]}
 
     seen: set[str] = set()
     for r in rows:
@@ -876,6 +1068,7 @@ def api_shortlist():
         "buckets": buckets,
         "total_unique": len(seen),
         "counts": {k: len(v) for k, v in buckets.items()},
+        "errors": errors,
     }
 
 
@@ -1098,6 +1291,17 @@ def api_run_journal_review():
 
 @app.get("/api/backtests")
 def api_get_backtests():
+    def _annotate_bias(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for r in items:
+            d = dict(r)
+            lbl = str(d.get("label") or "").upper()
+            if "600327" in lbl or ("SMALLCAP" in lbl and str(d.get("freq") or "").upper() == "12M"):
+                d["bias_warning"] = "SURVIVORSHIP/LOOKAHEAD BIAS: Trendlyne filtered historical picks using surviving smallcaps. Prefer All NSE 12M #600194."
+            out.append(d)
+        return out
+
+    errors: list[str] = []
     results_json = backtest_lab.DEFAULT_RESULTS_JSON
     if results_json.is_file():
         try:
@@ -1106,22 +1310,26 @@ def api_get_backtests():
                 return _safe_json(
                     {
                         **data,
+                        "results": _annotate_bias(data.get("results") or []),
                         "screeners": sorted(config.SCREENERS.keys()),
                         "freqs": list(backtest_lab.FREQ_VALUES.keys()),
                         "groups": list(backtest_lab.GROUP_VALUES.keys()),
+                        "errors": errors,
                     }
                 )
         except Exception as exc:
+            errors.append(f"{results_json.name}: {exc}")
             logger.warning("Failed to read backtest results JSON %s: %s", results_json, exc)
     local = backtest_lab.analyze_local(save_outputs=False)
     return _safe_json(
         {
             "updated_at": local["updated_at"],
-            "results": local["results"],
+            "results": _annotate_bias(local["results"]),
             "blockers": local.get("blockers") or {},
             "screeners": sorted(config.SCREENERS.keys()),
             "freqs": list(backtest_lab.FREQ_VALUES.keys()),
             "groups": list(backtest_lab.GROUP_VALUES.keys()),
+            "errors": errors,
         }
     )
 
@@ -1173,21 +1381,24 @@ def api_run_single_backtest(req: BacktestRunRequest):
 
 @app.get("/api/radar")
 def api_get_radar_and_audit():
-    radar_files = sorted(config.EXPORTS_DIR.glob("event_radar_*.md"), reverse=True) if config.EXPORTS_DIR.is_dir() else []
-    audit_files = sorted(config.EXPORTS_DIR.glob("audit_*.md"), reverse=True) if config.EXPORTS_DIR.is_dir() else []
-    latest_radar = None
-    if radar_files:
-        fp = radar_files[0]
-        latest_radar = {"file": fp.name, "markdown": fp.read_text(encoding="utf-8", errors="ignore")}
-    latest_audit = None
-    if audit_files:
-        fp = audit_files[0]
-        latest_audit = {"file": fp.name, "markdown": fp.read_text(encoding="utf-8", errors="ignore")}
+    def _file_meta(fp: Path) -> dict[str, Any]:
+        mtime_ts = fp.stat().st_mtime
+        age_days = round(max(0.0, (time.time() - mtime_ts) / 86400.0), 1)
+        return {
+            "file": fp.name,
+            "mtime": datetime.fromtimestamp(mtime_ts).isoformat(timespec="minutes"),
+            "age_days": age_days,
+            "is_stale": age_days > 2.0,
+            "markdown": fp.read_text(encoding="utf-8", errors="ignore"),
+        }
+
+    radar_files = sorted(config.EXPORTS_DIR.glob("event_radar_*.md"), key=lambda p: p.stat().st_mtime, reverse=True) if config.EXPORTS_DIR.is_dir() else []
+    audit_files = sorted(config.EXPORTS_DIR.glob("audit_*.md"), key=lambda p: p.stat().st_mtime, reverse=True) if config.EXPORTS_DIR.is_dir() else []
     return {
         "radar_count": len(radar_files),
         "audit_count": len(audit_files),
-        "latest_radar": latest_radar,
-        "latest_audit": latest_audit,
+        "latest_radar": _file_meta(radar_files[0]) if radar_files else None,
+        "latest_audit": _file_meta(audit_files[0]) if audit_files else None,
     }
 
 
@@ -1233,9 +1444,10 @@ def api_get_bench(state: str = Query(default=""), include_archived: bool = Query
     custom_fired_count = 0
     last_check_at = ""
     for p in all_active:
-        st = str(p.get("bench_state") or "WAIT_FOR_ENTRY")
+        st = str(p.get("bench_state") or "UNKNOWN")
         counts[st] = counts.get(st, 0) + 1
-        if str(p.get("data_status") or "OK") != "OK":
+        raw_ds = str(p.get("data_status") or "").strip()
+        if raw_ds != "OK":
             issue_count += 1
         if "CUSTOM_TRIGGER_FIRED" in (p.get("flags") or []):
             custom_fired_count += 1
@@ -1243,6 +1455,15 @@ def api_get_bench(state: str = Query(default=""), include_archived: bool = Query
         if u > last_check_at:
             last_check_at = u
     rows = bt.list_positions(state=state or None, include_archived=include_archived)
+    for r in rows:
+        if not str(r.get("data_status") or "").strip():
+            r["data_status"] = "UNKNOWN"
+        raw_tr = r.get("trigger_rule_json")
+        if isinstance(raw_tr, str) and raw_tr.strip():
+            try:
+                r["trigger_rule"] = json.loads(raw_tr)
+            except Exception:
+                r["trigger_rule"] = None
     return _safe_json(
         {
             "positions": rows,

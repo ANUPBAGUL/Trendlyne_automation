@@ -77,11 +77,27 @@ async function api(path, opts = {}) {
   return data;
 }
 
+function renderErrorBanner(errors, prefix = "Data Error") {
+  const list = (errors || []).filter(Boolean);
+  if (!list.length) return null;
+  return el("div", { class: "error-banner" }, [
+    el("strong", { text: `${prefix}: ` }),
+    document.createTextNode(list.join(" · ")),
+  ]);
+}
+
 function setPill(id, ok, okLabel = "READY", offLabel = "OFF", warn = false) {
   const node = document.getElementById(id);
   if (!node) return;
   node.textContent = ok ? okLabel : offLabel;
   node.className = `dot-pill ${ok ? "ok" : warn ? "warn" : "off"}`;
+}
+
+function setPillState(id, label, cls = "warn") {
+  const node = document.getElementById(id);
+  if (!node) return;
+  node.textContent = label;
+  node.className = `dot-pill ${cls}`;
 }
 
 async function refreshHealth() {
@@ -90,10 +106,44 @@ async function refreshHealth() {
     setPill("h-cdp", h.cdp?.online, "ONLINE", "CLOSED", true);
     setPill("h-google", h.keys?.google_configured, "SET", "MISSING");
     setPill("h-groq", h.keys?.groq_configured, "SET", "MISSING", true);
-    setPill("h-upstox", h.keys?.upstox_configured, "SET", "MISSING", true);
+    const upSt = h.upstox?.status || (h.keys?.upstox_configured ? "set_unverified" : "missing");
+    if (upSt === "cached_ok") setPillState("h-upstox", `OK ${h.upstox?.latest_bar_date ? h.upstox.latest_bar_date.slice(5) : ""}`.trim(), "ok");
+    else if (upSt === "cached_stale") setPillState("h-upstox", "STALE", "warn");
+    else if (upSt === "set_unverified") setPillState("h-upstox", "UNVERIFIED", "warn");
+    else if (upSt === "error") setPillState("h-upstox", "ERR", "off");
+    else setPillState("h-upstox", "MISSING", "warn");
     setPill("h-telegram", h.keys?.telegram_configured, "SET", "OFF", true);
+
+    const dbh = h.db_health || {};
+    const dbs = [dbh.checkpoints, dbh.journal, dbh.cache].filter(Boolean);
+    const dbOk = dbs.filter((d) => d.ok).length;
+    setPillState("h-dbs", `${dbOk}/${dbs.length || 3} OK`, dbOk === 3 ? "ok" : "off");
+
+    const pf = h.portfolio || {};
+    setPillState("h-portfolio", pf.configured ? `${pf.held_count || 0} HELD` : "NOT SET", pf.configured ? "ok" : "warn");
+
+    const sq = h.latest_scan_quality;
+    if (!sq) {
+      setPillState("h-quality", "NONE", "warn");
+    } else if (
+      Number(sq.ltp_populated_pct) >= 100 &&
+      Number(sq.sector_populated_pct) >= 100 &&
+      Number(sq.verifier_flags_count || 0) === 0 &&
+      !sq.llm_fallback_used
+    ) {
+      setPillState("h-quality", "CLEAN", "ok");
+    } else {
+      const issues = [];
+      if (Number(sq.ltp_populated_pct) < 100) issues.push(`LTP ${sq.ltp_populated_pct}%`);
+      if (Number(sq.verifier_flags_count || 0) > 0) issues.push(`${sq.verifier_flags_count} flag`);
+      if (sq.llm_fallback_used) issues.push("fallback");
+      setPillState("h-quality", issues[0] || "WARN", "warn");
+    }
     return h;
-  } catch {
+  } catch (err) {
+    setPillState("h-cdp", "API ERR", "off");
+    setPillState("h-dbs", "API ERR", "off");
+    setPillState("h-quality", "API ERR", "off");
     return null;
   }
 }
@@ -220,18 +270,59 @@ function renderStoryContent() {
   if (!s) return;
 
   const pct = Math.round(((s.page_loads_used || 0) / (s.max_page_loads || 18)) * 100);
-  const stance = s.market_regime?.stance || "NEUTRAL";
+  const reg = s.market_regime || {};
+  const stance = reg.stance || "UNKNOWN";
+  const regSub = [
+    `Score: ${reg.score ?? "?"}`,
+    reg.tape_1d ? `1D: ${reg.tape_1d}` : null,
+    reg.structural_trend ? `Trend: ${reg.structural_trend}` : null,
+  ].filter(Boolean).join(" · ");
   host.appendChild(el("div", { class: "grid-4" }, [
-    makeStat("Market Regime", stance, `Score: ${s.market_regime?.score ?? "?"}`),
+    makeStat("Market Regime", stance, regSub),
     makeStat("Page Budget", `${s.page_loads_used} / ${s.max_page_loads}`, `${pct}% used`, pct, pct > 85 ? "warn" : "good"),
     makeStat("Evaluated", String((s.evaluations || []).length), `Attempt ${s.attempt} · ${s.selected_screener}`),
     makeStat("Proposed Adds", String((s.proposed_actions || []).length), s.dry_run ? "Dry-run mode" : (s.paused_at_executor ? "Awaiting y/n" : "Finished")),
   ]));
 
+  const sysErrors = [];
+  if (stance === "UNKNOWN") sysErrors.push("Market regime missing or failed to compute");
+  if ((reg.missing_signals || []).length) sysErrors.push(`Missing regime signals: ${reg.missing_signals.join(", ")}`);
+  if (s.llm_fallback_used) sysErrors.push("LLM fallback used (deterministic shortlist scoring)");
+  if (s.auth_paused) sysErrors.push("Run paused for Trendlyne login / CAPTCHA");
+  if (s.history_truncated) sysErrors.push("Checkpoint history reached limit (60) — earliest events may be omitted");
+  const errBanner = renderErrorBanner(sysErrors, "Pipeline Warning / Error");
+  if (errBanner) host.appendChild(errBanner);
+
+  if (s.market_pulse_date && s.upstox_eod_date && s.market_pulse_date !== s.upstox_eod_date) {
+    host.appendChild(el("div", { class: "gap-banner" }, [
+      el("strong", { text: "Date Alignment Note: " }),
+      document.createTextNode(`Trendlyne pulse is ${s.market_pulse_date}; Upstox completed EOD bars are ${s.upstox_eod_date}.`),
+    ]));
+  }
+
   if ((s.data_gaps || []).length) {
     host.appendChild(el("div", { class: "gap-banner" }, [
       el("strong", { text: "Honest Data Gaps: " }),
       document.createTextNode(s.data_gaps.join(" · ")),
+    ]));
+  }
+
+  const plugins = s.approved_plugins_used || [];
+  if (plugins.length) {
+    host.appendChild(el("div", { class: "badges-row", style: "margin-top:12px;" }, [
+      el("span", { class: "muted", style: "font-size:11.5px;align-self:center;", text: "Approved Plugins:" }),
+      ...plugins.map((p) => el("span", {
+        class: `badge ${p.status === "ok" ? "green" : p.status === "missing_columns" ? "amber" : "rose"}`,
+        text: `${p.tool}: ${p.status}${p.status === "missing_columns" ? " (skipped)" : ` (${(p.top_tickers || []).length} hit)`}`,
+      })),
+    ]));
+  }
+
+  const fired = s.fired_radar_triggers || [];
+  if (fired.length) {
+    host.appendChild(el("div", { class: "gap-banner", style: "margin-top:12px;" }, [
+      el("strong", { text: `Fired Radar Triggers (${fired.length}): ` }),
+      document.createTextNode(fired.map((f) => `${f.ticker} (${(f.reasons || []).join(", ") || f.trigger})`).join(" · ")),
     ]));
   }
 
@@ -309,6 +400,15 @@ function buildStoryNode(ev) {
       ]),
     ];
 
+    if (e.quant_score != null) {
+      const qCov = e.quant_coverage_pct != null ? `${e.quant_coverage_pct}% data` : "? data";
+      cardKids.push(el("div", { class: "badges-row", style: "margin-top:8px;" }, [
+        el("span", { class: `badge ${badgeClassForAction(e.quant_action)}`, text: `Quant (0 tok): ${e.quant_score}/10 · ${e.quant_action || "?"} (${qCov})` }),
+        e.entry_zone ? el("span", { class: "badge", text: `Entry: ${e.entry_zone}` }) : null,
+        e.invalidation_price != null ? el("span", { class: "badge", text: `Stop: ₹${e.invalidation_price}` }) : null,
+        e.size_tier ? el("span", { class: `badge ${e.size_tier === "NONE" ? "rose" : "sky"}`, text: `Size: ${e.size_tier}${e.suggested_weight_pct != null ? ` ${e.suggested_weight_pct}%` : ""}${e.size_tier_cap ? ` [cap ${e.size_tier_cap}]` : ""}` }) : null,
+      ]));
+    }
     if (e.revisit_trigger) {
       cardKids.push(el("div", { style: "margin-top:8px;font-size:12px;", class: "muted", text: `Revisit Trigger: ${e.revisit_trigger}` }));
     }
@@ -322,6 +422,7 @@ function buildStoryNode(ev) {
       ]));
     }
     if (ver) {
+      const hasDisc = (ver.discipline_warnings || []).length > 0;
       const flagged = !ver.passed || ver.action_downgraded || ver.dropped_unknown_ticker;
       const parts = [];
       if (ver.dropped_unknown_ticker) parts.push("dropped unknown ticker");
@@ -329,10 +430,11 @@ function buildStoryNode(ev) {
       if (ver.invalid_sources?.length) parts.push(`invalid sources: ${ver.invalid_sources.join(", ")}`);
       if (ver.contradictions?.length) parts.push(`contradictions: ${ver.contradictions.join("; ")}`);
       if (ver.gate_reasons?.length) parts.push(`gates: ${ver.gate_reasons.join(", ")}`);
+      if (hasDisc) parts.push(`discipline warnings: ${ver.discipline_warnings.join("; ")}`);
       if (ver.action_downgraded) parts.push(`action capped → ${ver.final_action || "WAIT"}`);
       cardKids.push(el("div", {
         class: `guard-stamp ${flagged ? "flagged" : ""}`,
-        text: flagged
+        text: (flagged || hasDisc)
           ? `Verifier Guard (0 tokens): ${parts.join(" · ") || "flagged"}`
           : "Verifier Guard (0 tokens): Numbers, sources & contradictions passed.",
       }));
@@ -363,13 +465,17 @@ function buildStoryNode(ev) {
 function buildEvalTable(evals) {
   const wrap = el("div", { class: "table-wrap", style: "margin-top:16px;" });
   const tbl = el("table");
-  tbl.appendChild(el("thead", {}, el("tr", {}, ["Ticker", "Score", "Grade", "Track", "Action", "Verdict"].map((h) => el("th", { text: h })))));
+  tbl.appendChild(el("thead", {}, el("tr", {}, ["Ticker", "LLM", "Quant (0t)", "Grade", "Size", "Track", "Action", "Verdict"].map((h) => el("th", { text: h })))));
   const tb = el("tbody");
   for (const e of evals) {
+    const qTxt = e.quant_score != null ? `${e.quant_score}/10 (${e.quant_coverage_pct ?? "?"}%)` : "—";
+    const sTxt = e.size_tier ? `${e.size_tier}${e.suggested_weight_pct != null ? ` ${e.suggested_weight_pct}%` : ""}` : "—";
     tb.appendChild(el("tr", {}, [
       el("td", {}, el("button", { class: "ticker-link", style: "font-size:13px;", text: e.ticker, onclick: () => { state.activeTicker = e.ticker; switchView("dossier"); } })),
       el("td", { class: "mono", text: `${e.conviction_score ?? "?"}/10` }),
+      el("td", { class: "mono", text: qTxt }),
       el("td", { class: "mono", text: `${e.quality_grade || "?"}/${e.entry_timing || "?"}` }),
+      el("td", { class: "mono", text: sTxt }),
       el("td", { text: e.track || "" }),
       el("td", {}, el("span", { class: `badge ${badgeClassForAction(e.recommended_action)}`, text: e.recommended_action || "" })),
       el("td", { text: e.one_line_verdict || "" }),
@@ -466,6 +572,8 @@ async function renderShortlistView() {
   const radar = applyF(data.buckets?.radar);
   const alert = applyF(data.buckets?.alert);
 
+  const sErr = renderErrorBanner(data.errors, "Shortlist Error");
+  if (sErr) host.appendChild(sErr);
   host.appendChild(el("div", { class: "grid-3" }, [
     makeStat("Priority / Ready Now", String(prio.length), prio.length ? "Cleared all hard gates" : "0 ready — system refuses to force buys"),
     makeStat("Radar (Wait For Entry)", String(radar.length), "AI_Research_Radar triggers"),
@@ -616,12 +724,16 @@ async function loadDossier(sym) {
     return;
   }
 
+  const dErr = renderErrorBanner(d.errors, "Dossier Data Error");
+  if (dErr) host.appendChild(dErr);
+
   const tech = d.technicals || {};
+  const pf = d.portfolio_context || {};
   host.appendChild(el("div", { class: "grid-4" }, [
-    makeStat("Ticker", d.ticker, d.csv_source ? `CSV: ${d.csv_source}` : "No recent CSV row"),
+    makeStat("Ticker", d.ticker, d.csv_source ? `${d.csv_source}${d.csv_mtime ? ` (${d.csv_mtime.replace("T", " ")})` : ""}` : "No recent CSV row"),
     makeStat("Upstox LTP", tech.ltp != null ? `₹${tech.ltp}` : "—", tech.as_of || "Not cached"),
     makeStat("Swing Signal", tech.swing_signal || "—", tech.rsi_14 != null ? `RSI ${tech.rsi_14} · Vol20d ${tech.vol_ratio_20d ?? "?"}x` : ""),
-    makeStat("50D / 200D DMA", tech.pct_vs_dma50 != null ? `${tech.pct_vs_dma50}% / ${tech.pct_vs_dma200}%` : "—", tech.macd != null ? `MACD ${tech.macd}` : ""),
+    makeStat("Portfolio Book", pf.portfolio_configured ? (pf.already_held ? `HELD ${pf.current_weight_pct ?? "?"}%` : "NOT HELD") : "NOT SET", pf.portfolio_configured && pf.sector_room_pct != null ? `Sector room ${pf.sector_room_pct}% · Cash ${pf.deployable_cash_pct ?? "?"}%` : "Copy portfolio.example.json -> data/portfolio.json"),
   ]));
 
   if ((d.candles || []).length >= 5) {
@@ -629,15 +741,10 @@ async function loadDossier(sym) {
   }
 
   if (d.csv_row && typeof d.csv_row === "object") {
-    const keyFields = [
-      "Durability Score", "Valuation Score", "Momentum Score",
-      "PE TTM", "PBV Adjusted", "ROE Annual %", "ROCE Annual %",
-      "Market Cap", "Debt/Equity", "PAT YoY Gr Qtr%", "Rev YoY Gr Qtr%",
-      "Prom Pledge Qtr%", "Piotroski Score", "Sector",
-    ];
+    const skipKeys = new Set(["Sl No", "NSE Code", "BSE Code", "ISIN", "Stock"]);
     const items = [];
-    for (const k of keyFields) {
-      const val = d.csv_row[k];
+    for (const [k, val] of Object.entries(d.csv_row)) {
+      if (skipKeys.has(k)) continue;
       if (val !== null && val !== undefined && String(val).trim() !== "") {
         items.push(el("div", { class: "stat-card" }, [
           el("div", { class: "stat-label", text: k }),
@@ -923,16 +1030,31 @@ async function renderBenchView() {
         }
       },
     });
+    const tr = p.trigger_rule;
+    let trigTxt = "—";
+    let trigWarn = false;
+    if (tr && typeof tr === "object" && tr.kind) {
+      if (tr.kind === "dma_reclaim") trigTxt = `dma>${tr.dma || 50}${tr.min_vol_ratio != null ? ` · vol>=${tr.min_vol_ratio}x` : " (no vol filter)"}`;
+      else if (tr.kind === "price_above") trigTxt = `px>=${tr.value}${tr.min_vol_ratio != null ? ` · vol>=${tr.min_vol_ratio}x` : " (no vol filter)"}`;
+      else if (tr.kind === "manual_fundamental") trigTxt = "manual";
+      else trigTxt = `${tr.kind}${tr.value != null ? ` ${tr.value}` : ""}`;
+      if ((tr.kind === "dma_reclaim" || tr.kind === "price_above") && tr.min_vol_ratio == null) trigWarn = true;
+    }
+    const rowErr = p.data_status && p.data_status !== "OK";
     const flagsBox = el("div", { class: "badges-row", style: "margin:0;" }, [
       ...(p.flags || []).slice(0, 3).map((f) => el("span", { class: "badge amber", style: "font-size:10px;", text: f })),
-      p.data_status && p.data_status !== "OK" ? el("span", { class: "badge rose", style: "font-size:10px;", text: p.data_status }) : null,
+      rowErr ? el("span", { class: "badge rose", style: "font-size:10px;", text: p.data_status }) : null,
+      trigWarn ? el("span", { class: "badge amber", style: "font-size:10px;", text: trigTxt }) : (trigTxt !== "—" ? el("span", { class: "badge", style: "font-size:10px;", text: trigTxt }) : null),
     ]);
-    tb.appendChild(el("tr", {}, [
+    tb.appendChild(el("tr", { class: rowErr ? "row-error" : "" }, [
       el("td", {}, el("button", { class: "ticker-link", style: "font-size:12.5px;", text: p.ticker, onclick: () => { state.activeTicker = p.ticker; switchView("dossier"); } })),
       el("td", {}, el("span", { class: `badge ${badgeClassForBenchState(p.bench_state)}`, text: p.bench_state })),
       el("td", { class: "mono", text: `${p.quality_grade || "?"} / ${p.horizon}` }),
-      el("td", { class: "mono", text: p.last_ltp ? `₹${Number(p.last_ltp).toFixed(1)}` : "—" }),
-      el("td", { class: "mono", text: p.rsi_14 ? Number(p.rsi_14).toFixed(1) : "—" }),
+      el("td", {}, [
+        el("div", { class: "mono", text: p.last_ltp != null ? `₹${Number(p.last_ltp).toFixed(1)}` : "—" }),
+        p.last_eod_date ? el("div", { class: "muted", style: "font-size:10.5px;", text: String(p.last_eod_date).slice(0, 10) }) : null,
+      ]),
+      el("td", { class: "mono", text: p.rsi_14 != null ? Number(p.rsi_14).toFixed(1) : "—" }),
       el("td", { class: "mono", text: retCall }),
       el("td", {}, flagsBox),
       el("td", {}, el("div", { class: "row", style: "gap:4px;" }, [resBtn, buyBtn, archBtn, histBtn])),
@@ -1014,10 +1136,19 @@ async function renderRadarView() {
     },
   });
 
+  const staleNotes = [];
+  if (data.latest_radar?.is_stale) staleNotes.push(`Event Radar is ${data.latest_radar.age_days}d old (${data.latest_radar.mtime})`);
+  if (data.latest_audit?.is_stale) staleNotes.push(`Cross-Source Audit is ${data.latest_audit.age_days}d old (${data.latest_audit.mtime})`);
   host.appendChild(el("div", { class: "grid-2" }, [
-    makeStat("Saved Event Radars", String(data.radar_count || 0), data.latest_radar?.file || "none yet"),
-    makeStat("Saved Cross-Source Audits", String(data.audit_count || 0), data.latest_audit?.file || "none yet"),
+    makeStat("Saved Event Radars", String(data.radar_count || 0), data.latest_radar ? `${data.latest_radar.file}${data.latest_radar.is_stale ? ` · STALE (${data.latest_radar.age_days}d)` : ""}` : "none yet"),
+    makeStat("Saved Cross-Source Audits", String(data.audit_count || 0), data.latest_audit ? `${data.latest_audit.file}${data.latest_audit.is_stale ? ` · STALE (${data.latest_audit.age_days}d)` : ""}` : "none yet"),
   ]));
+  if (staleNotes.length) {
+    host.appendChild(el("div", { class: "gap-banner" }, [
+      el("strong", { text: "Stale Reports: " }),
+      document.createTextNode(staleNotes.join(" · ")),
+    ]));
+  }
 
   host.appendChild(el("div", { class: "card", style: "margin-top:14px;" }, [
     el("div", { class: "between" }, [
@@ -1061,11 +1192,19 @@ async function renderBacktestsView() {
     .sort((a, b) => (b.net_cagr_1pct_rt ?? -999) - (a.net_cagr_1pct_rt ?? -999));
   const best = results[0];
 
+  const btErr = renderErrorBanner(data.errors, "Backtest Data Error");
+  if (btErr) host.appendChild(btErr);
   host.appendChild(el("div", { class: "grid-3" }, [
     makeStat("Backtest CSVs Analyzed", String(results.length), data.updated_at ? `Updated ${String(data.updated_at).slice(0, 16)}` : ""),
     makeStat("Top Net 1% RT CAGR", best ? `${best.net_cagr_1pct_rt.toFixed(2)}%` : "n/a", best ? `${best.label} (${best.freq})` : ""),
     makeStat("Blocked Screeners", String(Object.keys(data.blockers || {}).length), "non-backtestable Trendlyne fields"),
   ]));
+  if (results.some((r) => r.bias_warning)) {
+    host.appendChild(el("div", { class: "error-banner" }, [
+      el("strong", { text: "Backtest Integrity Warning: " }),
+      document.createTextNode("Rows marked SURVIVORSHIP BIAS reflect surviving smallcaps only. Use All NSE 12M #600194 as the honest reference."),
+    ]));
+  }
 
   const refreshBtn = el("button", {
     class: "ghost-btn",
@@ -1134,7 +1273,7 @@ async function renderBacktestsView() {
         : (vText.includes("CONCENTRATED") || vText.includes("MICROCAP_LIQUIDITY"))
           ? "amber"
           : "";
-    tb.appendChild(el("tr", {}, [
+    tb.appendChild(el("tr", { class: r.bias_warning ? "row-warn" : "" }, [
       el("td", {}, el("button", {
         class: "ticker-link",
         style: "font-size:12px;",
@@ -1150,7 +1289,10 @@ async function renderBacktestsView() {
       el("td", { class: "mono", text: typeof r.ex_top5_mean_pct === "number" ? `${r.ex_top5_mean_pct >= 0 ? "+" : ""}${r.ex_top5_mean_pct.toFixed(2)}%` : "—" }),
       el("td", { class: "mono", text: fmtNum(r.annualized_turnover_pct, 0, "%") }),
       el("td", {}, el("span", { class: `badge ${r.tax_bucket === "LTCG" ? "green" : "amber"}`, text: r.tax_bucket || "—" })),
-      el("td", {}, el("span", { class: `badge ${verdictCls}`, text: vText || "—" })),
+      el("td", {}, el("div", { class: "badges-row", style: "margin:0;" }, [
+        el("span", { class: `badge ${verdictCls}`, text: vText || "—" }),
+        r.bias_warning ? el("span", { class: "badge rose", text: "SURVIVORSHIP BIAS" }) : null,
+      ])),
     ]));
   }
   host.appendChild(el("div", { class: "table-wrap", style: "margin-top:14px;" }, el("table", {}, [
@@ -1389,11 +1531,18 @@ async function renderCuriosityView() {
   const unpromoted = data.unpromoted_staged_count ?? (data.staged_tools || []).filter((s) => !s.already_approved).length;
   const dupCount = (data.staged_tools || []).length - unpromoted;
   const pluginCount = data.approved_plugin_count ?? (data.approved_plugins || []).length;
+  const cErr = renderErrorBanner(data.errors, "Curiosity / Tool Data Error");
+  if (cErr) host.appendChild(cErr);
+  const catPct = mpct.full_catalog_coverage_pct;
+  const fkPct = mpct.falling_knife_pct;
+  const truncPct = mpct.truncated_report_pct;
+  const usedCnt = memo?.audit?.coverage?.used_param_count;
+  const fullCnt = memo?.audit?.coverage?.full_catalog_size;
   host.appendChild(el("div", { class: "grid-4" }, [
-    makeStat("Catalog Coverage (Memo)", `${mpct.full_catalog_coverage_pct ?? 0}%`, `${memo?.audit?.coverage?.used_param_count ?? 0}/${memo?.audit?.coverage?.full_catalog_size ?? 1373} (${memo?.timestamp || "stale"})`, mpct.full_catalog_coverage_pct || 0),
-    makeStat("Falling Knife Share (Memo)", `${mpct.falling_knife_pct ?? 0}%`, `Snapshot: ${memo?.timestamp || "none"}`, mpct.falling_knife_pct || 0, "warn"),
-    makeStat("Truncated Reports (Memo)", `${mpct.truncated_report_pct ?? 0}%`, "10-row legacy exports", mpct.truncated_report_pct || 0, mpct.truncated_report_pct > 25 ? "danger" : "good"),
-    makeStat("Staged (Unpromoted)", `${unpromoted} (+${dupCount} dup)`, `${pluginCount} plugin(s) · ${(data.approved_tools || []).length} core modules`),
+    makeStat("Catalog Coverage (Memo)", catPct != null ? `${catPct}%` : "n/a", `${usedCnt ?? "—"}/${fullCnt ?? "—"} (${memo?.timestamp || "no memo"})`, catPct ?? null),
+    makeStat("Falling Knife Share (Memo)", fkPct != null ? `${fkPct}%` : "n/a", `Snapshot: ${memo?.timestamp || "none"}`, fkPct ?? null, "warn"),
+    makeStat("Truncated Reports (Memo)", truncPct != null ? `${truncPct}%` : "n/a", "10-row legacy exports", truncPct ?? null, (truncPct ?? 0) > 25 ? "danger" : "good"),
+    makeStat("Staged (Unpromoted)", `${unpromoted} (+${dupCount} dup)`, `${pluginCount} plugin(s) · ${(data.approved_tools || []).length} core files`),
   ]));
 
   // Staged tools review
@@ -1455,6 +1604,17 @@ async function renderCuriosityView() {
       el("thead", {}, el("tr", {}, ["Plugin", "Status", "Track", "Preset", "Telemetry"].map((h) => el("th", { text: h })))),
       ptb,
     ])));
+    if (data.plugin_telemetry_note) {
+      host.appendChild(el("div", { class: "muted", style: "font-size:11.5px;margin-top:6px;", text: data.plugin_telemetry_note }));
+    }
+  }
+
+  const modStats = data.approved_module_status || [];
+  if (modStats.length) {
+    host.appendChild(el("h3", { style: "margin:20px 0 8px;font-size:14px;", text: `Approved Python Modules (${modStats.filter((m) => m.wired).length}/${modStats.length} Wired)` }));
+    host.appendChild(el("div", { class: "badges-row" }, modStats.map((m) =>
+      el("span", { class: `badge ${m.wired ? "green" : "rose"}`, text: `${m.name}: ${m.wired ? "WIRED" : "UNWIRED"}` })
+    )));
   }
 
   // Research Library
@@ -1531,6 +1691,8 @@ async function renderJournalView() {
     return;
   }
   const rev = data.reviews;
+  const jErr = renderErrorBanner(data.errors, "Journal Data Error");
+  if (jErr) host.appendChild(jErr);
 
   host.appendChild(el("div", { class: "grid-3" }, [
     makeStat("Matching Journal Calls", String((data.entries || []).length), "Filtered from data/journal.db"),
@@ -1541,6 +1703,32 @@ async function renderJournalView() {
       rev?.scored_rows ? `Updated ${String(rev.updated_at).slice(0, 10)}` : "Too early — waits for 30/90/180/365d mileage"
     ),
   ]));
+
+  const sqRows = data.scan_quality || [];
+  if (sqRows.length) {
+    host.appendChild(el("h3", { style: "margin:18px 0 8px;font-size:14px;", text: `Scan Quality Scorecard (${sqRows.length} Recent)` }));
+    const stb = el("tbody");
+    for (const q of sqRows) {
+      const hasIssue = Number(q.ltp_populated_pct) < 100 || Number(q.verifier_flags_count || 0) > 0 || Number(q.discipline_warnings_count || 0) > 0 || Boolean(q.llm_fallback_used);
+      stb.appendChild(el("tr", { class: hasIssue ? "row-warn" : "" }, [
+        el("td", { class: "mono", text: String(q.run_date || "").slice(0, 16).replace("T", " ") }),
+        el("td", { class: "mono", text: q.screener || "" }),
+        el("td", { text: q.regime || "UNKNOWN" }),
+        el("td", { class: "mono", text: `${q.ltp_populated_pct ?? "?"}%` }),
+        el("td", { class: "mono", text: `${q.sector_populated_pct ?? "?"}%` }),
+        el("td", { class: "mono", text: `${q.trigger_rule_pct ?? "?"}%` }),
+        el("td", { class: "mono", text: String(q.verifier_flags_count ?? 0) }),
+        el("td", { class: "mono", text: String(q.critic_downgrades_count ?? 0) }),
+        el("td", { class: "mono", text: String(q.discipline_warnings_count ?? 0) }),
+        el("td", { class: "mono", text: `${q.pages_used ?? "?"}/${q.max_pages ?? "?"}` }),
+        el("td", {}, el("span", { class: `badge ${q.llm_fallback_used ? "rose" : "green"}`, text: q.llm_fallback_used ? "FALLBACK" : "OK" })),
+      ]));
+    }
+    host.appendChild(el("div", { class: "table-wrap" }, el("table", {}, [
+      el("thead", {}, el("tr", {}, ["Date", "Screener", "Regime", "LTP%", "Sector%", "Trig%", "Flags", "Crit Down", "Disc Warn", "Pages", "LLM"].map((h) => el("th", { text: h })))),
+      stb,
+    ])));
+  }
 
   if ((data.open_radar || []).length) {
     host.appendChild(el("h3", { style: "margin:18px 0 8px;font-size:14px;", text: "Open Radar Triggers (Wait-For-Entry)" }));
@@ -1563,7 +1751,7 @@ async function renderJournalView() {
   const tmSel = el("select", { onchange: (e) => { journalFilters.timing = e.target.value; renderJournalView(); } },
     ["all", "READY", "WAIT", "FALLING_KNIFE"].map((v) => el("option", { value: v, text: v === "all" ? "Timing: All" : v, selected: journalFilters.timing === v ? "selected" : null }))
   );
-  const decOpts = ["all", ...new Set([...(data.available_decisions || []), "pending_report_only", "pending", "approved", "declined"])];
+  const decOpts = ["all", ...new Set(data.available_decisions || [])];
   const dcSel = el("select", { onchange: (e) => { journalFilters.decision = e.target.value; renderJournalView(); } },
     decOpts.map((v) => el("option", { value: v, text: v === "all" ? "Decision: All" : v, selected: journalFilters.decision === v ? "selected" : null }))
   );

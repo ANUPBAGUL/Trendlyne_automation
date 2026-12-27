@@ -1,0 +1,101 @@
+"""Offline honesty & telemetry regression tests for the Research Desk dashboard."""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from pathlib import Path
+
+import ui_server
+from tl_tools.core.journal import ResearchJournal
+
+
+def test_lookup_csv_row_prefers_newest_mtime_over_alphabetical(tmp_path: Path, monkeypatch):
+    old_csv = tmp_path / "under_valued_20261224_144858.csv"
+    new_csv = tmp_path / "quality_growth_20261227_215313.csv"
+    old_csv.write_text("NSE Code,ISIN,PE TTM\nJAYBARMARU,INE111A01011,9.9\n", encoding="utf-8")
+    new_csv.write_text("NSE Code,ISIN,PE TTM\nJAYBARMARU,INE111A01011,7.76\n", encoding="utf-8")
+    now = time.time()
+    os.utime(old_csv, (now - 86400, now - 86400))
+    os.utime(new_csv, (now, now))
+
+    monkeypatch.setattr(ui_server.config, "EXPORTS_DIR", tmp_path)
+    row, src, isin = ui_server._lookup_csv_row("JAYBARMARU")
+    assert src == "quality_growth_20261227_215313.csv"
+    assert row is not None and float(row["PE TTM"]) == 7.76
+    assert isin == "INE111A01011"
+
+
+def test_bench_counts_missing_data_status_as_issue(tmp_path: Path, monkeypatch):
+    jdb = tmp_path / "journal.db"
+    j = ResearchJournal(jdb)
+    j.log_entries(
+        "t1",
+        [
+            {
+                "ticker": "ABC",
+                "stock_name": "ABC Ltd",
+                "track": "long_term",
+                "quality_grade": "A",
+                "entry_timing": "WAIT",
+                "conviction_score": 7,
+                "action": "TRACK_WAIT_FOR_ENTRY",
+                "revisit_trigger": "Close above 50 DMA",
+                "trigger_rule": {"kind": "dma_reclaim", "dma": 50, "min_vol_ratio": 1.2},
+            }
+        ],
+    )
+    import bench_tracker
+
+    bt = bench_tracker.BenchTracker(jdb)
+    bt.sync_from_journal()
+    # Explicitly blank data_status to simulate missing/failed Upstox update
+    import sqlite3
+
+    with sqlite3.connect(str(jdb)) as conn:
+        conn.execute("UPDATE tracked_positions SET data_status = '' WHERE ticker = 'ABC'")
+        conn.commit()
+
+    monkeypatch.setattr(ui_server, "JOURNAL_DB", jdb)
+    out = ui_server.api_get_bench(state="", include_archived=False)
+    assert out["issue_count"] == 1
+    assert out["positions"][0]["data_status"] == "UNKNOWN"
+    assert out["positions"][0]["trigger_rule"]["kind"] == "dma_reclaim"
+
+
+def test_curiosity_flags_unwired_module():
+    assert ui_server._is_approved_module_wired("market_pulse") is True
+    assert ui_server._is_approved_module_wired("superstars_feed") is True
+    assert ui_server._is_approved_module_wired("nonexistent_unused_module_xyz") is False
+
+
+def test_backtests_annotates_survivorship_bias(tmp_path: Path, monkeypatch):
+    bt_json = tmp_path / "backtest_results.json"
+    bt_json.write_text(
+        json.dumps(
+            {
+                "updated_at": "2026-12-24T22:19:30",
+                "results": [
+                    {"label": "under_valued_SMALLCAP_600327", "freq": "12M", "periods": 14, "net_cagr_1pct_rt": 43.55},
+                    {"label": "under_valued_ALL_600194", "freq": "12M", "periods": 14, "net_cagr_1pct_rt": 28.14},
+                ],
+                "blockers": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    import backtest_lab
+
+    monkeypatch.setattr(backtest_lab, "DEFAULT_RESULTS_JSON", bt_json)
+    out = ui_server.api_get_backtests()
+    by_lbl = {r["label"]: r for r in out["results"]}
+    assert "bias_warning" in by_lbl["under_valued_SMALLCAP_600327"]
+    assert "bias_warning" not in by_lbl["under_valued_ALL_600194"]
+
+
+def test_app_js_has_no_innerhtml_or_stale_hardcoded_values():
+    js_text = (Path(__file__).resolve().parents[1] / "ui" / "app.js").read_text(encoding="utf-8")
+    assert ".innerHTML" not in js_text
+    assert "?? 1373" not in js_text
+    assert '"pending_report_only", "pending", "approved", "declined"' not in js_text

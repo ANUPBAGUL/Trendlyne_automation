@@ -245,6 +245,13 @@ select:focus, input:focus, textarea:focus { outline: none; border-color: var(--a
   background: rgba(251, 191, 36, 0.1); border: 1px solid rgba(251, 191, 36, 0.32);
   font-size: 12.5px;
 }
+.error-banner {
+  margin-top: 14px; padding: 10px 14px; border-radius: 10px;
+  background: rgba(251, 113, 133, 0.12); border: 1px solid rgba(251, 113, 133, 0.45);
+  color: var(--rose); font-size: 12.5px;
+}
+tr.row-error td { background: rgba(251, 113, 133, 0.08); }
+tr.row-warn td { background: rgba(251, 191, 36, 0.07); }
 
 /* Table */
 .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-elev); }
