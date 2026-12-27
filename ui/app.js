@@ -24,6 +24,7 @@ const VIEW_META = {
   portfolio: ["Portfolio & Auth", "Local real portfolio.json caps, read-only Upstox token verification, and Reports Archive"],
   curiosity: ["Curiosity & Tool Lab", "Weekly Platform Scout audits, tool search, catalog, playbook memory, and staged tools"],
   journal: ["Journal & Edge", "Multi-horizon thesis tracking, scan quality scorecard, Radar triggers, and excess return vs NIFTY 50"],
+  guide: ["Guide & Checklist", "Your daily/weekly routine, live setup checklist, copy-paste backtest twins, and tab cheat-sheet"],
 };
 
 function el(tag, attrs = {}, children = []) {
@@ -170,6 +171,7 @@ function switchView(name) {
   else if (name === "portfolio") renderPortfolioView();
   else if (name === "curiosity") renderCuriosityView();
   else if (name === "journal") renderJournalView();
+  else if (name === "guide") renderGuideView();
 }
 
 function badgeClassForAction(action) {
@@ -1367,6 +1369,93 @@ async function renderBacktestsView() {
       ...blockerEntries.map(([k, msg]) => el("div", { class: "muted", style: "font-size:12px;margin:4px 0;", text: `${k}: ${msg}` })),
     ]));
   }
+
+  // Copy-pasteable verbatim backtestable twin queries + honest pass bar
+  const twinQueries = [
+    {
+      title: "Twin 1 — quality_growth (Liquid, Low-Debt, Quality Gate)",
+      why: "Tests if D/E <= 0.5 + liquidity flips old median (-0.63%) & ex-Top5% (+0.10%) solidly positive.",
+      query: [
+        "Market Capitalization >= 500",
+        "AND Current Price >= 50",
+        "AND Consolidated 30day average end of day volume >= 50000",
+        "AND Trendlyne Durability Score >= 65",
+        "AND Trendlyne Valuation Score >= 45",
+        "AND PE TTM Price to Earnings > 0",
+        "AND PE TTM Price to Earnings <= 35",
+        "AND ROE Annual % >= 15",
+        "AND ROCE Annual % >= 15",
+        "AND Total Debt to Total Equity Annual <= 0.5",
+        "AND Piotroski Score >= 7",
+        "AND Promoter holding pledge percentage % Qtr <= 5",
+        "AND Revenue Growth Annual YoY % > 5",
+        "AND Net Profit Annual YoY Growth % > 5",
+      ].join("\n"),
+    },
+    {
+      title: "Twin 2 — under_valued (No Microcap Fantasy)",
+      why: "Tests how much of All NSE 12M #600194 (28.14% net, 64.89% DD) survives real size/liquidity floors.",
+      query: [
+        "Market Capitalization >= 500",
+        "AND Current Price >= 50",
+        "AND Consolidated 30day average end of day volume >= 50000",
+        "AND Trendlyne Durability Score >= 55",
+        "AND Trendlyne Valuation Score >= 60",
+        "AND PE TTM Price to Earnings > 0",
+        "AND PE TTM Price to Earnings <= 25",
+        "AND Total Debt to Total Equity Annual <= 1",
+        "AND Promoter holding pledge percentage % Qtr <= 10",
+        "AND Net Profit Annual YoY Growth % > 0",
+      ].join("\n"),
+    },
+    {
+      title: "Twin 3 — ocf_compounders_5y (Without Blocked Dividend Yield)",
+      why: "Tests your defensive BULL_PULLBACK / BEAR_DEFENSIVE cash-flow compounder thesis on 13.8Y data.",
+      query: [
+        "Market Capitalization >= 500",
+        "AND Current Price >= 50",
+        "AND Consolidated 30day average end of day volume >= 50000",
+        "AND Trendlyne Durability Score >= 65",
+        "AND Cash from Operating Activity Annual > 0",
+        "AND Cash from Operating Activity Annual 1Yr Ago > 0",
+        "AND Cash from Operating Activity Annual 2Yr Ago > 0",
+        "AND Cash from Operating Activity Annual 3Yr Ago > 0",
+        "AND Cash from Operating Activity Annual 4Yr Ago > 0",
+        "AND Operating Cash Flow 5Yr Growth % >= 10",
+        "AND Total Debt to Total Equity Annual <= 0.75",
+        "AND Promoter holding pledge percentage % Qtr <= 5",
+      ].join("\n"),
+    },
+  ];
+  host.appendChild(el("div", { class: "card stack", style: "margin-top:14px;" }, [
+    el("div", { class: "between" }, [
+      el("h3", { style: "margin:0;font-size:14px;", text: "How to Backtest Properly (Verbatim Backtestable Twins)" }),
+      el("span", { class: "badge sky", text: "All NSE · 12M → 6M → 3M" }),
+    ]),
+    el("div", { class: "muted", style: "font-size:12px;", text: "1) Create Screener in Trendlyne & paste query below. 2) Run Backtest on All NSE (never SMALLCAP — survivorship bias) at 12M, then 6M & 3M. 3) Save CSV to exports/backtest_<name>.csv & click 'Refresh Local CSVs'. Pass bar: Net 1% RT > Nifty500 (~13–14%), Median > +5%, Ex-Top5% > +5%, 12M LTCG holds up vs 3M STCG." }),
+    ...twinQueries.map((tq) => el("div", { class: "card stack", style: "gap:6px;background:var(--bg-soft);" }, [
+      el("div", { class: "between" }, [
+        el("div", {}, [
+          el("div", { style: "font-weight:700;font-size:13px;", text: tq.title }),
+          el("div", { class: "muted", style: "font-size:11.5px;", text: tq.why }),
+        ]),
+        el("button", {
+          class: "ghost-btn",
+          style: "padding:4px 10px;font-size:11.5px;",
+          text: "Copy Query",
+          onclick: async () => {
+            try {
+              await navigator.clipboard.writeText(tq.query);
+              toast(`Copied ${tq.title}`, "ok");
+            } catch {
+              openDrawer(tq.title, tq.query);
+            }
+          },
+        }),
+      ]),
+      el("pre", { style: "margin:0;padding:8px;max-height:110px;overflow:auto;background:var(--bg-elev);border:1px solid var(--border);border-radius:7px;font-family:var(--mono);font-size:11px;white-space:pre-wrap;", text: tq.query }),
+    ])),
+  ]));
 }
 
 // ---------------------------------------------------------------------------
@@ -2453,6 +2542,165 @@ async function renderJournalView() {
   }
   host.appendChild(el("div", { class: "table-wrap" }, el("table", {}, [
     el("thead", {}, el("tr", {}, ["Date", "Ticker", "Track", "Qual/Timing", "Score", "Action", "Decision"].map((h) => el("th", { text: h })))),
+    tb,
+  ])));
+}
+
+// ---------------------------------------------------------------------------
+// 6. GUIDE, ROUTINE & LIVE CHECKLIST VIEW
+// ---------------------------------------------------------------------------
+async function renderGuideView() {
+  const host = document.getElementById("view-guide");
+  clear(host);
+  host.appendChild(el("div", { class: "muted", text: "Checking live setup status..." }));
+
+  let h = null, sc = null, cur = null, jr = null, bt = null;
+  try {
+    [h, sc, cur, jr, bt] = await Promise.all([
+      api("/api/health").catch(() => null),
+      api("/api/scheduler").catch(() => null),
+      api("/api/curiosity").catch(() => null),
+      api("/api/journal").catch(() => null),
+      api("/api/backtests").catch(() => null),
+    ]);
+  } catch {}
+  clear(host);
+
+  const tasksByName = Object.fromEntries(((sc?.tasks) || []).map((t) => [t.TaskName, t]));
+  const unwired = ((cur?.approved_module_status) || []).filter((m) => !m.wired).map((m) => m.name);
+  const jCount = (jr?.entries || []).length;
+  const scoredRows = jr?.reviews?.scored_rows || 0;
+  const btLabels = ((bt?.results) || []).map((r) => String(r.label || "").toLowerCase());
+  const hasLiquidTwins = btLabels.some((l) => l.includes("liquid") || l.includes("twin") || l.includes("ocf"));
+
+  const items = [
+    {
+      done: Boolean(h?.portfolio?.configured),
+      title: "Configure your real Portfolio & Risk Caps (data/portfolio.json)",
+      detail: h?.portfolio?.configured ? h.portfolio.summary : "Enter your real capital, cash %, drawdown %, and holdings so sizing & sector crowding caps use actual rupees.",
+      go: "portfolio",
+      cta: "Open Portfolio & Auth",
+    },
+    {
+      done: h?.upstox?.status === "cached_ok",
+      title: "Keep Upstox V3 Read-Only Token Fresh (expires daily)",
+      detail: `Status: ${h?.upstox?.status || "unknown"}${h?.upstox?.latest_bar_date ? ` · latest bar ${h.upstox.latest_bar_date}` : ""}. Use 'Verify Token Live' or masked updater.`,
+      go: "portfolio",
+      cta: "Check Upstox Auth",
+    },
+    {
+      done: Boolean(tasksByName.TrendlyneBenchTracker?.Exists),
+      title: "Weekday Auto Bench Check (TrendlyneBenchTracker, Mon–Fri 16:00)",
+      detail: tasksByName.TrendlyneBenchTracker?.Exists
+        ? `Registered (${tasksByName.TrendlyneBenchTracker.State}) · auto-skips NSE holidays via --skip-if-unchanged.`
+        : "Not registered. Click Register in Portfolio & Auth.",
+      go: "portfolio",
+      cta: "Manage Scheduler",
+    },
+    {
+      done: Boolean(tasksByName.TrendlynePlatformScout?.Exists),
+      title: "Weekly Platform Scout (TrendlynePlatformScout, Sun 10:00)",
+      detail: tasksByName.TrendlynePlatformScout?.Exists
+        ? `Registered (${tasksByName.TrendlynePlatformScout.State}) · next run ${tasksByName.TrendlynePlatformScout.NextRunTime || "scheduled"}.`
+        : "Not registered. Click Register in Portfolio & Auth.",
+      go: "portfolio",
+      cta: "Manage Scheduler",
+    },
+    {
+      done: hasLiquidTwins,
+      title: "Run the 3 Backtestable Twin Queries on Trendlyne (All NSE · 12M/6M/3M)",
+      detail: hasLiquidTwins
+        ? "Twin backtest CSV(s) detected in Backtest Lab."
+        : "Pending: open Backtest Lab, copy Twins 1–3, run on All NSE (never SMALLCAP), export CSVs, and click Refresh Local CSVs.",
+      go: "backtests",
+      cta: "Open Backtest Lab",
+    },
+    {
+      done: unwired.length === 0,
+      title: "Clean up unused/unwired Python modules in tl_tools/approved/",
+      detail: unwired.length ? `Currently unwired: ${unwired.join(", ")} (safe to delete after closing editor tab).` : "All approved modules are actively wired.",
+      go: "curiosity",
+      cta: "Inspect Modules",
+    },
+    {
+      done: scoredRows > 0,
+      title: "Accumulate 30 / 90 / 180-Day Forward Calls (Real Edge Proof)",
+      detail: `Current journal: ${jCount} call(s) logged · ${scoredRows} matured review(s) vs NIFTY 50. Freeze features for 60 days and measure honestly.`,
+      go: "journal",
+      cta: "Open Journal & Edge",
+    },
+  ];
+
+  const doneCnt = items.filter((x) => x.done).length;
+  host.appendChild(el("div", { class: "grid-3" }, [
+    makeStat("Setup Checklist", `${doneCnt} / ${items.length}`, doneCnt === items.length ? "All items green" : `${items.length - doneCnt} pending item(s)`, Math.round((doneCnt / items.length) * 100), doneCnt === items.length ? "good" : "warn"),
+    makeStat("Holiday Auto-Skip", "ACTIVE", "Checks live NIFTY50 bar; skips unchanged days"),
+    makeStat("5-Regime Playbook", "ACTIVE", "BULL_EXPANSION / PULLBACK / RECOVERY / CHOP / BEAR"),
+  ]));
+
+  host.appendChild(el("h3", { style: "margin:20px 0 8px;font-size:14px;", text: "Live Action Checklist (Auto-Detected From Your System)" }));
+  const cl = el("div", { class: "stack", style: "gap:8px;" });
+  for (const it of items) {
+    cl.appendChild(el("div", { class: "card", style: `border-left:4px solid var(--${it.done ? "green" : "amber"});` }, [
+      el("div", { class: "between" }, [
+        el("div", { style: "flex:1;min-width:220px;" }, [
+          el("div", { class: "row", style: "gap:8px;" }, [
+            el("span", { class: `badge ${it.done ? "green" : "amber"}`, text: it.done ? "DONE" : "TODO" }),
+            el("strong", { text: it.title }),
+          ]),
+          el("div", { class: "muted", style: "font-size:12px;margin-top:4px;", text: it.detail }),
+        ]),
+        el("button", { class: "ghost-btn", style: "padding:5px 10px;font-size:12px;", text: it.cta, onclick: () => switchView(it.go) }),
+      ]),
+    ]));
+  }
+  host.appendChild(cl);
+
+  // Operating Rhythm cards
+  host.appendChild(el("h3", { style: "margin:22px 0 8px;font-size:14px;", text: "Your Operating Rhythm (How to Use This System)" }));
+  host.appendChild(el("div", { class: "grid-2" }, [
+    el("div", { class: "card stack", style: "gap:6px;" }, [
+      el("strong", { text: "Daily (5 min · after 16:00 IST)" }),
+      el("div", { class: "muted", style: "font-size:12.5px;", text: "1. If Upstox expired, refresh token in Portfolio & Auth." }),
+      el("div", { class: "muted", style: "font-size:12.5px;", text: "2. Open Market Today → check sub_regime (e.g. BULL_PULLBACK) & Allowed Screeners." }),
+      el("div", { class: "muted", style: "font-size:12.5px;", text: "3. Run scan from Run Lab (Dry-Run + Report Only). Scheduled CLI uses --skip-if-unchanged to skip NSE holidays automatically." }),
+      el("div", { class: "muted", style: "font-size:12.5px;", text: "4. Review Story Replay (check Quant score, Critic risk, Verifier Guard, Trade Plan). Never rush Approve." }),
+      el("div", { class: "muted", style: "font-size:12.5px;", text: "5. Check Tracking Bench for ENTRY_READY / EXIT_REVIEW / volume-confirmed triggers." }),
+    ]),
+    el("div", { class: "card stack", style: "gap:6px;" }, [
+      el("strong", { text: "Weekly & Monthly" }),
+      el("div", { class: "muted", style: "font-size:12.5px;", text: "Weekly (Sun): Check Curiosity & Tools after Platform Scout runs. Only promote tools that pass AST + pytest + real CSV smoke." }),
+      el("div", { class: "muted", style: "font-size:12.5px;", text: "Weekly: Update real holdings/cash/drawdown in Portfolio & Auth whenever you buy/sell." }),
+      el("div", { class: "muted", style: "font-size:12.5px;", text: "Weekly: Refresh Radar & Audit if reports show STALE (>2d) and you want fresh event-reaction checks." }),
+      el("div", { class: "muted", style: "font-size:12.5px;", text: "Monthly (after 30d+): Click 'Run Multi-Horizon Review' in Journal & Edge to track real excess return vs NIFTY 50." }),
+      el("div", { class: "muted", style: "font-size:12.5px;", text: "Rule: Freeze features for 60 days — measure before tweaking rules." }),
+    ]),
+  ]));
+
+  // Tab cheat sheet
+  const tabDocs = [
+    ["Story Replay", "Review each scan step-by-step, Quant (0t) vs LLM, Verifier Guard, and HITL Approve/Decline."],
+    ["Market Today", "See live regime (5-regime playbook), Trendlyne pulse, macro, sentiment, 9-sector rotation, ASM/GSM & NSE events."],
+    ["Recommended Stocks", "Latest deduplicated actionable picks only (stale SKIP/NO_ACTION downgrades auto-excluded)."],
+    ["Tracking Bench", "Persistent lifecycle tracker (0 LLM tokens). Mark Bought/Sold/Audited/Note/Horizon."],
+    ["Stock Dossier", "Full stock deep dive (latest mtime CSV across NSE & BSE codes, Upstox sparkline, filings, journal)."],
+    ["Radar & Audit", "Zero-token priced-in event check & CSV-vs-financials discrepancy auditor."],
+    ["Backtest Lab", "Forensic 13.8Y backtest filter + copy-pasteable verbatim Twin 1–3 queries (never trust SMALLCAP)."],
+    ["Run Lab", "Launch live SSE scans, Single-Stock Deep Research, and 1-stock read-only sandbox probes."],
+    ["Portfolio & Auth", "Edit real data/portfolio.json, verify/update Upstox token, manage Scheduler, prune cache, browse Reports."],
+    ["Curiosity & Tools", "Search existing tools/catalog, inspect Prompt Memory, stage Builders (never auto-promote), promote vetted tools."],
+    ["Journal & Edge", "View Scan Quality Scorecard, open Radar triggers, full Journal history, and 30/90/180d reviews vs NIFTY."],
+  ];
+  const tb = el("tbody");
+  for (const [name, desc] of tabDocs) {
+    tb.appendChild(el("tr", {}, [
+      el("td", { class: "mono nowrap", style: "font-weight:600;", text: name }),
+      el("td", { text: desc }),
+    ]));
+  }
+  host.appendChild(el("h3", { style: "margin:22px 0 8px;font-size:14px;", text: "Dashboard Feature Cheat-Sheet" }));
+  host.appendChild(el("div", { class: "table-wrap" }, el("table", {}, [
+    el("thead", {}, el("tr", {}, ["Tab", "When & How to Use It"].map((h) => el("th", { text: h })))),
     tb,
   ])));
 }
