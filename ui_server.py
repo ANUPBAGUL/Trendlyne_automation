@@ -1301,15 +1301,22 @@ def api_get_backtests():
             out.append(d)
         return out
 
+    def _clean_blocker(msg: Any) -> str:
+        s = str(msg or "").strip()
+        s = re.sub(r"\.?\s*Click here to\b.*$", "", s, flags=re.I).strip()
+        return s.rstrip(" ,.")
+
     errors: list[str] = []
     results_json = backtest_lab.DEFAULT_RESULTS_JSON
     if results_json.is_file():
         try:
             data = json.loads(results_json.read_text(encoding="utf-8"))
             if isinstance(data, dict) and data.get("results"):
+                clean_blockers = {k: _clean_blocker(v) for k, v in (data.get("blockers") or {}).items()}
                 return _safe_json(
                     {
                         **data,
+                        "blockers": clean_blockers,
                         "results": _annotate_bias(data.get("results") or []),
                         "screeners": sorted(config.SCREENERS.keys()),
                         "freqs": list(backtest_lab.FREQ_VALUES.keys()),
@@ -1321,11 +1328,12 @@ def api_get_backtests():
             errors.append(f"{results_json.name}: {exc}")
             logger.warning("Failed to read backtest results JSON %s: %s", results_json, exc)
     local = backtest_lab.analyze_local(save_outputs=False)
+    clean_blockers = {k: _clean_blocker(v) for k, v in (local.get("blockers") or {}).items()}
     return _safe_json(
         {
             "updated_at": local["updated_at"],
             "results": _annotate_bias(local["results"]),
-            "blockers": local.get("blockers") or {},
+            "blockers": clean_blockers,
             "screeners": sorted(config.SCREENERS.keys()),
             "freqs": list(backtest_lab.FREQ_VALUES.keys()),
             "groups": list(backtest_lab.GROUP_VALUES.keys()),
@@ -1612,10 +1620,33 @@ def api_get_market(ticker: str = Query(default="")):
         if m.get("error"):
             errors.append(f"{lbl}: {m['error']}")
 
+    # Backfill Upstox-derived internals (nifty_trend, broad_indices, sector_rotation) from latest real checkpoint
+    enriched_pulse = dict(pulse) if isinstance(pulse, dict) else {}
+    internals_source = "market_pulse_cache" if enriched_pulse.get("nifty_trend") else ""
+    if not enriched_pulse.get("nifty_trend") or not enriched_pulse.get("sector_rotation"):
+        tids = _list_thread_ids()
+        if tids and config.CHECKPOINTS_DB.is_file():
+            cp_conn = None
+            try:
+                cp_conn, saver = _open_checkpoints()
+                app_ro = graph.build_graph(checkpointer=saver)
+                for tid in tids[:5]:
+                    st_mp = (app_ro.get_state({"configurable": {"thread_id": tid}}).values or {}).get("market_pulse") or {}
+                    if isinstance(st_mp, dict) and (st_mp.get("nifty_trend") or st_mp.get("sector_rotation")):
+                        for fld in ("nifty_trend", "broad_indices", "broad_indices_as_of", "sector_rotation", "india_vix", "india_vix_chg_5d_pct"):
+                            if not enriched_pulse.get(fld) and st_mp.get(fld) is not None:
+                                enriched_pulse[fld] = st_mp[fld]
+                        internals_source = f"checkpoint:{tid}"
+                        break
+            except Exception as exc:
+                logger.warning("Failed reading market internals from latest checkpoint: %s", exc)
+            finally:
+                if cp_conn is not None:
+                    cp_conn.close()
+
     regime = None
-    if isinstance(pulse, dict):
-        # Enrich copy for accurate regime calculation if macro/sentiment are cached separately
-        p_copy = dict(pulse)
+    if enriched_pulse:
+        p_copy = dict(enriched_pulse)
         if macro and not p_copy.get("global_macro"):
             p_copy["global_macro"] = macro
         if mmi and not p_copy.get("tickertape_mmi"):
@@ -1639,16 +1670,25 @@ def api_get_market(ticker: str = Query(default="")):
     asm_count = len((asm or {}).get("by_ticker") or (asm or {}).get("tickers") or {}) if isinstance(asm, dict) else 0
     ue_tickers = (ue or {}).get("by_ticker") or {} if isinstance(ue, dict) else {}
     upcoming_sample = []
+    today_d = datetime.now().date()
     if isinstance(ue_tickers, dict):
-        for tk, evs in list(ue_tickers.items())[:20]:
+        for tk, evs in ue_tickers.items():
             if evs and isinstance(evs, list):
                 ev0 = evs[0]
-                upcoming_sample.append({"ticker": tk, "date": ev0.get("date"), "purpose": ev0.get("purpose"), "days_away": ev0.get("days_away")})
+                dt_str = str(ev0.get("date") or "")[:10]
+                days_away = ev0.get("days_away")
+                if days_away is None and dt_str:
+                    try:
+                        days_away = (datetime.fromisoformat(dt_str).date() - today_d).days
+                    except ValueError:
+                        days_away = None
+                upcoming_sample.append({"ticker": tk, "date": dt_str or ev0.get("date"), "purpose": ev0.get("purpose"), "days_away": days_away})
         upcoming_sample.sort(key=lambda x: int(x.get("days_away") if x.get("days_away") is not None else 999))
 
     return _safe_json({
         "regime": regime,
-        "market_pulse": pulse,
+        "market_pulse": enriched_pulse or pulse,
+        "internals_source": internals_source,
         "global_macro": macro,
         "tickertape_mmi": mmi,
         "cnn_fear_greed": cnn,

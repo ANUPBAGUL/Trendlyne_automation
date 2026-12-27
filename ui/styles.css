@@ -92,7 +92,7 @@ html, body {
 .sidebar-footer { margin-top: auto; display: flex; flex-direction: column; gap: 10px; }
 .disclaimer { font-size: 11px; color: var(--muted); line-height: 1.4; }
 
-.main { padding: 24px 32px 60px; max-width: 1180px; width: 100%; }
+.main { padding: 24px 32px 60px; max-width: 1180px; width: 100%; min-width: 0; }
 .topbar {
   display: flex; justify-content: space-between; align-items: flex-start; gap: 16px;
   margin-bottom: 22px; padding-bottom: 16px; border-bottom: 1px solid var(--border);
@@ -101,7 +101,7 @@ html, body {
 .subtitle { font-size: 13px; color: var(--muted); margin-top: 3px; }
 .topbar-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
-.view { display: none; }
+.view { display: none; min-width: 0; }
 .view.active { display: block; }
 
 /* Controls */
@@ -254,12 +254,13 @@ tr.row-error td { background: rgba(251, 113, 133, 0.08); }
 tr.row-warn td { background: rgba(251, 191, 36, 0.07); }
 
 /* Table */
-.table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-elev); }
+.table-wrap { overflow-x: auto; max-width: 100%; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-elev); }
 table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
 th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: top; }
-th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); background: var(--bg-soft); }
+th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); background: var(--bg-soft); position: sticky; top: 0; z-index: 1; }
 tr:last-child td { border-bottom: none; }
 .mono { font-family: var(--mono); }
+.nowrap { white-space: nowrap; }
 .muted { color: var(--muted); }
 
 /* Drawer */
@@ -304,6 +305,10 @@ tr:last-child td { border-bottom: none; }
 }
 .empty { color: var(--muted); font-size: 13px; padding: 18px; text-align: center; }
 
+@media (max-width: 1120px) {
+  .shell { grid-template-columns: 210px 1fr; }
+  .main { padding: 20px 18px 48px; }
+}
 @media (max-width: 900px) {
   .shell { grid-template-columns: 1fr; }
   .sidebar { position: relative; height: auto; border-right: none; border-bottom: 1px solid var(--border); }

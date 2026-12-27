@@ -801,8 +801,8 @@ async function loadDossier(sym) {
     const tb = el("tbody");
     for (const j of d.journal_history) {
       tb.appendChild(el("tr", {}, [
-        el("td", { class: "mono", text: String(j.run_date || "").slice(0, 10) }),
-        el("td", { class: "mono", text: `${j.conviction_score ?? "?"}/10` }),
+        el("td", { class: "mono nowrap", text: String(j.run_date || "").slice(0, 10) }),
+        el("td", { class: "mono nowrap", text: `${j.conviction_score ?? "?"}/10` }),
         el("td", {}, el("span", { class: `badge ${badgeClassForAction(j.action)}`, text: j.action })),
         el("td", { text: j.thesis || "" }),
         el("td", { class: "muted", text: j.revisit_trigger || "" }),
@@ -1106,10 +1106,10 @@ async function renderBenchView() {
     tb.appendChild(el("tr", { class: rowErr ? "row-error" : "" }, [
       el("td", {}, el("button", { class: "ticker-link", style: "font-size:12.5px;", text: p.ticker, onclick: () => { state.activeTicker = p.ticker; switchView("dossier"); } })),
       el("td", {}, el("span", { class: `badge ${badgeClassForBenchState(p.bench_state)}`, text: p.bench_state })),
-      el("td", { class: "mono", text: `${p.quality_grade || "?"} / ${p.horizon}` }),
+      el("td", { class: "mono nowrap", text: `${p.quality_grade || "?"} / ${p.horizon}` }),
       el("td", {}, [
-        el("div", { class: "mono", text: p.last_ltp != null ? `₹${Number(p.last_ltp).toFixed(1)}` : "—" }),
-        p.last_eod_date ? el("div", { class: "muted", style: "font-size:10.5px;", text: String(p.last_eod_date).slice(0, 10) }) : null,
+        el("div", { class: "mono nowrap", text: p.last_ltp != null ? `₹${Number(p.last_ltp).toFixed(1)}` : "—" }),
+        p.last_eod_date ? el("div", { class: "muted nowrap", style: "font-size:10.5px;", text: String(p.last_eod_date).slice(0, 10) }) : null,
       ]),
       el("td", { class: "mono", text: p.rsi_14 != null ? Number(p.rsi_14).toFixed(1) : "—" }),
       el("td", { class: "mono", text: retCall }),
@@ -1247,13 +1247,15 @@ async function renderBacktestsView() {
 
   const results = (data.results || []).filter((r) => (r.periods || 0) > 0)
     .sort((a, b) => (b.net_cagr_1pct_rt ?? -999) - (a.net_cagr_1pct_rt ?? -999));
-  const best = results[0];
+  const unbiased = results.filter((r) => !r.bias_warning);
+  const biasedCount = results.length - unbiased.length;
+  const best = unbiased[0] || results[0];
 
   const btErr = renderErrorBanner(data.errors, "Backtest Data Error");
   if (btErr) host.appendChild(btErr);
   host.appendChild(el("div", { class: "grid-3" }, [
     makeStat("Backtest CSVs Analyzed", String(results.length), data.updated_at ? `Updated ${String(data.updated_at).slice(0, 16)}` : ""),
-    makeStat("Top Net 1% RT CAGR", best ? `${best.net_cagr_1pct_rt.toFixed(2)}%` : "n/a", best ? `${best.label} (${best.freq})` : ""),
+    makeStat("Top Unbiased Net 1% RT", best ? `${best.net_cagr_1pct_rt.toFixed(2)}%` : "n/a", best ? `${best.label} (${best.freq})${biasedCount ? ` · ${biasedCount} biased excl.` : ""}` : ""),
     makeStat("Blocked Screeners", String(Object.keys(data.blockers || {}).length), "non-backtestable Trendlyne fields"),
   ]));
   if (results.some((r) => r.bias_warning)) {
@@ -1602,6 +1604,131 @@ async function renderCuriosityView() {
     makeStat("Staged (Unpromoted)", `${unpromoted} (+${dupCount} dup)`, `${pluginCount} plugin(s) · ${(data.approved_tools || []).length} core files`),
   ]));
 
+  // Quick-access Tool Search, Catalog Search, Memory & Staging-Only Builders ABOVE the 19-card grid
+  const tsInp = el("input", { type: "search", placeholder: "Search existing tools (e.g. dividend yield low debt)", style: "flex:1;min-width:220px;" });
+  const tsOut = el("div", { class: "muted", style: "font-size:12px;margin-top:8px;", text: "Searches builtin, approved, and staging tools via tool_smith." });
+  const tsBtn = el("button", {
+    class: "ghost-btn",
+    text: "Search Tools",
+    onclick: async () => {
+      try {
+        const res = await api(`/api/tools/search?q=${encodeURIComponent(tsInp.value.trim())}`);
+        clear(tsOut);
+        if (!(res.matches || []).length) {
+          tsOut.textContent = "No matching tools found.";
+        } else {
+          tsOut.appendChild(el("div", { class: "badges-row" }, res.matches.map((m) =>
+            el("span", { class: `badge ${m.status === "approved" ? "green" : "sky"}`, text: `${m.name} (${m.status}, score ${m.score})` })
+          )));
+        }
+      } catch (e) { tsOut.textContent = `Error: ${e.message}`; }
+    },
+  });
+  const catInp = el("input", { type: "search", placeholder: "Search Trendlyne India catalog (e.g. ROE, Piotroski)", style: "flex:1;min-width:220px;" });
+  const catOut = el("div", { class: "muted", style: "font-size:12px;margin-top:8px;", text: "Searches verbatim data/trendlyne_params_india.json." });
+  const catBtn = el("button", {
+    class: "ghost-btn",
+    text: "Search Catalog",
+    onclick: async () => {
+      try {
+        const res = await api(`/api/catalog/search?q=${encodeURIComponent(catInp.value.trim())}`);
+        clear(catOut);
+        if ((res.errors || []).length) { catOut.textContent = res.errors.join("; "); return; }
+        catOut.appendChild(el("div", { class: "muted", style: "margin-bottom:6px;", text: `Showing ${(res.items || []).length} of ${res.total_catalog || 0} catalog params` }));
+        catOut.appendChild(el("button", { class: "ghost-btn", style: "padding:3px 8px;font-size:11px;", text: "Open JSON Results", onclick: () => openDrawer(`Catalog Search: ${res.query}`, res.items) }));
+      } catch (e) { catOut.textContent = `Error: ${e.message}`; }
+    },
+  });
+  host.appendChild(el("div", { class: "grid-2", style: "margin-top:16px;" }, [
+    el("div", { class: "card stack" }, [
+      el("h3", { style: "margin:0;font-size:14px;", text: "Reuse-First Tool Search (tool_smith)" }),
+      el("div", { class: "row" }, [tsInp, tsBtn]),
+      tsOut,
+    ]),
+    el("div", { class: "card stack" }, [
+      el("h3", { style: "margin:0;font-size:14px;", text: "Trendlyne Parameter Catalog" }),
+      el("div", { class: "row" }, [catInp, catBtn]),
+      catOut,
+    ]),
+  ]));
+
+  const btReq = el("input", { type: "text", placeholder: "e.g. Low debt high ROE compounders with Piotroski >= 7", style: "flex:1;min-width:240px;" });
+  const btForce = el("input", { type: "checkbox" });
+  const btBtn = el("button", {
+    class: "btn",
+    text: "Build Staged Tool",
+    onclick: async () => {
+      if (!btReq.value.trim()) return toast("Enter a requirement first", "warn");
+      if (!window.confirm("Draft & verify a new Tier-A tool in tl_tools/staging/? (Never auto-promotes)")) return;
+      btBtn.disabled = true; btBtn.textContent = "Building...";
+      try {
+        const res = await api("/api/builders/tool", { method: "POST", body: JSON.stringify({ requirement: btReq.value.trim(), force_new: btForce.checked, confirm: true }) });
+        toast(res.status === "existing_matches" ? "Existing tool matches found" : `Staged '${res.name}'`, res.status === "staged" ? "ok" : "warn");
+        openDrawer(`Tool Smith: ${res.name || res.status}`, res);
+        if (res.status === "staged") renderCuriosityView();
+      } catch (e) { toast(e.message, "err"); }
+      finally { btBtn.disabled = false; btBtn.textContent = "Build Staged Tool"; }
+    },
+  });
+  const sbName = el("input", { type: "text", placeholder: "snake_case_name", style: "width:160px;" });
+  const sbGoal = el("input", { type: "text", placeholder: "Screener goal (e.g. Quality midcaps with YoY growth)", style: "flex:1;min-width:200px;" });
+  const sbTrack = el("select", {}, ["long_term", "swing"].map((t) => el("option", { value: t, text: t })));
+  const sbBtn = el("button", {
+    class: "btn",
+    text: "Build Screener Spec",
+    onclick: async () => {
+      if (!sbName.value.trim() || !sbGoal.value.trim()) return toast("Enter name and goal", "warn");
+      if (!window.confirm(`Stage custom screener '${sbName.value.trim()}' in tl_tools/staging/?`)) return;
+      sbBtn.disabled = true; sbBtn.textContent = "Building...";
+      try {
+        const res = await api("/api/builders/screener", { method: "POST", body: JSON.stringify({ name: sbName.value.trim(), goal: sbGoal.value.trim(), track: sbTrack.value, confirm: true }) });
+        toast(`Staged screener '${res.name}'`, "ok");
+        openDrawer(`Screener Builder: ${res.name}`, res);
+        renderCuriosityView();
+      } catch (e) { toast(e.message, "err"); }
+      finally { sbBtn.disabled = false; sbBtn.textContent = "Build Screener Spec"; }
+    },
+  });
+  const ppName = el("input", { type: "text", placeholder: "connector_name", style: "width:150px;" });
+  const ppUrl = el("input", { type: "text", placeholder: "https://allowlisted-url...", style: "flex:1;min-width:220px;" });
+  const ppTtl = el("input", { type: "number", step: "0.5", value: "4", style: "width:70px;" });
+  const ppBtn = el("button", {
+    class: "ghost-btn",
+    text: "Profile & Stage Connector",
+    onclick: async () => {
+      if (!ppName.value.trim() || !ppUrl.value.trim()) return toast("Enter name and https:// URL", "warn");
+      if (!window.confirm(`Profile URL and stage Tier-B connector '${ppName.value.trim()}'? (Never auto-promotes)`)) return;
+      ppBtn.disabled = true; ppBtn.textContent = "Profiling...";
+      try {
+        const res = await api("/api/builders/connector", { method: "POST", body: JSON.stringify({ name: ppName.value.trim(), url: ppUrl.value.trim(), ttl_hours: Number(ppTtl.value || 4), confirm: true }) });
+        toast(`Connector result: ${res.status}`, res.status === "handoff_ticket" ? "warn" : "ok");
+        openDrawer(`Page Profiler: ${ppName.value.trim()}`, res);
+        renderCuriosityView();
+      } catch (e) { toast(e.message, "err"); }
+      finally { ppBtn.disabled = false; ppBtn.textContent = "Profile & Stage Connector"; }
+    },
+  });
+  host.appendChild(el("div", { class: "card stack", style: "margin-top:14px;" }, [
+    el("div", { class: "between" }, [
+      el("h3", { style: "margin:0;font-size:14px;", text: "On-Demand Builders (Staging Only · Never Auto-Promotes)" }),
+      el("div", { class: "row" }, [
+        el("button", {
+          class: "ghost-btn",
+          style: "padding:4px 9px;font-size:11.5px;",
+          text: "Prompt Memory",
+          onclick: async () => {
+            try { openDrawer("Prompt Memory & Saved Screener Specs", await api("/api/memory")); }
+            catch (e) { toast(e.message, "err"); }
+          },
+        }),
+        el("span", { class: "badge amber", text: "Writes to tl_tools/staging/" }),
+      ]),
+    ]),
+    el("div", { class: "row" }, [btReq, el("label", { class: "row", style: "font-size:11.5px;gap:4px;" }, [btForce, "Force new"]), btBtn]),
+    el("div", { class: "row" }, [sbName, sbGoal, sbTrack, sbBtn]),
+    el("div", { class: "row" }, [ppName, ppUrl, ppTtl, el("span", { class: "muted", style: "font-size:11px;", text: "hrs TTL" }), ppBtn]),
+  ]));
+
   // Staged tools review
   host.appendChild(el("h3", { style: "margin:18px 0 8px;font-size:14px;", text: "Staged Tools Sandbox (AST + pytest + Human Gate)" }));
   const sg = el("div", { class: "section-grid" });
@@ -1619,7 +1746,7 @@ async function renderCuriosityView() {
       ]),
       el("div", { class: "muted", style: "font-size:12px;", text: st.spec_json?.description || st.menu_line }),
       st.spec_json?.trendlyne_query
-        ? el("pre", { style: "margin:0;padding:8px;background:var(--bg-soft);border-radius:7px;font-family:var(--mono);font-size:11px;white-space:pre-wrap;", text: st.spec_json.trendlyne_query })
+        ? el("pre", { style: "margin:0;padding:8px;max-height:110px;overflow:auto;background:var(--bg-soft);border-radius:7px;font-family:var(--mono);font-size:11px;white-space:pre-wrap;", text: st.spec_json.trendlyne_query })
         : null,
       el("div", { class: "row" }, [
         el("button", { class: "ghost-btn", style: "padding:5px 10px;font-size:12px;", text: "SPEC.md", onclick: () => openDrawer(`${st.name} — SPEC.md`, st.spec_md) }),
@@ -1724,55 +1851,7 @@ async function renderCuriosityView() {
     ])));
   }
 
-  // Tool Smith reuse-first search & Trendlyne catalog search
-  const tsInp = el("input", { type: "search", placeholder: "Search existing tools (e.g. dividend yield low debt)", style: "flex:1;min-width:220px;" });
-  const tsOut = el("div", { class: "muted", style: "font-size:12px;margin-top:8px;", text: "Searches builtin, approved, and staging tools via tool_smith." });
-  const tsBtn = el("button", {
-    class: "ghost-btn",
-    text: "Search Tools",
-    onclick: async () => {
-      try {
-        const res = await api(`/api/tools/search?q=${encodeURIComponent(tsInp.value.trim())}`);
-        clear(tsOut);
-        if (!(res.matches || []).length) {
-          tsOut.textContent = "No matching tools found.";
-        } else {
-          tsOut.appendChild(el("div", { class: "badges-row" }, res.matches.map((m) =>
-            el("span", { class: `badge ${m.status === "approved" ? "green" : "sky"}`, text: `${m.name} (${m.status}, score ${m.score})` })
-          )));
-        }
-      } catch (e) { tsOut.textContent = `Error: ${e.message}`; }
-    },
-  });
-  const catInp = el("input", { type: "search", placeholder: "Search Trendlyne India catalog (e.g. ROE, Piotroski)", style: "flex:1;min-width:220px;" });
-  const catOut = el("div", { class: "muted", style: "font-size:12px;margin-top:8px;", text: "Searches verbatim data/trendlyne_params_india.json." });
-  const catBtn = el("button", {
-    class: "ghost-btn",
-    text: "Search Catalog",
-    onclick: async () => {
-      try {
-        const res = await api(`/api/catalog/search?q=${encodeURIComponent(catInp.value.trim())}`);
-        clear(catOut);
-        if ((res.errors || []).length) { catOut.textContent = res.errors.join("; "); return; }
-        catOut.appendChild(el("div", { class: "muted", style: "margin-bottom:6px;", text: `Showing ${(res.items || []).length} of ${res.total_catalog || 0} catalog params` }));
-        catOut.appendChild(el("button", { class: "ghost-btn", style: "padding:3px 8px;font-size:11px;", text: "Open JSON Results", onclick: () => openDrawer(`Catalog Search: ${res.query}`, res.items) }));
-      } catch (e) { catOut.textContent = `Error: ${e.message}`; }
-    },
-  });
-  host.appendChild(el("div", { class: "grid-2", style: "margin-top:20px;" }, [
-    el("div", { class: "card stack" }, [
-      el("h3", { style: "margin:0;font-size:14px;", text: "Reuse-First Tool Search (tool_smith)" }),
-      el("div", { class: "row" }, [tsInp, tsBtn]),
-      tsOut,
-    ]),
-    el("div", { class: "card stack" }, [
-      el("h3", { style: "margin:0;font-size:14px;", text: "Trendlyne Parameter Catalog" }),
-      el("div", { class: "row" }, [catInp, catBtn]),
-      catOut,
-    ]),
-  ]));
-
-  // Curiosity backlog + Playbook / Examples memory
+  // Curiosity backlog (if present)
   const blItems = Array.isArray(data.backlog) ? data.backlog : (data.backlog?.items || data.backlog?.hypotheses || []);
   if (blItems.length) {
     host.appendChild(el("h3", { style: "margin:20px 0 8px;font-size:14px;", text: `Curiosity Backlog (${blItems.length})` }));
@@ -1780,91 +1859,6 @@ async function renderCuriosityView() {
       el("button", { class: "ghost-btn", text: "Inspect Backlog JSON", onclick: () => openDrawer("Curiosity Backlog (data/curiosity_backlog.json)", data.backlog) }),
     ]));
   }
-  const memWrap = el("div", { class: "card", style: "margin-top:16px;" });
-  memWrap.appendChild(el("div", { class: "between" }, [
-    el("div", { style: "font-weight:700;font-size:14px;", text: "Prompt Memory (Playbook, Golden Examples & Screener Specs)" }),
-    el("button", {
-      class: "ghost-btn",
-      text: "Load Memory Artifacts",
-      onclick: async () => {
-        try {
-          const m = await api("/api/memory");
-          openDrawer("Prompt Memory & Saved Screener Specs", m);
-        } catch (e) { toast(e.message, "err"); }
-      },
-    }),
-  ]));
-  host.appendChild(memWrap);
-
-  // Staging-only Builders (writes to tl_tools/staging/ only; never auto-promotes)
-  const btReq = el("input", { type: "text", placeholder: "e.g. Low debt high ROE compounders with Piotroski >= 7", style: "flex:1;min-width:240px;" });
-  const btForce = el("input", { type: "checkbox" });
-  const btBtn = el("button", {
-    class: "btn",
-    text: "Build Staged Tool",
-    onclick: async () => {
-      if (!btReq.value.trim()) return toast("Enter a requirement first", "warn");
-      if (!window.confirm("Draft & verify a new Tier-A tool in tl_tools/staging/? (Never auto-promotes)")) return;
-      btBtn.disabled = true; btBtn.textContent = "Building...";
-      try {
-        const res = await api("/api/builders/tool", { method: "POST", body: JSON.stringify({ requirement: btReq.value.trim(), force_new: btForce.checked, confirm: true }) });
-        toast(res.status === "existing_matches" ? "Existing tool matches found" : `Staged '${res.name}'`, res.status === "staged" ? "ok" : "warn");
-        openDrawer(`Tool Smith: ${res.name || res.status}`, res);
-        if (res.status === "staged") renderCuriosityView();
-      } catch (e) { toast(e.message, "err"); }
-      finally { btBtn.disabled = false; btBtn.textContent = "Build Staged Tool"; }
-    },
-  });
-
-  const sbName = el("input", { type: "text", placeholder: "snake_case_name", style: "width:160px;" });
-  const sbGoal = el("input", { type: "text", placeholder: "Screener goal (e.g. Quality midcaps with YoY growth)", style: "flex:1;min-width:200px;" });
-  const sbTrack = el("select", {}, ["long_term", "swing"].map((t) => el("option", { value: t, text: t })));
-  const sbBtn = el("button", {
-    class: "btn",
-    text: "Build Screener Spec",
-    onclick: async () => {
-      if (!sbName.value.trim() || !sbGoal.value.trim()) return toast("Enter name and goal", "warn");
-      if (!window.confirm(`Stage custom screener '${sbName.value.trim()}' in tl_tools/staging/?`)) return;
-      sbBtn.disabled = true; sbBtn.textContent = "Building...";
-      try {
-        const res = await api("/api/builders/screener", { method: "POST", body: JSON.stringify({ name: sbName.value.trim(), goal: sbGoal.value.trim(), track: sbTrack.value, confirm: true }) });
-        toast(`Staged screener '${res.name}'`, "ok");
-        openDrawer(`Screener Builder: ${res.name}`, res);
-        renderCuriosityView();
-      } catch (e) { toast(e.message, "err"); }
-      finally { sbBtn.disabled = false; sbBtn.textContent = "Build Screener Spec"; }
-    },
-  });
-
-  const ppName = el("input", { type: "text", placeholder: "connector_name", style: "width:150px;" });
-  const ppUrl = el("input", { type: "text", placeholder: "https://allowlisted-url...", style: "flex:1;min-width:220px;" });
-  const ppTtl = el("input", { type: "number", step: "0.5", value: "4", style: "width:70px;" });
-  const ppBtn = el("button", {
-    class: "ghost-btn",
-    text: "Profile & Stage Connector",
-    onclick: async () => {
-      if (!ppName.value.trim() || !ppUrl.value.trim()) return toast("Enter name and https:// URL", "warn");
-      if (!window.confirm(`Profile URL and stage Tier-B connector '${ppName.value.trim()}'? (Never auto-promotes)`)) return;
-      ppBtn.disabled = true; ppBtn.textContent = "Profiling...";
-      try {
-        const res = await api("/api/builders/connector", { method: "POST", body: JSON.stringify({ name: ppName.value.trim(), url: ppUrl.value.trim(), ttl_hours: Number(ppTtl.value || 4), confirm: true }) });
-        toast(`Connector result: ${res.status}`, res.status === "handoff_ticket" ? "warn" : "ok");
-        openDrawer(`Page Profiler: ${ppName.value.trim()}`, res);
-        renderCuriosityView();
-      } catch (e) { toast(e.message, "err"); }
-      finally { ppBtn.disabled = false; ppBtn.textContent = "Profile & Stage Connector"; }
-    },
-  });
-
-  host.appendChild(el("div", { class: "card stack", style: "margin-top:16px;" }, [
-    el("div", { class: "between" }, [
-      el("h3", { style: "margin:0;font-size:14px;", text: "On-Demand Builders (Staging Only · Never Auto-Promotes)" }),
-      el("span", { class: "badge amber", text: "Writes to tl_tools/staging/" }),
-    ]),
-    el("div", { class: "row" }, [btReq, el("label", { class: "row", style: "font-size:11.5px;gap:4px;" }, [btForce, "Force new"]), btBtn]),
-    el("div", { class: "row" }, [sbName, sbGoal, sbTrack, sbBtn]),
-    el("div", { class: "row" }, [ppName, ppUrl, ppTtl, el("span", { class: "muted", style: "font-size:11px;", text: "hrs TTL" }), ppBtn]),
-  ]));
 }
 
 // ---------------------------------------------------------------------------
@@ -1933,6 +1927,25 @@ async function renderMarketView() {
 
   if ((reg.missing_signals || []).length) {
     host.appendChild(renderErrorBanner([`Missing regime signals: ${reg.missing_signals.join(", ")}`], "Incomplete Regime"));
+  }
+
+  // Trendlyne Pulse summary (Indices, Breadth, FII/DII, 52W Extremes)
+  const idxEntries = Object.entries(mp.indices || {});
+  if (idxEntries.length || mp.breadth || mp.fii_dii_net_cr) {
+    const bits = [];
+    if (idxEntries.length) bits.push(`Indices: ${idxEntries.map(([k, v]) => `${k} ${v}`).join(" · ")}`);
+    if (mp.breadth) bits.push(`NIFTY Breadth: ${mp.breadth.advances ?? "?"}A / ${mp.breadth.declines ?? "?"}D (ratio ${mp.breadth.ratio ?? "?"})`);
+    if (mp.fii_dii_net_cr) bits.push(`FII ${mp.fii_dii_net_cr.fii ?? "?"} Cr · DII ${mp.fii_dii_net_cr.dii ?? "?"} Cr`);
+    if (mp.india_vix != null) bits.push(`India VIX: ${mp.india_vix}`);
+    if ((mp.new_52w_high || []).length) bits.push(`52W High: ${mp.new_52w_high.join(", ")}`);
+    if ((mp.new_52w_low || []).length) bits.push(`52W Low: ${mp.new_52w_low.join(", ")}`);
+    host.appendChild(el("div", { class: "card stack", style: "margin-top:14px;gap:6px;" }, [
+      el("div", { class: "between" }, [
+        el("span", { style: "font-weight:700;font-size:13.5px;", text: `Trendlyne Market Pulse (${mp.captured_at || "?"})` }),
+        data.internals_source ? el("span", { class: "badge", text: `Internals: ${data.internals_source}` }) : null,
+      ]),
+      ...bits.map((b) => el("div", { class: "mono muted", style: "font-size:12px;", text: b })),
+    ]));
   }
 
   // ASM/GSM + Upcoming NSE Events lookup
@@ -2159,34 +2172,7 @@ async function renderPortfolioView() {
     tokStatus,
   ]));
 
-  // Reports archive
-  const rItems = reps.reports || [];
-  host.appendChild(el("h3", { style: "margin:20px 0 8px;font-size:14px;", text: `Saved Reports Archive (${rItems.length} in exports/)` }));
-  const rtb = el("tbody");
-  for (const r of rItems) {
-    rtb.appendChild(el("tr", {}, [
-      el("td", {}, el("button", {
-        class: "ticker-link",
-        style: "font-size:12.5px;",
-        text: r.name,
-        onclick: async () => {
-          try {
-            const doc = await api(`/api/reports/${encodeURIComponent(r.name)}`);
-            openDrawer(doc.name, doc.markdown);
-          } catch (e) { toast(e.message, "err"); }
-        },
-      })),
-      el("td", {}, el("span", { class: "badge", text: r.kind })),
-      el("td", { class: "mono", text: `${r.size_kb} KB` }),
-      el("td", { class: "mono muted", text: r.mtime.replace("T", " ") }),
-    ]));
-  }
-  host.appendChild(el("div", { class: "table-wrap" }, el("table", {}, [
-    el("thead", {}, el("tr", {}, ["Report", "Type", "Size", "Modified"].map((h) => el("th", { text: h })))),
-    rtb,
-  ])));
-
-  // Windows Task Scheduler panel (allowlisted Trendlyne tasks only)
+  // Windows Task Scheduler & Cache Maintenance ABOVE Reports Archive
   const schedBox = el("div", { class: "card stack", style: "margin-top:18px;" }, [
     el("h3", { style: "margin:0;font-size:14px;", text: "Windows Task Scheduler (Allowlisted Tasks)" }),
     el("div", { class: "muted", style: "font-size:12px;", text: "Loading scheduled tasks..." }),
@@ -2210,9 +2196,9 @@ async function renderPortfolioView() {
       stb.appendChild(el("tr", {}, [
         el("td", { class: "mono", style: "font-weight:600;", text: t.TaskName }),
         el("td", {}, el("span", { class: `badge ${t.Exists ? "green" : "amber"}`, text: t.State || "?" })),
-        el("td", { class: "muted", text: t.Schedule || "" }),
-        el("td", { class: "mono muted", text: t.LastRunTime ? t.LastRunTime.replace("T", " ") : "—" }),
-        el("td", { class: "mono muted", text: t.NextRunTime ? t.NextRunTime.replace("T", " ") : "—" }),
+        el("td", { class: "muted nowrap", text: t.Schedule || "" }),
+        el("td", { class: "mono muted nowrap", text: t.LastRunTime ? t.LastRunTime.replace("T", " ") : "—" }),
+        el("td", { class: "mono muted nowrap", text: t.NextRunTime ? t.NextRunTime.replace("T", " ") : "—" }),
         el("td", {}, el("div", { class: "row", style: "gap:4px;" }, [
           el("button", { class: "ok-btn", style: "padding:4px 8px;font-size:11px;", text: t.Exists ? "Re-register" : "Register", onclick: () => act("/api/scheduler/register", "Register") }),
           t.Exists ? el("button", { class: "ghost-btn", style: "padding:4px 8px;font-size:11px;", text: "Run Now", onclick: () => act("/api/scheduler/run_now", "Run Now") }) : null,
@@ -2226,7 +2212,6 @@ async function renderPortfolioView() {
     ])));
   }).catch((e) => { schedBox.appendChild(renderErrorBanner([e.message], "Scheduler Error")); });
 
-  // Cache Maintenance panel (data/cache.db)
   const cacheBox = el("div", { class: "card stack", style: "margin-top:18px;" }, [
     el("h3", { style: "margin:0;font-size:14px;", text: "Cache Maintenance (data/cache.db)" }),
     el("div", { class: "muted", style: "font-size:12px;", text: "Loading cache summary..." }),
@@ -2261,15 +2246,42 @@ async function renderPortfolioView() {
         el("td", { class: "mono", text: String(p.count) }),
         el("td", { class: "mono", text: String(p.expired) }),
         el("td", { class: "mono", text: `${p.kb} KB` }),
-        el("td", { class: "mono muted", text: p.newest_age_h != null ? `${p.newest_age_h}h ago` : "—" }),
+        el("td", { class: "mono muted nowrap", text: p.newest_age_h != null ? `${p.newest_age_h}h ago` : "—" }),
         el("td", {}, el("button", { class: "danger-btn", style: "padding:3px 8px;font-size:11px;", text: "Clear", onclick: () => clearCache("prefix", p.prefix) })),
       ]));
     }
-    cacheBox.appendChild(el("div", { class: "table-wrap" }, el("table", {}, [
+    cacheBox.appendChild(el("div", { class: "table-wrap", style: "max-height:300px;overflow-y:auto;" }, el("table", {}, [
       el("thead", {}, el("tr", {}, ["Prefix", "Keys", "Expired", "Size", "Newest", "Action"].map((h) => el("th", { text: h })))),
       ctb,
     ])));
   }).catch((e) => { cacheBox.appendChild(renderErrorBanner([e.message], "Cache Error")); });
+
+  // Reports archive (scrollable so page stays compact)
+  const rItems = reps.reports || [];
+  host.appendChild(el("h3", { style: "margin:20px 0 8px;font-size:14px;", text: `Saved Reports Archive (${rItems.length} in exports/)` }));
+  const rtb = el("tbody");
+  for (const r of rItems) {
+    rtb.appendChild(el("tr", {}, [
+      el("td", {}, el("button", {
+        class: "ticker-link",
+        style: "font-size:12.5px;",
+        text: r.name,
+        onclick: async () => {
+          try {
+            const doc = await api(`/api/reports/${encodeURIComponent(r.name)}`);
+            openDrawer(doc.name, doc.markdown);
+          } catch (e) { toast(e.message, "err"); }
+        },
+      })),
+      el("td", {}, el("span", { class: "badge", text: r.kind })),
+      el("td", { class: "mono nowrap", text: `${r.size_kb} KB` }),
+      el("td", { class: "mono muted nowrap", text: r.mtime.replace("T", " ") }),
+    ]));
+  }
+  host.appendChild(el("div", { class: "table-wrap", style: "max-height:360px;overflow-y:auto;" }, el("table", {}, [
+    el("thead", {}, el("tr", {}, ["Report", "Type", "Size", "Modified"].map((h) => el("th", { text: h })))),
+    rtb,
+  ])));
 }
 
 // ---------------------------------------------------------------------------
@@ -2397,7 +2409,7 @@ async function renderJournalView() {
   const tb = el("tbody");
   for (const e of data.entries || []) {
     tb.appendChild(el("tr", {}, [
-      el("td", { class: "mono", text: String(e.run_date || "").slice(0, 10) }),
+      el("td", { class: "mono nowrap", text: String(e.run_date || "").slice(0, 10) }),
       el("td", {}, el("button", { class: "ticker-link", style: "font-size:13px;", text: e.ticker, onclick: () => { state.activeTicker = e.ticker; switchView("dossier"); } })),
       el("td", { text: e.track || "" }),
       el("td", { class: "mono", text: `${e.quality_grade || "?"}/${e.entry_timing || "?"}` }),

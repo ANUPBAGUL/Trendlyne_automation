@@ -178,3 +178,30 @@ def test_personal_endpoints_require_confirm_and_cache_clear_works(tmp_path: Path
     assert ui_server.api_cache_summary()["total_entries"] == 1
 
 
+def test_market_computes_days_away_and_backtests_strips_ui_noise(tmp_path: Path, monkeypatch):
+    import backtest_lab
+    from datetime import date, timedelta
+
+    tomorrow = (date.today() + timedelta(days=2)).isoformat()
+    monkeypatch.setattr(
+        ui_server,
+        "_read_cache_entry_with_meta",
+        lambda k: (
+            {"by_ticker": {"IRCTC": [{"date": tomorrow, "purpose": "Dividend"}]}} if k == "nse:upcoming_event_calendar" else None,
+            {"key": k, "present": k == "nse:upcoming_event_calendar", "age_hours": 0.1, "cached_at": ""},
+        ),
+    )
+    m = ui_server.api_get_market(ticker="")
+    assert m["upcoming_sample"][0]["days_away"] == 2
+
+    bt_json = tmp_path / "backtest_results.json"
+    bt_json.write_text(
+        json.dumps({"updated_at": "x", "results": [{"label": "r1", "freq": "12M", "periods": 1}], "blockers": {"m": "Contains X. Click here to see fields which don'"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(backtest_lab, "DEFAULT_RESULTS_JSON", bt_json)
+    out = ui_server.api_get_backtests()
+    assert "Click here" not in out["blockers"]["m"]
+
+
+
