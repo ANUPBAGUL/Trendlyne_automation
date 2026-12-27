@@ -95,7 +95,7 @@ trendlyne_automation_researcher/
 ├── screener_builder.py         # Catalog-validated custom Trendlyne screener & staged tool generator
 ├── tool_promoter.py            # AST security audit + py_compile + pytest + human y/n promoter
 ├── journal_review.py           # 0-token multi-horizon (30/90/180/365d) excess return reviewer vs NIFTY 50
-├── pytest.ini                  # testpaths=tests + --import-mode=importlib (isolates staging/ tests)
+├── pytest.ini                  # testpaths = tests tl_tools/approved + --import-mode=importlib (isolates staging/)
 ├── tests/                      # 65 offline unit & integration tests passing
 │   ├── test_offline.py
 │   ├── test_v2_core.py
@@ -182,4 +182,18 @@ Every browser function attaches to `http://127.0.0.1:9222` (`config.CDP_URL`) vi
 - **New Approved Read-Only Modules (`tl_tools/approved/`)**: `global_macro.py` (Yahoo Finance 6-asset macro backdrop), `asm_gsm_guard.py` (`803` active ASM/GSM surveillance tickers, `24h` cache), `upcoming_events.py` (official NSE `/api/event-calendar` JSON, `59` upcoming tickers, `6h` cache), plus standalone Upstox `india_vix` backfill with TTL-safe `remaining_ttl` in `market_pulse.py`.
 - **Upstox Enrichment (`upstox_data.py`)**: Added `fetch_market_internals` (India VIX, 4 broad cap indices, 9-sector 1M rotation), `avg_tv_cr_20d`, `atr_14_pct`, `swing_low_20d`, `swing_high_20d`, `max_gap_down_20d_pct`, and `BSE_EQ|<ISIN>` compatibility.
 - **New Entry Points**: `setup_system.bat`, `upstox_auth.py`, `single_stock_research.py` (full guard & sizing parity), `bench_tracker.py` (`21/21` NSE+BSE CSV ISIN resolution + `TrendlyneBenchTracker` scheduled task), `backtest_lab.py`.
-- **Pipeline Hardening (`graph.py`)**: IST date/session/results-season header, `all_candidates`/`all_snapshots` cross-pass retention, explicit `HORIZON_PROFILES` precedence guard, trimmed Analyst prompt (snapshotted finalists only), Critic enriched with `surveillance`/`upcoming_events`/`sector_rotation`/`book_context`, and purely deterministic vol/drawdown position sizing (`179 passed` offline `pytest`).
+- **Pipeline Hardening (`graph.py`)**: IST date/session/results-season header, `all_candidates`/`all_snapshots` cross-pass retention, explicit `HORIZON_PROFILES` precedence guard, trimmed Analyst prompt (snapshotted finalists only), Critic enriched with `surveillance`/`upcoming_events`/`sector_rotation`/`book_context`, and purely deterministic vol/drawdown sizing.
+
+## 2026-12-27 Architecture Delta (`08fac51` → `382687f`)
+
+- **Zero-Token Quant Engine (`tl_tools/core/scoring.py`)**: Computes `quant_score`, `quant_coverage_pct`, `quant_action`, and mathematically grounded trade plans (`entry_zone`, `invalidation_price`, `trigger_rule`) strictly from real inputs with whitespace-insensitive Trendlyne aliases.
+- **Portfolio-Aware Sizing (`tl_tools/core/portfolio.py`, `portfolio.example.json`)**: Loads optional gitignored `data/portfolio.json` (never fabricates holdings/cash) and enforces real drawdown brakes, sector caps, deployable cash floor, max positions, and single-stock add-on headroom across `graph.py` and `single_stock_research.py`.
+- **Research-Discipline & Security Hardening**:
+  - `tl_tools/loader.py`: `SIGNATURE_COLUMNS` gating skips approved plugins missing required CSV columns (`status="missing_columns"`).
+  - `tl_tools/core/verifier.py`: Flags unqualified `entry_zone >8%` above LTP and emits `discipline_warnings`.
+  - `tl_tools/core/journal.py`: Added `scan_quality` scorecard table; `get_open_radar_triggers()` now exposes `trigger_rule_json`.
+  - `tl_tools/approved/upstox_data.py`: `check_radar_price_triggers()` prioritizes structured `trigger_rule_json` and hardens Unicode-dash prose fallback.
+  - `tool_promoter.py`: Strict `TIER_A_ALLOWED_IMPORTS` allowlist and `TIER_A_BLOCKED_CALLS`.
+  - `tools.py`: Priority-ordered `_cap_snapshot_dict()` compaction protects `red_flag_filings`, `financials_yoy`, `news_reaction`, and `upstox_tech`.
+  - `tl_tools/core/rules.py`: Split `tape_1d` and `structural_trend` inside `compute_market_regime()`, added `Date Alignment Note`, deduplicated Gift Nifty headline in `market_pulse.py`.
+  - `pytest.ini`: Includes `tl_tools/approved` (`198 passed, 2 warnings` offline `pytest`).

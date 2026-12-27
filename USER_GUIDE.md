@@ -268,7 +268,10 @@ Get-ScheduledTask -TaskName "TrendlynePlatformScout" | Get-ScheduledTaskInfo
 ```powershell
 python -m pytest -q
 ```
-Expected baseline: **`179 passed, 2 warnings`**. Follow [TESTING_STRATEGY.md](TESTING_STRATEGY.md) for any coding changes.
+Expected baseline: **`198 passed, 2 warnings`** (covers `tests/` and `tl_tools/approved/`). Follow [TESTING_STRATEGY.md](TESTING_STRATEGY.md) for any coding changes.
+
+### Optional Real Portfolio Caps (`data/portfolio.json`)
+Copy [portfolio.example.json](portfolio.example.json) to `data/portfolio.json` (gitignored) with your real `total_capital_inr`, `cash_pct`, `current_drawdown_pct`, and `holdings` to activate deterministic drawdown, sector-concentration, cash-floor, max-position, and single-stock add-on caps across both daily scans and **Research This Stock**.
 
 ---
 

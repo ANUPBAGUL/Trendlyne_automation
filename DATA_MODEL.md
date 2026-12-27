@@ -158,3 +158,12 @@ Persisted automatically to `data/checkpoints.db` keyed by `thread_id` (e.g., `sc
 - **`ResearchState` additions (`graph.py`)**: `horizon`, `all_candidates`, `all_snapshots`, `asm_gsm_data`, `upcoming_events_data`, plus `market_pulse` enrichments (`breadth`, `sensex_breadth`, `india_vix_source`, `broad_indices`, `broad_indices_as_of`, `sector_rotation`, `global_macro`, `new_52w_high`, `new_52w_low`).
 - **Evaluation trade-plan fields**: `entry_zone`, `invalidation_price`, `why_now_vs_cash`, plus deterministic-only `size_tier`, `size_tier_cap`, `suggested_weight_pct`, `stop_distance_pct`, `sizing_basis`, and `size_cap_reasons` (`size_tier` removed from LLM output schema).
 - **Cache keys (`data/cache.db`)**: Added `global_macro:latest` (`1h`), `asm_gsm:active_list` (`24h`), `nse:upcoming_event_calendar` (`6h`), and `TTLCache.remaining_ttl(key)`.
+
+## 2026-12-27 Schema Additions (`08fac51` → `382687f`)
+
+- **`scan_quality` (in `data/journal.db`, `tl_tools/core/journal.py`)**: Per-scan telemetry (`thread_id`, `run_date`, `screener`, `regime`, `regime_data_quality`, `missing_signals_count`, `eval_count`, `ltp_populated_pct`, `sector_populated_pct`, `trigger_rule_pct`, `verifier_flags_count`, `critic_downgrades_count`, `discipline_warnings_count`, `pages_used`, `max_pages`, `llm_fallback_used`, `commander_overridden`).
+- **`get_open_radar_triggers()`**: Now returns `trigger_rule_json` alongside `revisit_trigger` for deterministic evaluation.
+- **`market_regime` split (`tl_tools/core/rules.py`)**: Adds derived `tape_1d` (`RISK_ON|NEUTRAL|RISK_OFF|unknown`) and `structural_trend` (`BULLISH|NEUTRAL|BEARISH|unknown`) alongside backwards-compatible `stance` and `score`.
+- **Quant scoring fields on evaluations (`tl_tools/core/scoring.py`)**: `quant_score`, `quant_coverage_pct`, `quant_action`, `quant_components`, `track`.
+- **Local portfolio config (`data/portfolio.json`, template `portfolio.example.json`, gitignored)**: `total_capital_inr`, `cash_pct`, `current_drawdown_pct`, `risk_per_trade_pct`, `max_single_weight_pct`, `max_sector_weight_pct`, `max_positions`, `min_cash_pct`, `holdings[]` (`ticker`, `sector`, `weight_pct`, `avg_price`, `qty`, `value_inr`).
+- **Verification result field**: `discipline_warnings` list (`trigger_missing_volume_filter`, `trigger_already_extended`, `trigger_should_be_price`).

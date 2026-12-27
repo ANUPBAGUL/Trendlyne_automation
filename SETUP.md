@@ -57,7 +57,7 @@ UPSTOX_ACCESS_TOKEN=
 > ```powershell
 > python -m pytest -q
 > ```
-> Expected baseline: **`179 passed, 2 warnings`**.
+> Expected baseline: **`198 passed, 2 warnings`**.
 
 ---
 
@@ -78,7 +78,8 @@ Double-click **`setup_system.bat`** (or run `.\setup_system.bat` in PowerShell).
    - `AI_LongTerm_Core` (`LONG_TERM`)
    - `AI_Swing_Setups` (`SWING`)
    - `AI_Research_Radar` (`TRACK_WAIT_FOR_ENTRY`)
-3. **Check `config.SCREENERS`** in [config.py](config.py):
+3. **Optional — Real Portfolio Caps (`data/portfolio.json`)**: Copy [portfolio.example.json](portfolio.example.json) to `data/portfolio.json` (gitignored) and enter your real `total_capital_inr`, `cash_pct`, `current_drawdown_pct`, and `holdings` so deterministic sizing enforces drawdown, sector, cash-floor, and max-position caps. When absent, sizing runs cleanly without fabricated balances.
+4. **Check `config.SCREENERS`** in [config.py](config.py):
    - 8 of the 9 URLs point to the original author's Trendlyne saved screener IDs (`904152`, `904153`, `904161`, `904154`, `904263–904266`). `under_valued` (`865818`) is a public Trendlyne screener.
    - If any personal screener URL returns empty/access-denied on your account, create your own equivalent screener inside Trendlyne, **set `Page Size: 50`**, include these columns (`NSE Code`, `BSE Code`, `ISIN`, `PE TTM`, `Trendlyne Durability Score`, `Trendlyne Valuation Score`, `ROE Annual %`, `ROCE Annual %`, `Debt/Equity`, `Market Cap`), and paste your URLs into `config.SCREENERS`.
 

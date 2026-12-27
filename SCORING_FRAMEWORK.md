@@ -72,3 +72,19 @@ To minimize LLM tokens and prevent forced bullish picks:
   - Enforces `invalidation_price < LTP` for actionable long setups **before** the hard action gate (downgrading invalid setups to `VERIFY_GAP` + `size_tier = "NONE"`).
 - **Backtest Honesty Rule (`backtest_lab.py`)**:
   - `under_valued` `SMALLCAP 12M #600327` (`43.55%` net / `3.6%` DD) carries proven universe survivorship/lookahead bias; use `All NSE 12M #600194` (`28.14%` net / `64.9%` DD, further discounted to `~15–22%` expectations) as the honest reference hypothesis. Only 30/90/180/365-day forward outcomes validate true edge.
+
+## 2026-12-27 Quant Scoring, Portfolio Caps & Discipline Gates (`08fac51` → `382687f`)
+
+- **Zero-Token Quant Score (`tl_tools/core/scoring.py`)**:
+  - Re-normalizes factor weights strictly over **present** real metrics (`quality`, `valuation`, `growth`, `trend`, `rs`); missing inputs lower `quant_coverage_pct` instead of being fabricated (`0%` → `VERIFY_GAP`).
+  - Matches whitespace- and case-insensitive Trendlyne CSV column aliases (e.g., `'ROE Ann  %'`, `'ROCE Ann  %'`, `'Rev  Growth Ann  YoY %'`, `'PAT YoY Gr  FY%'`) and preserves `0.0`.
+  - Applies objective red-flag and regime penalties and matches `verifier.py` action gates (`FALLING_KNIFE`/`ALREADY_PRICED_IN`/`SELL_THE_NEWS_RISK` → max `TRACK_WAIT_FOR_ENTRY`).
+  - `apply_quant_layer()` repairs missing/contradictory LLM `invalidation_price`, `entry_zone`, and `trigger_rule` deterministically from real OHLCV/DMA/ATR data.
+- **Portfolio-Aware Sizing Caps (`tl_tools/core/portfolio.py`, optional `data/portfolio.json`)**:
+  - Real sector exposure `>= 85%` of `max_sector_weight_pct` triggers `SECTOR_CROWDING`.
+  - Drawdown brakes (`>= 5%` → `HALF` / `0.75x`, `>= 10%` → `STARTER` / `0.5x`), hard blocks (`sector_cap_full`, `cash_floor_reached`, `max_positions_reached`, `already_at_max_weight`), and headroom clamps (`sector_room_pct`, `deployable_cash_pct`, existing single-stock weight). Inactive when `data/portfolio.json` is absent.
+- **Research-Discipline Verifier Checks (`tl_tools/core/verifier.py`)**:
+  - Flags unqualified `entry_zone >8%` above LTP as a contradiction and downgrades actionable picks.
+  - Emits non-fatal `discipline_warnings` (`trigger_missing_volume_filter`, `trigger_already_extended`, `trigger_should_be_price`).
+- **Plugin Consensus Honesty (`tl_tools/loader.py`)**:
+  - Approved screener plugins declare `SIGNATURE_COLUMNS` and are skipped with `status="missing_columns"` when those columns are absent from the exported CSV.

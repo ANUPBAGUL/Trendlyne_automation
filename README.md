@@ -56,16 +56,16 @@ A **₹0**, local-first multi-agent system on **Windows 10/11** that autonomousl
 
 ---
 
-## Current Status (2026-12-25)
+## Current Status (2026-12-27)
 
 **Workspace**: `d:\Projects\trendlyne_automation_researcher` (`origin/master` at `https://github.com/ANUPBAGUL/Trendlyne_automation.git`; all paths resolve from `BASE_DIR`).
 
-- **Implemented & Verified (`179 passed` offline `pytest` + live read-only smokes)**:
+- **Implemented & Verified (`198 passed, 2 warnings` offline `pytest` + live read-only smokes)**:
   - **One-Click Setup & Auth**: `setup_system.bat` (Chrome CDP + Upstox token check + UI launcher) and `upstox_auth.py` (`--check`, masked `--update-token`, `--oauth`).
   - **Local Research Desk Story UI**: `ui_server.py` (FastAPI loopback `127.0.0.1:8765`, `_loopback_origin_guard` `403` cross-origin, zero-secret-leak APIs, SSE streaming, human-gated HITL & tool promotion) + zero-build `.innerHTML`-free SPA (`ui/index.html`, `ui/styles.css`, `ui/app.js`) with Run Lab, Horizon selector (`auto`, `swing_1w`, `positional_1m`, `long_term`), Tracking Bench, Backtest Lab, Radar & Audit, and click-only **Research This Stock** button.
   - **Core Pipeline & On-Demand Single-Stock Engine**: `graph.py` (`SqliteSaver`, `all_candidates`/`all_snapshots`, IST session/results-season header, `RISK_OFF` retry block, explicit horizon precedence guard, trimmed Analyst prompt, Critic with full `surveillance`/`upcoming_events`/`sector_rotation`/`book_context`, pure Python vol/drawdown sizing) + `single_stock_research.py` (full guard & deterministic sizing parity, refreshes bench audit date).
   - **Tracking Bench & Backtest Lab**: `bench_tracker.py` (**`21/21` live Upstox EOD coverage** via CSV ISIN fallback for both `NSE_EQ` and `BSE_EQ|<ISIN>`, **`21/21` Trendlyne sectors populated**, structured `trigger_rule_json`, scheduled task `TrendlyneBenchTracker` Mon–Fri 16:00) + `backtest_lab.py` (forensic CSV metrics: `Net 1% RT`, `Ex-Top5%`, `STCG/LTCG`, cash yrs, regime split).
-  - **Deterministic Core (`tl_tools/core/`)**: `cache.py` (incl. `remaining_ttl`), `rules.py` (`LOW_LIQUIDITY`, `EXTREME_VOLATILITY`, `SECTOR_HEADWIND`, `SECTOR_CROWDING`, `ASM_GSM_SURVEILLANCE`, `BINARY_EVENT_NEAR`, `CYCLICAL_PEAK_RISK`, `QTR_DECEL_WARNING`, `compute_deterministic_position_plan`), `verifier.py` (zero-token grounding, `₹T`/`₹B` unit ban, `invalidation_price >= LTP` gate, hard action caps), `journal.py`, `memory.py`.
+  - **Deterministic Core (`tl_tools/core/`)**: `cache.py` (incl. `remaining_ttl`), `rules.py` (`tape_1d`/`structural_trend` split, `LOW_LIQUIDITY`, `EXTREME_VOLATILITY`, `SECTOR_HEADWIND`, `SECTOR_CROWDING`, `ASM_GSM_SURVEILLANCE`, `BINARY_EVENT_NEAR`, `CYCLICAL_PEAK_RISK`, `QTR_DECEL_WARNING`, `compute_deterministic_position_plan`), `scoring.py` (0-token quant score + template trade-plan repair + whitespace-insensitive Trendlyne aliases), `portfolio.py` (optional local `data/portfolio.json` caps; template `portfolio.example.json`), `verifier.py` (zero-token grounding, `₹T`/`₹B` unit ban, `entry_zone >8%` check, `discipline_warnings`, `invalidation_price >= LTP` gate, hard action caps), `journal.py` (incl. `scan_quality` scorecard & `trigger_rule_json` radar queries), `memory.py`.
   - **Approved Read-Only Data Modules (`tl_tools/approved/`)**:
     - `market_pulse.py` — live NIFTY50/SENSEX A/D breadth, GIFT NIFTY, FII/DII, 52W extremes + standalone Upstox `india_vix` backfill (`30m` TTL).
     - `upstox_data.py` — read-only V3 daily candles, DMA/RSI/MACD/RS, India VIX, 4 broad indices, 9-sector 1M rotation, **`avg_tv_cr_20d`, `atr_14_pct`, 20d swing/gap-down** (`6h` TTL).
@@ -74,7 +74,7 @@ A **₹0**, local-first multi-agent system on **Windows 10/11** that autonomousl
     - `asm_gsm_guard.py` — Trendlyne active ASM/GSM surveillance list (**`803`** tickers, `24h` TTL).
     - `upcoming_events.py` — official NSE `/api/event-calendar` JSON (**`59`** upcoming tickers, `0` Trendlyne pages, `6h` TTL, `BINARY_EVENT_NEAR`).
     - `nse_announcements.py`, `market_events.py`, `stock_section.py` (7 finalist sections), `superstars_feed.py`.
-  - **Approved Screener Plugins (`tl_tools/approved/`)**: `ocf_compounders_5y`, `rel_sector_compounders`, `self_pe_reset_compounders` (auto-run by `tl_tools/loader.py`).
+  - **Approved Screener Plugins (`tl_tools/approved/`)**: `ocf_compounders_5y`, `rel_sector_compounders`, `self_pe_reset_compounders` (auto-run by `tl_tools/loader.py` only when their `SIGNATURE_COLUMNS` exist; included in `pytest.ini` `testpaths`).
   - **Offline Meta / Curiosity**: `platform_scout.py` (`TrendlynePlatformScout` Sundays 10:00 AM), `screener_builder.py`, `tool_smith.py`, `page_profiler.py`, `tool_promoter.py`.
 - **Honest Remaining Limits (Not Code Bugs)**:
   1. **30 / 90 / 180-day forward proof**: `data/journal.db` spans only `2` days (`2026-12-23` -> `2026-12-24`) — forward live tracking validates real edge; backtests only filter hypotheses.

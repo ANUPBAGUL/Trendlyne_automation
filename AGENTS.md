@@ -167,7 +167,14 @@ Runs in pure Python immediately after `Analyst / Critic` (**0 tokens** on clean 
   - Snapshot `SECTOR :` / `INDUSTRY :` DOM fallback in `tools.py` powers `SECTOR_HEADWIND` and `SECTOR_CROWDING`.
   - Additional red flags: `LOW_LIQUIDITY`, `EXTREME_VOLATILITY`, `SECTOR_HEADWIND`, `SECTOR_CROWDING`, `ASM_GSM_SURVEILLANCE`, `BINARY_EVENT_NEAR`, `CYCLICAL_PEAK_RISK`, `QTR_DECEL_WARNING`.
   - `verifier.py` also bans non-Cr currency units (`₹T`/`₹B`) and enforces `invalidation_price < LTP` before the hard action gate.
-  - **Current baseline**: **`179 passed, 2 warnings`** (offline `pytest`).
+  - **2026-12-27 updates (`08fac51` → `382687f`)**:
+    - `tl_tools/core/scoring.py`: Zero-token deterministic `compute_quant_score()` (re-normalizes present metrics, whitespace-insensitive Trendlyne CSV aliases including `'ROE Ann  %'`, `'ROCE Ann  %'`, `'Rev  Growth Ann  YoY %'`, `'PAT YoY Gr  FY%'`, preserves `0.0`), `compute_trade_plan()`, and `apply_quant_layer()` (repairs invalid/unqualified LLM `entry_zone`, `invalidation_price`, and `trigger_rule`).
+    - `tl_tools/loader.py` + `tl_tools/approved/*/tool.py`: `SIGNATURE_COLUMNS` gating skips plugins whose required columns are absent (`status="missing_columns"`), eliminating fake `3/3` consensus.
+    - `tl_tools/core/portfolio.py` + `portfolio.example.json`: Optional local gitignored `data/portfolio.json` wired into `book_context`, `check_red_flags()` (real sector crowding `>= 85%` of cap), and `compute_deterministic_position_plan()` (drawdown brakes, sector room, cash floor, max positions, single-stock add-on room). Never fabricates holdings/cash when unconfigured.
+    - `tl_tools/core/journal.py` + `graph.py` + `tl_tools/core/verifier.py`: Added `scan_quality` scorecard table, `entry_zone` `>8%` unqualified contradiction check + `discipline_warnings`, `BSE_EQ|<ISIN>` CSV lookup, `tape_1d` + `structural_trend` regime split, `Date Alignment Note`, Gift Nifty headline dedupe, `TIER_A_ALLOWED_IMPORTS` strict allowlist in `tool_promoter.py`, and snapshot priority compaction in `tools.py`.
+    - `tl_tools/approved/upstox_data.py`: `check_radar_price_triggers()` now evaluates structured `trigger_rule_json` first and normalizes Unicode dashes (`[\u2010-\u2015\u2212]`) + `ma`/`day ma`/`dma` guards in legacy prose fallback.
+    - `pytest.ini`: `testpaths = tests tl_tools/approved` (all 3 approved plugin tests updated and passing).
+  - **Current baseline**: **`198 passed, 2 warnings`** (offline `pytest`).
 
 ---
 
