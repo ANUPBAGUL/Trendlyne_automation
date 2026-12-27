@@ -1618,7 +1618,7 @@ class MarketRefreshRequest(BaseModel):
 def api_get_market(ticker: str = Query(default="")):
     """Read-only snapshot of all cached market-context modules (0 network/CDP calls on load)."""
     from tl_tools.approved import asm_gsm_guard, upcoming_events
-    from tl_tools.core.rules import compute_market_regime
+    from tl_tools.core.rules import compute_market_regime, get_regime_playbook
 
     pulse, mp_meta = _read_cache_entry_with_meta("market_pulse:latest")
     macro, mc_meta = _read_cache_entry_with_meta("global_macro:latest")
@@ -1663,6 +1663,7 @@ def api_get_market(ticker: str = Query(default="")):
                     cp_conn.close()
 
     regime = None
+    regime_playbook = None
     if enriched_pulse:
         p_copy = dict(enriched_pulse)
         if macro and not p_copy.get("global_macro"):
@@ -1673,6 +1674,7 @@ def api_get_market(ticker: str = Query(default="")):
             p_copy["cnn_fear_greed"] = cnn
         try:
             regime = compute_market_regime(p_copy)
+            regime_playbook = get_regime_playbook(regime, available_screeners=list(config.SCREENERS.keys()))
         except Exception as exc:
             errors.append(f"regime: {exc}")
 
@@ -1705,6 +1707,7 @@ def api_get_market(ticker: str = Query(default="")):
 
     return _safe_json({
         "regime": regime,
+        "regime_playbook": regime_playbook,
         "market_pulse": enriched_pulse or pulse,
         "internals_source": internals_source,
         "global_macro": macro,

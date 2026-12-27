@@ -127,6 +127,7 @@ def compute_market_regime(pulse: dict[str, Any] | None) -> dict[str, Any]:
             "score": 0.0,
             "tape_1d": "unknown",
             "structural_trend": "unknown",
+            "sub_regime": "UNKNOWN",
             "reasons": ["Market pulse unavailable; defaulting to cautious NEUTRAL stance."],
             "data_quality": "missing",
         }
@@ -243,6 +244,7 @@ def compute_market_regime(pulse: dict[str, Any] | None) -> dict[str, Any]:
             "score": 0.0,
             "tape_1d": "unknown",
             "structural_trend": "unknown",
+            "sub_regime": "UNKNOWN",
             "reasons": ["No usable numeric regime signals in market pulse."],
             "data_quality": "empty",
             "missing_signals": ["index", "breadth", "india_vix", "fii_dii", "nifty_trend", "tickertape_mmi"],
@@ -301,6 +303,26 @@ def compute_market_regime(pulse: dict[str, Any] | None) -> dict[str, Any]:
     else:
         stance = "NEUTRAL"
 
+    # Explicit 5-regime playbook classification (backwards-compatible alongside stance)
+    if tape_1d == "unknown" and structural_trend == "unknown":
+        sub_regime = "UNKNOWN"
+    elif structural_trend == "BEARISH":
+        sub_regime = "BEAR_DEFENSIVE"
+    elif structural_trend == "BULLISH" and tape_1d == "RISK_ON" and (vix is None or vix < 18.0):
+        sub_regime = "BULL_EXPANSION"
+    elif structural_trend == "BULLISH" and tape_1d == "RISK_OFF":
+        sub_regime = "BULL_PULLBACK"
+    elif (
+        ((vs_200 is not None and vs_200 < 0) or structural_trend == "NEUTRAL")
+        and (
+            (vs_50 is not None and vs_50 > 0 and tape_1d == "RISK_ON")
+            or (mmi_val is not None and mmi_val <= 30.0 and ratio is not None and ratio >= 1.3)
+        )
+    ):
+        sub_regime = "EARLY_RECOVERY"
+    else:
+        sub_regime = "SIDEWAYS_CHOP"
+
     core_missing = [s for s in ("index", "breadth", "india_vix", "fii_dii") if s in missing_signals]
     quality = "complete" if not core_missing else ("partial" if signals >= 3 else "minimal")
     return {
@@ -308,9 +330,116 @@ def compute_market_regime(pulse: dict[str, Any] | None) -> dict[str, Any]:
         "score": round(score, 2),
         "tape_1d": tape_1d,
         "structural_trend": structural_trend,
+        "sub_regime": sub_regime,
         "reasons": reasons,
         "data_quality": quality,
         "missing_signals": missing_signals,
+    }
+
+
+REGIME_PLAYBOOKS: dict[str, dict[str, Any]] = {
+    "BULL_EXPANSION": {
+        "posture": "Trend & momentum expansion; allow disciplined breakouts.",
+        "allowed_screeners": ["rel_momentum_leaders", "momentum_breakout", "smart_money", "quality_growth"],
+        "preferred_screener": "rel_momentum_leaders",
+        "rank_preset": "swing",
+        "block_breakouts": False,
+        "notes": "Favor RS leaders with volume expansion; avoid chasing RSI > 75.",
+    },
+    "BULL_PULLBACK": {
+        "posture": "Dip inside structural uptrend; accumulate quality, block chasing breakouts.",
+        "allowed_screeners": ["quality_growth", "self_pe_reset_compounders", "rel_sector_compounders", "ocf_compounders_5y", "under_valued"],
+        "preferred_screener": "quality_growth",
+        "rank_preset": "quality",
+        "block_breakouts": True,
+        "notes": "Prefer durable compounders pulling back near support; require volume reclaim before entry.",
+    },
+    "EARLY_RECOVERY": {
+        "posture": "Early trend turn; favor institutional accumulation & sector leaders.",
+        "allowed_screeners": ["smart_money", "rel_sector_compounders", "quality_growth", "under_valued"],
+        "preferred_screener": "smart_money",
+        "rank_preset": "long_term",
+        "block_breakouts": True,
+        "notes": "Verify follow-through volume; allow selective swing breakouts only on explicit swing_1w horizon.",
+    },
+    "BEAR_DEFENSIVE": {
+        "posture": "Capital preservation; cash-flow/BFSI quality only, high NO_ACTION bar.",
+        "allowed_screeners": ["ocf_compounders_5y", "backup_value", "quality_growth", "self_pe_reset_compounders"],
+        "preferred_screener": "ocf_compounders_5y",
+        "rank_preset": "value",
+        "block_breakouts": True,
+        "notes": "Hard-block breakouts and swing_1w chasing; prefer NO_ACTION over catching falling knives.",
+    },
+    "SIDEWAYS_CHOP": {
+        "posture": "Range-bound/mixed tape; focus on valuation resets & cash-flow durability.",
+        "allowed_screeners": ["under_valued", "self_pe_reset_compounders", "rel_sector_compounders", "ocf_compounders_5y", "smart_money", "quality_growth", "backup_value"],
+        "preferred_screener": "self_pe_reset_compounders",
+        "rank_preset": "value",
+        "block_breakouts": True,
+        "notes": "Buy strict margin of safety only; avoid breakout whipsaws.",
+    },
+    "UNKNOWN": {
+        "posture": "Regime signals unavailable; default to conservative quality only.",
+        "allowed_screeners": ["quality_growth", "ocf_compounders_5y"],
+        "preferred_screener": "quality_growth",
+        "rank_preset": "quality",
+        "block_breakouts": True,
+        "notes": "Missing regime signals — block aggressive breakouts until data is restored.",
+    },
+}
+
+
+def get_regime_playbook(
+    regime: dict[str, Any] | None,
+    *,
+    horizon: str = "auto",
+    available_screeners: list[str] | None = None,
+) -> dict[str, Any]:
+    """Return the deterministic Strategy Playbook for a classified market regime."""
+    r = regime or {}
+    sub = str(r.get("sub_regime") or "").strip().upper()
+    if sub not in REGIME_PLAYBOOKS:
+        stance = str(r.get("stance") or "").strip().upper()
+        if stance == "RISK_ON":
+            sub = "BULL_EXPANSION"
+        elif stance == "RISK_OFF":
+            sub = "BULL_PULLBACK" if str(r.get("structural_trend") or "").upper() == "BULLISH" else "BEAR_DEFENSIVE"
+        elif stance == "NEUTRAL":
+            sub = "SIDEWAYS_CHOP"
+        else:
+            sub = "UNKNOWN"
+
+    base = REGIME_PLAYBOOKS[sub]
+    allowed = list(base["allowed_screeners"])
+    block_bo = bool(base["block_breakouts"])
+
+    # Allow selective swing breakouts on EARLY_RECOVERY only when explicitly requested
+    if sub == "EARLY_RECOVERY" and horizon == "swing_1w":
+        for k in ("rel_momentum_leaders", "momentum_breakout"):
+            if k not in allowed:
+                allowed.append(k)
+        block_bo = False
+
+    if available_screeners:
+        avail_set = set(available_screeners)
+        filtered = [k for k in allowed if k in avail_set]
+        if filtered:
+            allowed = filtered
+        else:
+            allowed = list(available_screeners)
+
+    pref = base["preferred_screener"]
+    if pref not in allowed:
+        pref = allowed[0] if allowed else "quality_growth"
+
+    return {
+        "sub_regime": sub,
+        "posture": base["posture"],
+        "allowed_screeners": allowed,
+        "preferred_screener": pref,
+        "rank_preset": base["rank_preset"],
+        "block_breakouts": block_bo,
+        "notes": base["notes"],
     }
 
 
@@ -363,6 +492,8 @@ def format_market_context_brief(
     miss = r.get("missing_signals") or []
     miss_txt = f" | missing={','.join(miss)}" if miss else ""
     sub_bits: list[str] = []
+    if r.get("sub_regime"):
+        sub_bits.append(f"sub_regime={r['sub_regime']}")
     if r.get("tape_1d") and r.get("tape_1d") != "unknown":
         sub_bits.append(f"tape_1d={r['tape_1d']}")
     if r.get("structural_trend") and r.get("structural_trend") != "unknown":

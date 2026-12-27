@@ -277,6 +277,7 @@ function renderStoryContent() {
   const reg = s.market_regime || {};
   const stance = reg.stance || "UNKNOWN";
   const regSub = [
+    reg.sub_regime ? `${reg.sub_regime}` : null,
     `Score: ${reg.score ?? "?"}`,
     reg.tape_1d ? `1D: ${reg.tape_1d}` : null,
     reg.structural_trend ? `Trend: ${reg.structural_trend}` : null,
@@ -1919,11 +1920,26 @@ async function renderMarketView() {
   const cm = data.cache_meta || {};
 
   host.appendChild(el("div", { class: "grid-4" }, [
-    makeStat("Regime", reg.stance || "UNKNOWN", `1D: ${reg.tape_1d || "?"} · Trend: ${reg.structural_trend || "?"}`),
+    makeStat("Regime", reg.sub_regime || reg.stance || "UNKNOWN", `${reg.stance || "?"} · 1D: ${reg.tape_1d || "?"} · Trend: ${reg.structural_trend || "?"}`),
     makeStat("Global Macro", gm.backdrop?.stance || "—", cm.global_macro?.age_hours != null ? `Cached ${cm.global_macro.age_hours}h ago` : "Not cached"),
     makeStat("India MMI / US F&G", mmi.value != null ? `${Number(mmi.value).toFixed(1)} / ${cnn.score != null ? Number(cnn.score).toFixed(1) : "—"}` : "—", `${mmi.zone || "?"} / ${cnn.rating || "?"}`),
     makeStat("Guards Cached", `${data.asm_gsm_count || 0} ASM · ${data.upcoming_events_count || 0} NSE`, `Insights ${data.insights_count || 0} · Results ${data.rapid_results_count || 0}`),
   ]));
+
+  const rpb = data.regime_playbook;
+  if (rpb && (rpb.allowed_screeners || []).length) {
+    host.appendChild(el("div", { class: "card stack", style: "margin-top:14px;gap:8px;" }, [
+      el("div", { class: "between" }, [
+        el("span", { style: "font-weight:700;font-size:13.5px;", text: `Strategy Playbook: ${rpb.sub_regime}` }),
+        el("span", { class: `badge ${rpb.block_breakouts ? "amber" : "green"}`, text: rpb.block_breakouts ? "Breakouts BLOCKED" : "Breakouts ALLOWED" }),
+      ]),
+      el("div", { class: "muted", style: "font-size:12.5px;", text: rpb.posture || "" }),
+      el("div", { class: "badges-row", style: "margin-top:0;" }, [
+        el("span", { class: "muted", style: "font-size:11.5px;align-self:center;", text: "Allowed Screeners:" }),
+        ...rpb.allowed_screeners.map((k) => el("span", { class: `badge ${k === rpb.preferred_screener ? "sky" : ""}`, text: k === rpb.preferred_screener ? `${k} (preferred)` : k })),
+      ]),
+    ]));
+  }
 
   if ((reg.missing_signals || []).length) {
     host.appendChild(renderErrorBanner([`Missing regime signals: ${reg.missing_signals.join(", ")}`], "Incomplete Regime"));

@@ -1227,11 +1227,19 @@ def build_graph(
             except Exception:
                 bench_brief = ""
         bench_txt = f"\nCurrent Book / Bench: {bench_brief}" if bench_brief else ""
+        from tl_tools.core.rules import get_regime_playbook
+
+        pb = get_regime_playbook(regime, horizon=hz_key, available_screeners=available)
+        pb_txt = (
+            f"\nRegime Playbook ({pb['sub_regime']}): {pb['posture']}\n"
+            f"Allowed screeners for this regime: {', '.join(pb['allowed_screeners'])}\n"
+            f"Breakouts blocked: {pb['block_breakouts']} | Note: {pb['notes']}"
+        )
         human_msg = HumanMessage(
             content=(
                 f"Goal: {state['user_goal']}\n"
                 f"Investment Horizon: {hz_key} ({hz_profile.get('label', hz_key)})\n"
-                f"Market Context:\n{market_brief}{bench_txt}\n"
+                f"Market Context:\n{market_brief}{pb_txt}{bench_txt}\n"
                 f"Playbook Rules:\n{rules_txt}{radar_txt}{rot_txt}\n"
                 f"Default filters: {json.dumps(base_filters)}\n"
                 f"Page budget remaining: {int(state.get('max_page_loads', 18)) - int(state.get('page_loads_used', 0))}"
@@ -1284,6 +1292,11 @@ def build_graph(
                     chosen = swing_cands[0]
                     screener_overridden = True
                     guard_note += f" [swing guardrail overrode '{orig}' -> '{chosen}']"
+            elif not screener_overridden and pb.get("allowed_screeners") and chosen not in pb["allowed_screeners"]:
+                orig = chosen
+                chosen = pb["preferred_screener"] if pb["preferred_screener"] in available else default_screener
+                screener_overridden = True
+                guard_note += f" [regime_matrix ({pb['sub_regime']}) guardrail overrode '{orig}' -> '{chosen}']"
             if hz_key != "auto":
                 # Preserve user's explicitly selected horizon filter baseline
                 merged = dict(base_filters)
