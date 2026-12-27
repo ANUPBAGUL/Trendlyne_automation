@@ -539,8 +539,9 @@ def _eval_structured_radar_rule(rule: dict[str, Any], tech: dict[str, Any]) -> l
     if kind == "macd_positive":
         macd = tech.get("macd")
         sig = tech.get("macd_signal")
-        if macd is not None and (float(macd) > 0.0 or (sig is not None and float(macd) > float(sig))):
-            return [f"MACD positive ({float(macd):.2f})"]
+        if macd is not None and (float(macd) > 0.0 or (sig is not None and float(macd) > float(sig))) and vol_ok:
+            suffix = f" (vol {float(vol_r):.2f}x)" if min_vr is not None and vol_r is not None else ""
+            return [f"MACD positive ({float(macd):.2f}){suffix}"]
         return []
     if kind == "vol_ratio_above":
         val = rule.get("value")

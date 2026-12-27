@@ -305,9 +305,10 @@ def evaluate_trigger_rule(
     if kind == "macd_positive":
         macd = tech.get("macd")
         sig = tech.get("macd_signal")
-        if macd is not None and (float(macd) > 0.0 or (sig is not None and float(macd) > float(sig))):
-            return {"status": "fired", "fired": True, "detail": f"MACD turned positive ({float(macd):.2f})"}
-        return {"status": "pending", "fired": False, "detail": "Waiting MACD > 0 or above signal"}
+        if macd is not None and (float(macd) > 0.0 or (sig is not None and float(macd) > float(sig))) and vol_ok:
+            suffix = f" (vol {float(vol_r):.2f}x)" if min_vr is not None and vol_r is not None else ""
+            return {"status": "fired", "fired": True, "detail": f"MACD turned positive ({float(macd):.2f}){suffix}"}
+        return {"status": "pending", "fired": False, "detail": "Waiting MACD > 0 or above signal" + (f" with vol >= {min_vr}x" if min_vr is not None else "")}
     if kind == "vol_ratio_above":
         val = rule.get("value")
         if val is not None and vol_r is not None and float(vol_r) >= float(val):

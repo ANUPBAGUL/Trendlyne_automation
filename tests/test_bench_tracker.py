@@ -212,6 +212,8 @@ def test_structured_trigger_rules_evaluated_on_upstox_technicals():
     assert bench_tracker.evaluate_trigger_rule({"kind": "dma_reclaim", "dma": 50, "min_vol_ratio": 1.0}, tech)["fired"] is True
     assert bench_tracker.evaluate_trigger_rule({"kind": "rsi_above", "value": 55}, tech)["fired"] is True
     assert bench_tracker.evaluate_trigger_rule({"kind": "macd_positive"}, tech)["fired"] is True
+    assert bench_tracker.evaluate_trigger_rule({"kind": "macd_positive", "min_vol_ratio": 1.0}, tech)["fired"] is True
+    assert bench_tracker.evaluate_trigger_rule({"kind": "macd_positive", "min_vol_ratio": 2.0}, tech)["fired"] is False
     assert bench_tracker.evaluate_trigger_rule({"kind": "rs_1m_positive"}, tech)["fired"] is True
     man = bench_tracker.evaluate_trigger_rule({"kind": "manual_fundamental", "note": "PE < 20"}, tech)
     assert man["status"] == "manual" and man["fired"] is False
