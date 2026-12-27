@@ -56,13 +56,31 @@ def test_swing_1w_relaxes_pe_but_keeps_defensive_guardrail():
     md = graph.format_markdown_report(out)
     assert "**Timeline / Horizon**: `swing_1w`" in md
 
-    # Euphoria (MMI >= 75) still blocks breakout even if swing_1w requested!
+    # Euphoria (MMI >= 75) in BULL_EXPANSION no longer locks out swing breakouts; it sizes down via 0.75x multiplier
     app_euph = graph.build_graph(
         screener_fn=lambda _u, _flt, **_kw: [],
         snapshot_fn=lambda t: {"ticker": t, "url": f"https://trendlyne.com/equity/1/{t}/x/"},
-        market_pulse_fn=lambda: {"status": "ok", "indices": {"NIFTY50": "+0.8%"}, "tickertape_mmi": {"value": 82.0}},
+        market_pulse_fn=lambda: {
+            "status": "ok",
+            "indices": {"NIFTY50": "+0.9%"},
+            "breadth": {"advances": 38, "declines": 12, "ratio": 3.1},
+            "nifty_trend": {"pct_vs_dma50": 3.0, "pct_vs_dma200": 6.5},
+            "tickertape_mmi": {"value": 82.0},
+        },
         commander_chain=BreakoutCmd(),
         analyst_chain=DummyAnalyst(),
     )
     out_euph = app_euph.invoke({"user_goal": "1 week setup", "horizon": "swing_1w", "attempt": 1})
-    assert not config.SCREENER_PROFILES[out_euph["selected_screener"]].get("breakout_risk")
+    assert out_euph["selected_screener"] == "rel_momentum_leaders"
+    assert out_euph["market_regime"]["mmi_value"] == 82.0
+
+    # US CNN Fear & Greed < 25 or RISK_OFF still blocks breakouts
+    app_cnn = graph.build_graph(
+        screener_fn=lambda _u, _flt, **_kw: [],
+        snapshot_fn=lambda t: {"ticker": t, "url": f"https://trendlyne.com/equity/1/{t}/x/"},
+        market_pulse_fn=lambda: {"status": "ok", "indices": {"NIFTY50": "+0.8%"}, "cnn_fear_greed": {"score": 18.0}},
+        commander_chain=BreakoutCmd(),
+        analyst_chain=DummyAnalyst(),
+    )
+    out_cnn = app_cnn.invoke({"user_goal": "1 week setup", "horizon": "swing_1w", "attempt": 1})
+    assert not config.SCREENER_PROFILES[out_cnn["selected_screener"]].get("breakout_risk")

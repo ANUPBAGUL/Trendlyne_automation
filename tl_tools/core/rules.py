@@ -216,8 +216,8 @@ def compute_market_regime(pulse: dict[str, Any] | None) -> dict[str, Any]:
         signals += 1
         zone = str(mmi.get("zone") or "")
         if mmi_val >= 75.0:
-            score -= 0.75
-            reasons.append(f"Tickertape MMI Extreme Greed ({mmi_val:.1f}) — euphoria caution")
+            # Sentiment alone must NOT lock out bull-run breakouts; handled via 0.75x sizing multiplier
+            reasons.append(f"Tickertape MMI Extreme Greed ({mmi_val:.1f}) — size-down caution (0.75x)")
         elif mmi_val <= 25.0:
             score += 0.5
             reasons.append(f"Tickertape MMI Extreme Fear ({mmi_val:.1f}) — contrarian watch")
@@ -331,10 +331,99 @@ def compute_market_regime(pulse: dict[str, Any] | None) -> dict[str, Any]:
         "tape_1d": tape_1d,
         "structural_trend": structural_trend,
         "sub_regime": sub_regime,
+        "raw_sub_regime": sub_regime,
+        "hysteresis_pending": "",
+        "india_vix": vix,
+        "mmi_value": mmi_val,
         "reasons": reasons,
         "data_quality": quality,
         "missing_signals": missing_signals,
     }
+
+
+def apply_regime_hysteresis(
+    regime: dict[str, Any],
+    *,
+    cache: Any = None,
+    min_confirm_sessions: int = 2,
+    crash_vix: float = 22.0,
+    session_date: str = "",
+) -> dict[str, Any]:
+    """Require `min_confirm_sessions` consecutive sessions to switch sub_regime (kills whipsaw).
+
+    Instant override only on `BEAR_DEFENSIVE` with `india_vix >= crash_vix` (crash protection).
+    """
+    out = dict(regime or {})
+    raw_sub = str(out.get("sub_regime") or "UNKNOWN").upper()
+    out["raw_sub_regime"] = raw_sub
+    if cache is None or raw_sub == "UNKNOWN":
+        out["hysteresis_pending"] = ""
+        return out
+
+    key = "meta:regime_hysteresis"
+    prev = cache.get(key) if hasattr(cache, "get") else None
+    if not isinstance(prev, dict) or not prev.get("confirmed"):
+        if hasattr(cache, "set"):
+            cache.set(
+                key,
+                {"confirmed": raw_sub, "pending": "", "streak": 0, "last_session": session_date},
+                ttl_sec=365 * 24 * 60 * 60,
+            )
+        out["hysteresis_pending"] = ""
+        return out
+
+    confirmed = str(prev.get("confirmed") or raw_sub).upper()
+    pending = str(prev.get("pending") or "").upper()
+    streak = int(prev.get("streak") or 0)
+    last_sess = str(prev.get("last_session") or "")
+
+    # Instant crash override bypasses hysteresis
+    vix = _to_float(out.get("india_vix"))
+    if raw_sub == "BEAR_DEFENSIVE" and vix is not None and vix >= crash_vix:
+        if hasattr(cache, "set"):
+            cache.set(
+                key,
+                {"confirmed": raw_sub, "pending": "", "streak": 0, "last_session": session_date},
+                ttl_sec=365 * 24 * 60 * 60,
+            )
+        out["sub_regime"] = raw_sub
+        out["hysteresis_pending"] = ""
+        return out
+
+    if raw_sub == confirmed:
+        if hasattr(cache, "set"):
+            cache.set(
+                key,
+                {"confirmed": confirmed, "pending": "", "streak": 0, "last_session": session_date or last_sess},
+                ttl_sec=365 * 24 * 60 * 60,
+            )
+        out["sub_regime"] = confirmed
+        out["hysteresis_pending"] = ""
+        return out
+
+    # Only advance streak on a new session (or when session_date is unspecified in tests)
+    same_session = bool(session_date and last_sess and session_date == last_sess)
+    if pending == raw_sub:
+        new_streak = streak if same_session else (streak + 1)
+    else:
+        new_streak = 1
+
+    if new_streak >= max(1, min_confirm_sessions):
+        confirmed = raw_sub
+        pending_out = ""
+        new_streak = 0
+    else:
+        pending_out = raw_sub
+
+    if hasattr(cache, "set"):
+        cache.set(
+            key,
+            {"confirmed": confirmed, "pending": pending_out, "streak": new_streak, "last_session": session_date or last_sess},
+            ttl_sec=365 * 24 * 60 * 60,
+        )
+    out["sub_regime"] = confirmed
+    out["hysteresis_pending"] = f"{pending_out} ({new_streak}/{min_confirm_sessions})" if pending_out else ""
+    return out
 
 
 REGIME_PLAYBOOKS: dict[str, dict[str, Any]] = {
@@ -1496,6 +1585,11 @@ def compute_deterministic_position_plan(
     if stance == "RISK_OFF":
         mult *= 0.5
         basis_bits.append("RISK_OFF 0.5x")
+    mmi_val = _to_float((regime or {}).get("mmi_value"))
+    if mmi_val is not None and mmi_val >= 75.0:
+        mult *= 0.75
+        basis_bits.append(f"MMI {mmi_val:.0f}>=75 0.75x")
+        reasons.append(f"sentiment:MMI>={mmi_val:.0f}")
     if dd_pct is not None:
         if dd_pct >= 10.0:
             mult *= 0.5

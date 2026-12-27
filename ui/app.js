@@ -1484,6 +1484,7 @@ async function renderLabView() {
   ]);
   const dryChk = el("input", { type: "checkbox", checked: "checked", id: "lab-dry" });
   const repChk = el("input", { type: "checkbox", checked: "checked", id: "lab-rep" });
+  const retryChk = el("input", { type: "checkbox", id: "lab-retry" });
   const budgetInp = el("input", { type: "number", min: "4", max: "25", value: String(state.screenersCfg.default_max_page_loads || 18), style: "width:80px;" });
   const feed = el("div", { class: "live-feed" }, [el("div", { class: "empty", text: "Live node events will stream here via SSE when you start a scan." })]);
   const startBtn = el("button", { class: "btn", text: "Start Live Scan" });
@@ -1540,6 +1541,7 @@ async function renderLabView() {
           horizon: hzSel.value || "auto",
           dry_run: dryChk.checked,
           report_only: repChk.checked,
+          allow_retry: retryChk.checked,
           screener_override: scrSel.value || null,
           max_page_loads: Number(budgetInp.value || 18),
         }),
@@ -1611,9 +1613,10 @@ async function renderLabView() {
       el("label", { class: "muted", text: "Research Goal" }), goalInp,
       el("label", { class: "muted", text: "Investment Timeline / Horizon" }), hzSel,
       el("label", { class: "muted", text: "Screener Override" }), scrSel,
-      el("div", { class: "row" }, [
+      el("div", { class: "row", style: "flex-wrap:wrap;gap:12px;" }, [
         el("label", { class: "row" }, [dryChk, document.createTextNode("Dry-Run (no watchlist writes)")]),
         el("label", { class: "row" }, [repChk, document.createTextNode("Report Only")]),
+        el("label", { class: "row" }, [retryChk, document.createTextNode("Allow Pass 2 backup retry")]),
       ]),
       el("div", { class: "row" }, [el("span", { class: "muted", text: "Max Page Loads:" }), budgetInp]),
       startBtn,
@@ -2016,6 +2019,12 @@ async function renderMarketView() {
   ]));
 
   const rpb = data.regime_playbook;
+  if (reg.hysteresis_pending) {
+    host.appendChild(el("div", { class: "gap-banner", style: "margin-top:12px;" }, [
+      el("span", { class: "badge amber", style: "margin-right:8px;", text: "Hysteresis Pending" }),
+      document.createTextNode(`Regime shift awaiting 2nd session confirmation: ${reg.hysteresis_pending} (holding ${reg.sub_regime}).`),
+    ]));
+  }
   if (rpb && (rpb.allowed_screeners || []).length) {
     host.appendChild(el("div", { class: "card stack", style: "margin-top:14px;gap:8px;" }, [
       el("div", { class: "between" }, [

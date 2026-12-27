@@ -227,6 +227,7 @@ def test_langgraph_retry_loop_and_hitl_interrupt_with_sqlite(tmp_path: Path, mon
             "filtered_candidates": [],
             "deep_snapshots": [],
             "needs_retry": False,
+            "allow_retry": True,
             "evaluations": [],
             "proposed_actions": [],
             "execution_logs": [],

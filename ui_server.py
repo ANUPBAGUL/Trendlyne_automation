@@ -88,6 +88,7 @@ class StartRunRequest(BaseModel):
     report_only: bool = True
     horizon: Literal["auto", "swing_1w", "positional_1m", "long_term"] = "auto"
     screener_override: str | None = None
+    allow_retry: bool = False
     max_page_loads: int = Field(default=18, ge=4, le=25)
 
 
@@ -1110,6 +1111,7 @@ def api_start_run(req: StartRunRequest):
                 "filtered_candidates": [],
                 "deep_snapshots": [],
                 "needs_retry": False,
+                "allow_retry": bool(req.allow_retry),
                 "evaluations": [],
                 "proposed_actions": [],
                 "execution_logs": [],
@@ -1674,6 +1676,14 @@ def api_get_market(ticker: str = Query(default="")):
             p_copy["cnn_fear_greed"] = cnn
         try:
             regime = compute_market_regime(p_copy)
+            hyst, _ = _read_cache_entry_with_meta("meta:regime_hysteresis")
+            if isinstance(hyst, dict) and hyst.get("confirmed"):
+                regime["raw_sub_regime"] = regime.get("sub_regime")
+                regime["sub_regime"] = str(hyst.get("confirmed") or regime.get("sub_regime"))
+                if hyst.get("pending") and int(hyst.get("streak") or 0) > 0:
+                    regime["hysteresis_pending"] = f"{hyst['pending']} ({int(hyst['streak'])}/2)"
+                else:
+                    regime["hysteresis_pending"] = ""
             regime_playbook = get_regime_playbook(regime, available_screeners=list(config.SCREENERS.keys()))
         except Exception as exc:
             errors.append(f"regime: {exc}")

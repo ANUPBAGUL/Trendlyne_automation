@@ -83,10 +83,17 @@ class ResearchJournal:
                     pages_used INTEGER DEFAULT 0,
                     max_pages INTEGER DEFAULT 0,
                     llm_fallback_used INTEGER DEFAULT 0,
-                    commander_overridden INTEGER DEFAULT 0
+                    commander_overridden INTEGER DEFAULT 0,
+                    sub_regime TEXT DEFAULT '',
+                    playbook_preferred_screener TEXT DEFAULT '',
+                    commander_selected_screener TEXT DEFAULT ''
                 )
                 """
             )
+            sq_cols = {r[1] for r in conn.execute("PRAGMA table_info(scan_quality)").fetchall()}
+            for col_name in ("sub_regime", "playbook_preferred_screener", "commander_selected_screener"):
+                if col_name not in sq_cols:
+                    conn.execute(f"ALTER TABLE scan_quality ADD COLUMN {col_name} TEXT DEFAULT ''")
             conn.commit()
 
     def log_scan_quality(self, record: dict[str, Any]) -> None:
@@ -100,8 +107,9 @@ class ResearchJournal:
                     missing_signals_count, eval_count, ltp_populated_pct, sector_populated_pct,
                     trigger_rule_pct, verifier_flags_count, critic_downgrades_count,
                     discipline_warnings_count, pages_used, max_pages, llm_fallback_used,
-                    commander_overridden
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    commander_overridden, sub_regime, playbook_preferred_screener,
+                    commander_selected_screener
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(record.get("thread_id") or ""),
@@ -121,6 +129,9 @@ class ResearchJournal:
                     int(record.get("max_pages") or 0),
                     1 if record.get("llm_fallback_used") else 0,
                     1 if record.get("commander_overridden") else 0,
+                    str(record.get("sub_regime") or ""),
+                    str(record.get("playbook_preferred_screener") or ""),
+                    str(record.get("commander_selected_screener") or ""),
                 ),
             )
             conn.commit()

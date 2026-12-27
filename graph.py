@@ -41,6 +41,7 @@ from tl_tools.core.cache import TTLCache
 from tl_tools.core.journal import ResearchJournal
 from tl_tools.core.memory import load_examples_snippet, load_matching_playbook_rules
 from tl_tools.core.rules import (
+    apply_regime_hysteresis,
     check_red_flags,
     classify_quality_and_timing,
     compute_market_regime,
@@ -64,6 +65,8 @@ class ResearchState(TypedDict, total=False):
     attempt: int
     selected_screener: str
     screener_override: str | None
+    playbook_preferred_screener: str
+    commander_selected_screener: str
     rank_preset: str
     plan_summary: str
     active_filters: dict[str, Any]
@@ -93,6 +96,7 @@ class ResearchState(TypedDict, total=False):
     page_loads_used: int
     max_page_loads: int
     needs_retry: bool
+    allow_retry: bool
     llm_fallback_used: bool
     evaluations: list[dict[str, Any]]
     proposed_actions: list[dict[str, Any]]
@@ -342,6 +346,9 @@ def persist_journal_from_state(
                 "max_pages": int(state_vals.get("max_page_loads") or config.LIMITS.get("max_page_loads", 18)),
                 "llm_fallback_used": bool(state_vals.get("llm_fallback_used")),
                 "commander_overridden": any("guardrail overrode" in str(ln) for ln in logs_list),
+                "sub_regime": str(regime_d.get("sub_regime") or ""),
+                "playbook_preferred_screener": str(state_vals.get("playbook_preferred_screener") or ""),
+                "commander_selected_screener": str(state_vals.get("commander_selected_screener") or ""),
             }
         )
     except Exception as exc:
@@ -465,14 +472,15 @@ def _build_groq_model(model_key: str = "analyst"):
 
 
 def is_defensive_market(regime: dict[str, Any] | None, pulse: dict[str, Any] | None = None) -> bool:
-    """Return True when regime is RISK_OFF, India MMI is euphoric (>=75), or US CNN F&G < 25."""
+    """Return True when regime is RISK_OFF or US CNN F&G < 25.
+
+    NOTE: Euphoric India MMI (>=75) no longer blocks breakouts; it applies a 0.75x sizing
+    multiplier in compute_deterministic_position_plan() so bull runs aren't locked out.
+    """
     stance = str((regime or {}).get("stance") or "NEUTRAL").upper()
     if stance == "RISK_OFF":
         return True
     p = pulse or {}
-    mmi_val = (p.get("tickertape_mmi") or {}).get("value")
-    if isinstance(mmi_val, (int, float)) and float(mmi_val) >= 75.0:
-        return True
     cnn_val = (p.get("cnn_fear_greed") or {}).get("score")
     if isinstance(cnn_val, (int, float)) and float(cnn_val) < 25.0:
         return True
@@ -1052,7 +1060,12 @@ def build_graph(
                     logs.append(f"[events_cal] Skipped ({type(exc).__name__})")
 
             regime = compute_market_regime(pulse if (pulse.get("status") == "ok" or pulse.get("nifty_trend")) else None)
-            logs.append(f"[regime] {regime['stance']} (score={regime['score']})")
+            if cache_store is not None or screener_fn is None:
+                c_hyst = cache_store if cache_store is not None else TTLCache()
+                sess_date = str(pulse.get("broad_indices_as_of") or pulse.get("captured_at") or "")[:10]
+                regime = apply_regime_hysteresis(regime, cache=c_hyst, session_date=sess_date)
+            hyst_note = f" | pending={regime['hysteresis_pending']}" if regime.get("hysteresis_pending") else ""
+            logs.append(f"[regime] {regime['stance']} / {regime.get('sub_regime', 'UNKNOWN')} (score={regime['score']}){hyst_note}")
 
             # Opportunistically load cached market_insights & rapid_results (2 pages, 2-4h TTL)
             events_bundle: dict[str, Any] = {}
@@ -1148,6 +1161,10 @@ def build_graph(
             default_screener = hz_prefs[0]
         playbook_rules = load_matching_playbook_rules(stance)
         profiles = getattr(config, "SCREENER_PROFILES", {})
+        from tl_tools.core.rules import get_regime_playbook
+
+        pb = get_regime_playbook(regime, horizon=hz_key, available_screeners=available)
+        pb_preferred = str(pb.get("preferred_screener") or default_screener)
 
         override = str(state.get("screener_override") or "").strip()
         if override and override in available:
@@ -1155,6 +1172,8 @@ def build_graph(
             return {
                 "attempt": 1,
                 "selected_screener": override,
+                "playbook_preferred_screener": pb_preferred,
+                "commander_selected_screener": "",
                 "rank_preset": preset,
                 "plan_summary": f"User locked screener '{override}' (preset={preset}).",
                 "active_filters": base_filters,
@@ -1171,6 +1190,8 @@ def build_graph(
             return {
                 "attempt": 1,
                 "selected_screener": default_screener,
+                "playbook_preferred_screener": pb_preferred,
+                "commander_selected_screener": "",
                 "rank_preset": fallback_preset,
                 "plan_summary": f"Regime-selected {default_screener} scan under {stance} regime.",
                 "active_filters": base_filters,
@@ -1190,7 +1211,7 @@ def build_graph(
                 f"{tool_menu}\n"
                 "Available screeners (match to today's regime, mood & goal):\n"
                 f"{screener_menu}\n"
-                "Avoid [BREAKOUT] screeners during RISK_OFF or extreme euphoria (MMI >= 75). "
+                "Avoid [BREAKOUT] screeners during RISK_OFF (elevated India MMI >= 75 sizes down to 0.75x instead of blocking breakouts). "
                 f"Pick one screener key, a rank_preset (quality|value|momentum|long_term|swing), "
                 f"optional numeric filter overrides for {list(config.FILTERS.keys())}, and a 1-sentence plan_summary."
             )
@@ -1227,9 +1248,6 @@ def build_graph(
             except Exception:
                 bench_brief = ""
         bench_txt = f"\nCurrent Book / Bench: {bench_brief}" if bench_brief else ""
-        from tl_tools.core.rules import get_regime_playbook
-
-        pb = get_regime_playbook(regime, horizon=hz_key, available_screeners=available)
         pb_txt = (
             f"\nRegime Playbook ({pb['sub_regime']}): {pb['posture']}\n"
             f"Allowed screeners for this regime: {', '.join(pb['allowed_screeners'])}\n"
@@ -1247,7 +1265,8 @@ def build_graph(
         )
         try:
             decision: CommanderDecision = invoke_with_backoff(chain, [sys_msg, human_msg])
-            chosen = decision.selected_screener if decision.selected_screener in available else default_screener
+            raw_llm_choice = decision.selected_screener if decision.selected_screener in available else ""
+            chosen = raw_llm_choice or default_screener
             summary = getattr(decision, "plan_summary", "") or decision.reasoning or ""
             guard_note = ""
             screener_overridden = False
@@ -1313,6 +1332,8 @@ def build_graph(
             return {
                 "attempt": 1,
                 "selected_screener": chosen,
+                "playbook_preferred_screener": pb_preferred,
+                "commander_selected_screener": raw_llm_choice,
                 "rank_preset": preset,
                 "plan_summary": summary,
                 "preferred_plugins": preferred_plugins,
@@ -1328,6 +1349,8 @@ def build_graph(
             return {
                 "attempt": 1,
                 "selected_screener": default_screener,
+                "playbook_preferred_screener": pb_preferred,
+                "commander_selected_screener": "",
                 "rank_preset": "quality",
                 "plan_summary": "",
                 "active_filters": base_filters,
@@ -2096,6 +2119,23 @@ def build_graph(
         combined_evals = _merge_evaluations_by_ticker(prior_evals, verified_evals)
         proposed = _build_proposed_actions(combined_evals, min_score)
         logs.append(f"[analyst] Proposed {len(proposed)} watchlist action(s)")
+        min_opps = int(config.LIMITS["min_opportunities_before_retry"])
+        high_conv = sum(
+            1
+            for e in combined_evals
+            if int(e.get("conviction_score", 0)) >= min_score
+            and e.get("recommended_action") in ("ADD_TO_WATCHLIST", "PRIORITY_WATCHLIST")
+        )
+        if (
+            state.get("attempt", 1) == 1
+            and high_conv < min_opps
+            and not state.get("allow_retry", False)
+            and not state.get("llm_fallback_used")
+            and not is_defensive_market(state.get("market_regime"), state.get("market_pulse"))
+        ):
+            logs.append(
+                f"[router] Pass 1 yielded {high_conv}/{min_opps} strong pick(s); skipping Pass 2 (opt-in --allow-retry)."
+            )
         return {
             "evaluations": combined_evals,
             "critic_reviews": critic_reviews,
@@ -2107,6 +2147,8 @@ def build_graph(
     def should_retry(state: ResearchState) -> Literal["prepare_retry", "executor", "__end__"]:
         if state.get("auth_paused"):
             return END
+        if not state.get("allow_retry", False):
+            return "executor"
         if state.get("llm_fallback_used"):
             return "executor"
         if is_defensive_market(state.get("market_regime"), state.get("market_pulse")):
@@ -2261,6 +2303,11 @@ def main() -> int:
         action="store_true",
         help="Skip scan if no new NIFTY 50 daily bar exists (auto-skips NSE holidays & weekends, 0 LLM/CDP cost)",
     )
+    parser.add_argument(
+        "--allow-retry",
+        action="store_true",
+        help="Opt-in: allow Pass 2 backup screener if Pass 1 yields fewer than 2 strong picks (default: stop with NO_ACTION)",
+    )
     parser.add_argument("--yes", action="store_true", help="Auto-approve prompt (use with caution)")
     args = parser.parse_args()
 
@@ -2295,6 +2342,7 @@ def main() -> int:
                 "filtered_candidates": [],
                 "deep_snapshots": [],
                 "needs_retry": False,
+                "allow_retry": bool(args.allow_retry),
                 "llm_fallback_used": False,
                 "evaluations": [],
                 "proposed_actions": [],

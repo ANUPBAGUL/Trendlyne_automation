@@ -93,8 +93,9 @@ def test_market_regime_uses_mmi_and_cnn():
         }
     )
     joined = " ".join(r_greed["reasons"])
-    assert "euphoria caution" in joined
+    assert "size-down caution (0.75x)" in joined
     assert "US CNN F&G Extreme Fear" in joined
-    assert r_greed["score"] < 1.0  # euphoria + US fear dampen risk-on reading
+    assert r_greed["score"] < 1.0  # US fear dampens risk-on reading; MMI >= 75 sizes down instead of blocking
+    assert r_greed["mmi_value"] == 81.2
 
     assert "external_sentiment()" in render_tool_menu()

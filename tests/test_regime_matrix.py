@@ -143,3 +143,106 @@ def test_commander_guardrail_overrides_out_of_playbook_screener():
     logs = "\n".join(res.get("execution_logs") or [])
     assert res["selected_screener"] != "momentum_breakout"
     assert "regime_matrix (SIDEWAYS_CHOP) guardrail overrode" in logs
+
+
+def test_mmi_euphoria_sizes_down_instead_of_blocking_breakout():
+    from tl_tools.core.rules import compute_deterministic_position_plan
+
+    bundle = {"snapshot": {"upstox_tech": {"ltp": 100.0, "atr_14_pct": 5.0}}, "red_flags": []}
+    base = compute_deterministic_position_plan(bundle, {"stance": "RISK_ON", "mmi_value": 55.0}, [])
+    euph = compute_deterministic_position_plan(bundle, {"stance": "RISK_ON", "mmi_value": 82.0}, [])
+    assert euph["suggested_weight_pct"] < base["suggested_weight_pct"]
+    assert "0.75x" in euph["sizing_basis"]
+    assert any("MMI>=82" in r for r in euph["reasons"])
+
+
+def test_regime_hysteresis_two_sessions_and_crash_override(tmp_path):
+    from tl_tools.core.cache import TTLCache
+    from tl_tools.core.rules import apply_regime_hysteresis
+
+    cache = TTLCache(db_path=tmp_path / "hyst.db")
+    r0 = apply_regime_hysteresis({"sub_regime": "BULL_EXPANSION", "india_vix": 13.0}, cache=cache, session_date="2026-12-22")
+    assert r0["sub_regime"] == "BULL_EXPANSION"
+    assert r0["hysteresis_pending"] == ""
+
+    # Day 1 shift -> held at BULL_EXPANSION with (1/2) pending
+    r1 = apply_regime_hysteresis({"sub_regime": "SIDEWAYS_CHOP", "india_vix": 15.0}, cache=cache, session_date="2026-12-23")
+    assert r1["sub_regime"] == "BULL_EXPANSION"
+    assert r1["raw_sub_regime"] == "SIDEWAYS_CHOP"
+    assert r1["hysteresis_pending"] == "SIDEWAYS_CHOP (1/2)"
+
+    # Same session repeat must NOT double-count
+    r1_dup = apply_regime_hysteresis({"sub_regime": "SIDEWAYS_CHOP", "india_vix": 15.0}, cache=cache, session_date="2026-12-23")
+    assert r1_dup["sub_regime"] == "BULL_EXPANSION"
+    assert r1_dup["hysteresis_pending"] == "SIDEWAYS_CHOP (1/2)"
+
+    # Day 2 shift -> confirmed
+    r2 = apply_regime_hysteresis({"sub_regime": "SIDEWAYS_CHOP", "india_vix": 15.5}, cache=cache, session_date="2026-12-24")
+    assert r2["sub_regime"] == "SIDEWAYS_CHOP"
+    assert r2["hysteresis_pending"] == ""
+
+    # Crash override (BEAR_DEFENSIVE + VIX >= 22) switches immediately
+    rc = apply_regime_hysteresis({"sub_regime": "BEAR_DEFENSIVE", "india_vix": 23.4}, cache=cache, session_date="2026-12-25")
+    assert rc["sub_regime"] == "BEAR_DEFENSIVE"
+    assert rc["hysteresis_pending"] == ""
+
+
+def test_default_skips_pass2_retry_and_logs_ablation_columns(tmp_path, monkeypatch):
+    import sqlite3
+    from langgraph.checkpoint.sqlite import SqliteSaver
+    from tl_tools.core.journal import ResearchJournal
+
+    monkeypatch.setitem(config.SCREENERS, "quality_growth", "https://trendlyne.com/screener/primary/")
+    monkeypatch.setitem(config.SCREENERS, "backup_value", "https://trendlyne.com/screener/backup/")
+    calls = {"screeners": []}
+
+    class _Cmd:
+        def invoke(self, _msgs):
+            return graph.CommanderDecision(selected_screener="quality_growth", rank_preset="quality", reasoning="ablation")
+
+    class _Ana:
+        def invoke(self, _msgs):
+            return graph.AnalystBatch(
+                evaluations=[
+                    graph.StockEvaluation(
+                        ticker="AAA",
+                        conviction_score=8,
+                        bull_points=["ROE 18% [screener]"],
+                        bear_risks=["Rich PE"],
+                        recommended_action="ADD_TO_WATCHLIST",
+                        one_line_verdict="Only 1 pick",
+                    )
+                ]
+            )
+
+    j_db = tmp_path / "j.db"
+    journal = ResearchJournal(db_path=j_db)
+    cp_conn = sqlite3.connect(str(tmp_path / "cp.db"), check_same_thread=False)
+    try:
+        app = graph.build_graph(
+            checkpointer=SqliteSaver(cp_conn),
+            screener_fn=lambda _u, _f, screener_key="q": calls["screeners"].append(screener_key) or [{"ticker": "AAA", "ROE Annual %": 18.0}],
+            snapshot_fn=lambda t: {"ticker": t, "url": f"https://trendlyne.com/equity/1/{t}/", "dvm_summary": "D:70", "recent_triggers": []},
+            market_pulse_fn=lambda: {"status": "ok", "indices": {"NIFTY50": "+0.9%"}, "breadth": {"advances": 38, "declines": 12, "ratio": 3.0}, "nifty_trend": {"pct_vs_dma50": 3.0, "pct_vs_dma200": 6.0}},
+            commander_chain=_Cmd(),
+            analyst_chain=_Ana(),
+            journal_store=journal,
+        )
+        cfg = {"configurable": {"thread_id": "t_no_auto_retry"}}
+        app.invoke({"user_goal": "Test opt-in retry", "attempt": 1}, config=cfg)
+        vals = app.get_state(cfg).values
+        assert calls["screeners"] == ["quality_growth"]  # NO auto Pass 2!
+        assert any("skipping Pass 2 (opt-in --allow-retry)" in ln for ln in vals.get("execution_logs", []))
+
+        graph.persist_journal_from_state("t_no_auto_retry", vals, "pending_report_only", journal_store=journal)
+        with sqlite3.connect(str(j_db)) as conn:
+            row = conn.execute(
+                "SELECT sub_regime, playbook_preferred_screener, commander_selected_screener FROM scan_quality WHERE thread_id=?",
+                ("t_no_auto_retry",),
+            ).fetchone()
+        assert row is not None
+        assert row[0] == "BULL_EXPANSION"
+        assert row[1] != ""
+        assert row[2] == "quality_growth"
+    finally:
+        cp_conn.close()

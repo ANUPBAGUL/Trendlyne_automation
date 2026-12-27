@@ -86,7 +86,7 @@ def test_pass2_preserves_pass1_candidates_snapshots_and_journal_ltp(tmp_path: Pa
             analyst_chain=FakeAnalyst(),
         )
         cfg = {"configurable": {"thread_id": "pass_merge_test"}}
-        app.invoke({"user_goal": "Test multi-pass merge", "attempt": 1, "active_filters": {}}, config=cfg)
+        app.invoke({"user_goal": "Test multi-pass merge", "attempt": 1, "active_filters": {}, "allow_retry": True}, config=cfg)
         vals = app.get_state(cfg).values
 
         assert {r["ticker"] for r in vals["all_candidates"]} == {"ALPHA", "BETA"}
