@@ -828,14 +828,16 @@ def api_stock_dossier(ticker: str):
     if CACHE_DB.is_file() and candidate_keys:
         try:
             with sqlite3.connect(str(CACHE_DB)) as conn:
-                row = None
-                for ck in dict.fromkeys(candidate_keys):
-                    row = conn.execute(
-                        "SELECT payload_json FROM cache_entries WHERE key LIKE ? ORDER BY created_at DESC LIMIT 1",
+                uniq_keys = list(dict.fromkeys(candidate_keys))
+                best_row = None
+                for ck in uniq_keys:
+                    cand = conn.execute(
+                        "SELECT created_at, payload_json FROM cache_entries WHERE key LIKE ? ORDER BY created_at DESC LIMIT 1",
                         (f"upstox:daily:{ck}:%",),
                     ).fetchone()
-                    if row:
-                        break
+                    if cand and (best_row is None or float(cand[0] or 0) > float(best_row[0] or 0)):
+                        best_row = cand
+                row = (best_row[1],) if best_row else None
                 if row:
                     loaded = json.loads(row[0])
                     raw_candles = loaded if isinstance(loaded, list) else (loaded.get("candles") or [])
