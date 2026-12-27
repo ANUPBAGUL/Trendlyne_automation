@@ -16,6 +16,13 @@ DEFAULT_FILTERS: dict[str, float | int] = {
 }
 RANK_PRESET = "ocf_quality"
 TRACK = "long_term"
+SIGNATURE_COLUMNS: tuple[str, ...] = (
+    "Cash from Operating Activity Annual",
+    "CFO Annual",
+    "Operating Cash Flow 3Yr Growth %",
+    "Dividend yield 1yr %",
+    "Dividend Yield %",
+)
 
 
 def _num(val: Any) -> float | None:

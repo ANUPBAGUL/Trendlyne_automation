@@ -113,6 +113,8 @@ def discover_approved_plugins(approved_dir: Path | None = None) -> list[dict[str
         track = str(getattr(mod, "TRACK", "all") or "all")
         preset = str(getattr(mod, "RANK_PRESET", "quality") or "quality")
         default_filters = getattr(mod, "DEFAULT_FILTERS", {})
+        sig_cols = getattr(mod, "SIGNATURE_COLUMNS", ())
+        signature_columns = tuple(str(c) for c in sig_cols) if isinstance(sig_cols, (list, tuple)) else ()
         menu_line = _extract_menu_line(child / "SPEC.md") or (
             f"- {child.name}(rows, top_n) [0pg]: Approved {track} plugin (preset={preset})"
         )
@@ -125,6 +127,7 @@ def discover_approved_plugins(approved_dir: Path | None = None) -> list[dict[str
                 "track": track,
                 "rank_preset": preset,
                 "default_filters": dict(default_filters) if isinstance(default_filters, dict) else {},
+                "signature_columns": signature_columns,
                 "menu_line": menu_line,
                 "kind": "screener_plugin" if hasattr(mod, "RANK_PRESET") else "custom_plugin",
             }
@@ -248,6 +251,22 @@ def run_matching_approved_plugins(
                 }
             )
             continue
+        sig_cols = meta.get("signature_columns") or ()
+        if sig_cols:
+            has_sig = any(
+                any(r.get(col) not in (None, "", "-", "--") for col in sig_cols)
+                for r in rows
+            )
+            if not has_sig:
+                used.append(
+                    {
+                        "tool": meta["name"],
+                        "status": "missing_columns",
+                        "missing_columns": list(sig_cols),
+                        "top_tickers": [],
+                    }
+                )
+                continue
         res = run_approved_plugin(
             meta["name"],
             rows,

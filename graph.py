@@ -49,6 +49,7 @@ from tl_tools.core.rules import (
     rank_candidates,
     scan_diff,
 )
+from tl_tools.core.scoring import apply_quant_layer
 from tl_tools.core.verifier import verify_batch
 from tl_tools.loader import (
     get_approved_plugin_names,
@@ -746,6 +747,13 @@ def format_markdown_report(state: ResearchState, execution_logs: list[str] | Non
             heading = f"{ticker} — {stock_name}" if stock_name and stock_name.upper() != ticker.upper() else ticker
             lines.append(f"### {heading} ({item.get('conviction_score', '?')}/10)")
             lines.append(f"- **Verdict**: {item.get('one_line_verdict', '')}")
+            if item.get("quant_score"):
+                q_cov = item.get("quant_coverage_pct")
+                cov_txt = f", {q_cov:.0f}% data" if isinstance(q_cov, (int, float)) else ""
+                lines.append(
+                    f"- **Quant Model (0 tokens)**: {item['quant_score']}/10 "
+                    f"(`{item.get('quant_action', '?')}`{cov_txt})"
+                )
             if item.get("bull_points"):
                 lines.append("- **Bull Points**: " + "; ".join(item["bull_points"]))
             if item.get("bear_risks"):
@@ -1858,6 +1866,16 @@ def build_graph(
             if nr.get("code"):
                 item["news_reaction_code"] = nr["code"]
                 item["news_reaction_detail"] = nr.get("detail", "")
+            bundle_t = evidence_by_ticker.get(t)
+            if bundle_t:
+                item.update(
+                    apply_quant_layer(
+                        item,
+                        bundle_t,
+                        regime=regime,
+                        horizon=str(state.get("horizon") or "auto"),
+                    )
+                )
 
         return {
             "raw_evaluations": raw_evals,

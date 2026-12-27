@@ -17,6 +17,11 @@ DEFAULT_FILTERS: dict[str, float | int] = {
 }
 RANK_PRESET = "sector_relative"
 TRACK = "long_term"
+SIGNATURE_COLUMNS: tuple[str, ...] = (
+    "Industry PE TTM",
+    "Industry Return on Equity ROE",
+    "Industry Return on Capital Employed ROCE",
+)
 
 
 def _num(val: Any) -> float | None:

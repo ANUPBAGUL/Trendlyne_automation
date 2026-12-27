@@ -17,6 +17,11 @@ DEFAULT_FILTERS: dict[str, float | int] = {
 }
 RANK_PRESET = "value_reset"
 TRACK = "long_term"
+SIGNATURE_COLUMNS: tuple[str, ...] = (
+    "PE 3Yr Average",
+    "PE 5Yr Average",
+    "PE 10Yr Average",
+)
 
 
 def _num(val: Any) -> float | None:
