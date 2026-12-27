@@ -824,21 +824,24 @@ def api_stock_dossier(ticker: str):
     candles: list[dict[str, Any]] = []
     technicals: dict[str, Any] | None = None
     inst_key = upstox_data.resolve_instrument_key(sym, isin=isin or None)
-    if CACHE_DB.is_file():
+    candidate_keys = [k for k in (inst_key, f"BSE_EQ|{isin}" if isin else "", f"NSE_EQ|{isin}" if isin else "") if k]
+    if CACHE_DB.is_file() and candidate_keys:
         try:
             with sqlite3.connect(str(CACHE_DB)) as conn:
-                prefix = f"upstox:daily:{inst_key}:" if inst_key else ""
-                if prefix:
+                row = None
+                for ck in dict.fromkeys(candidate_keys):
                     row = conn.execute(
                         "SELECT payload_json FROM cache_entries WHERE key LIKE ? ORDER BY created_at DESC LIMIT 1",
-                        (prefix + "%",),
+                        (f"upstox:daily:{ck}:%",),
                     ).fetchone()
                     if row:
-                        loaded = json.loads(row[0])
-                        raw_candles = loaded if isinstance(loaded, list) else (loaded.get("candles") or [])
-                        if raw_candles:
-                            candles = raw_candles[-90:]
-                            technicals = upstox_data.compute_technicals_from_candles(raw_candles)
+                        break
+                if row:
+                    loaded = json.loads(row[0])
+                    raw_candles = loaded if isinstance(loaded, list) else (loaded.get("candles") or [])
+                    if raw_candles:
+                        candles = raw_candles[-90:]
+                        technicals = upstox_data.compute_technicals_from_candles(raw_candles)
         except Exception as exc:
             errors.append(f"upstox_cache: {exc}")
             logger.warning("Failed to load cached Upstox candles for %s: %s", sym, exc)
