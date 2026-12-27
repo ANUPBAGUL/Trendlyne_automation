@@ -33,6 +33,21 @@ def _lin(val: float, lo: float, hi: float) -> float:
     return _clamp01((val - lo) / (hi - lo))
 
 
+def _pick_metric(metrics: dict[str, Any], *aliases: str) -> float | None:
+    """Lookup a metric float by whitespace- and case-insensitive Trendlyne column alias."""
+    norm_map: dict[str, Any] = {}
+    for k, v in metrics.items():
+        if isinstance(k, str):
+            norm_map[re.sub(r"\s+", " ", k.strip()).lower()] = v
+    for alias in aliases:
+        key = re.sub(r"\s+", " ", alias.strip()).lower()
+        if key in norm_map:
+            val = _to_float(norm_map[key])
+            if val is not None:
+                return val
+    return None
+
+
 def compute_quant_score(
     bundle: dict[str, Any],
     *,
@@ -47,24 +62,32 @@ def compute_quant_score(
     flags = bundle.get("red_flags") or []
     cls = bundle.get("classification") or {}
 
-    dur = _to_float(m.get("Durability Score"))
-    val = _to_float(m.get("Valuation Score"))
-    mom = _to_float(m.get("Momentum Score"))
-    pe = _to_float(m.get("PE TTM"))
-    roe = _to_float(m.get("ROE Annual %"))
-    roce = _to_float(m.get("ROCE Annual %"))
-    rev_yoy = _to_float(
-        m.get("Revenue YoY Growth %")
-        or m.get("Revenue Growth Annual YoY %")
-        or m.get("Rev YoY Gr Qtr%")
-        or fin.get("revenue_yoy_pct")
+    dur = _pick_metric(m, "Durability Score")
+    val = _pick_metric(m, "Valuation Score")
+    mom = _pick_metric(m, "Momentum Score")
+    pe = _pick_metric(m, "PE TTM")
+    roe = _pick_metric(m, "ROE Annual %", "ROE Ann %")
+    roce = _pick_metric(m, "ROCE Annual %", "ROCE Ann %")
+    rev_yoy = _pick_metric(
+        m,
+        "Revenue YoY Growth %",
+        "Revenue Growth Annual YoY %",
+        "Rev Growth Ann YoY %",
+        "Rev Growth Qtr YoY %",
+        "Rev YoY Gr Qtr%",
     )
-    pat_yoy = _to_float(
-        m.get("Net Profit YoY Growth %")
-        or m.get("Net Profit Annual YoY Growth %")
-        or m.get("PAT YoY Gr Qtr%")
-        or fin.get("pat_yoy_pct")
+    if rev_yoy is None:
+        rev_yoy = _to_float(fin.get("revenue_yoy_pct"))
+    pat_yoy = _pick_metric(
+        m,
+        "Net Profit YoY Growth %",
+        "Net Profit Annual YoY Growth %",
+        "Net Profit Ann YoY Growth %",
+        "PAT YoY Gr FY%",
+        "PAT YoY Gr Qtr%",
     )
+    if pat_yoy is None:
+        pat_yoy = _to_float(fin.get("pat_yoy_pct"))
     rs1m = _to_float(snap.get("rs_vs_nifty_1m") if snap.get("rs_vs_nifty_1m") is not None else ut.get("rs_1m_pct"))
     pct50 = _to_float(ut.get("pct_vs_dma50"))
     pct200 = _to_float(ut.get("pct_vs_dma200"))

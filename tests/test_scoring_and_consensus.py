@@ -127,3 +127,30 @@ def test_loader_skips_approved_plugins_missing_signature_columns(tmp_path: Path)
     assert by_tool["rel_sector_compounders"] == "ok"
     assert by_tool["ocf_compounders_5y"] == "missing_columns"
     assert by_tool["self_pe_reset_compounders"] == "missing_columns"
+
+
+def test_quant_score_matches_double_spaced_trendlyne_columns_and_zero_values():
+    bundle = {
+        "metrics": {
+            "Durability Score": 85,
+            "Valuation Score": 72,
+            "Momentum Score": 55,
+            "PE TTM": 12.0,
+            "ROE Ann  %": 20.0,
+            "ROCE Ann  %": 24.0,
+            "Rev  Growth Ann  YoY %": 0.0,
+            "PAT YoY Gr  FY%": 18.0,
+        },
+        "snapshot": {
+            "url": "https://trendlyne.com/equity/1/TEST/test/",
+            "rs_vs_nifty_1m": 3.5,
+            "upstox_tech": {"ltp": 100.0, "pct_vs_dma50": 4.0, "pct_vs_dma200": 8.0, "rsi_14": 58.0, "vol_ratio_20d": 1.3},
+        },
+        "red_flags": [],
+        "classification": {"entry_timing": "READY", "track": "long_term"},
+    }
+    q = compute_quant_score(bundle, regime={"stance": "NEUTRAL", "tape_1d": "NEUTRAL"}, horizon="long_term")
+    assert q["quant_coverage_pct"] == 100.0
+    assert "growth" in q["quant_components"]
+    assert q["quant_components"]["growth"] > 0
+

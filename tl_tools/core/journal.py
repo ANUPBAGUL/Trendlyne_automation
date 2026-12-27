@@ -188,7 +188,7 @@ class ResearchJournal:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT j.ticker, j.stock_name, j.track, j.action, j.revisit_trigger, j.run_date
+                SELECT j.ticker, j.stock_name, j.track, j.action, j.revisit_trigger, j.trigger_rule_json, j.run_date
                 FROM journal_entries j
                 INNER JOIN (
                     SELECT UPPER(ticker) AS ut, MAX(id) AS max_id

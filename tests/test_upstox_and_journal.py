@@ -111,6 +111,50 @@ def test_check_radar_price_triggers_detects_dma_and_rsi():
     assert [f["ticker"] for f in fired] == ["AAA", "CCC"]
 
 
+def test_check_radar_price_triggers_structured_rules_and_unicode_dash():
+    entries = [
+        # Exact JAYBARMARU regression: non-breaking hyphen U+2011 in "50‑day MA"
+        {
+            "ticker": "JAYBARMARU",
+            "revisit_trigger": "Price closes above 50\u2011day MA",
+            "trigger_rule_json": '{"kind": "price_above", "value": 122.49, "dma": 50, "min_vol_ratio": null}',
+        },
+        # Same prose without structured rule must NOT parse "50" as ₹50
+        {
+            "ticker": "PROSE_ONLY",
+            "revisit_trigger": "Price closes above 50\u2011day MA",
+        },
+        # Structured rule with min_vol_ratio must respect volume filter
+        {
+            "ticker": "LOWVOL",
+            "revisit_trigger": "Break above 100",
+            "trigger_rule_json": '{"kind": "price_above", "value": 100.0, "min_vol_ratio": 1.2}',
+        },
+        # Manual fundamental must never fire via prose fallback
+        {
+            "ticker": "MANUAL",
+            "revisit_trigger": "Price above 50 with strong Q3 margins",
+            "trigger_rule_json": '{"kind": "manual_fundamental", "note": "Q3 margins"}',
+        },
+        # Valid structured reclaim above 50 DMA with sufficient volume
+        {
+            "ticker": "GOOD",
+            "revisit_trigger": "Price closes above 50\u2011day MA",
+            "trigger_rule_json": '{"kind": "dma_reclaim", "dma": 50, "min_vol_ratio": 1.2}',
+        },
+    ]
+    tech_map = {
+        "JAYBARMARU": {"status": "ok", "ltp": 108.85, "dma_50": 122.49, "vol_ratio_20d": 0.8},
+        "PROSE_ONLY": {"status": "ok", "ltp": 108.85, "dma_50": 122.49, "vol_ratio_20d": 0.8},
+        "LOWVOL": {"status": "ok", "ltp": 105.0, "dma_50": 95.0, "vol_ratio_20d": 0.6},
+        "MANUAL": {"status": "ok", "ltp": 105.0, "dma_50": 95.0, "vol_ratio_20d": 2.0},
+        "GOOD": {"status": "ok", "ltp": 125.0, "dma_50": 122.0, "vol_ratio_20d": 1.4},
+    }
+    fired = check_radar_price_triggers(entries, tech_map)
+    assert [f["ticker"] for f in fired] == ["GOOD"]
+    assert "reclaimed 50 DMA" in fired[0]["reasons"][0]
+
+
 def test_journal_review_computes_excess_return_vs_nifty():
     run_date = (datetime.now() - timedelta(days=100)).strftime("%Y-%m-%d")
     entries = [
