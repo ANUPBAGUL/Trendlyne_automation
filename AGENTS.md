@@ -174,7 +174,8 @@ Runs in pure Python immediately after `Analyst / Critic` (**0 tokens** on clean 
     - `tl_tools/core/journal.py` + `graph.py` + `tl_tools/core/verifier.py`: Added `scan_quality` scorecard table, `entry_zone` `>8%` unqualified contradiction check + `discipline_warnings`, `BSE_EQ|<ISIN>` CSV lookup, `tape_1d` + `structural_trend` regime split, `Date Alignment Note`, Gift Nifty headline dedupe, `TIER_A_ALLOWED_IMPORTS` strict allowlist in `tool_promoter.py`, and snapshot priority compaction in `tools.py`.
     - `tl_tools/approved/upstox_data.py`: `check_radar_price_triggers()` now evaluates structured `trigger_rule_json` first and normalizes Unicode dashes (`[\u2010-\u2015\u2212]`) + `ma`/`day ma`/`dma` guards in legacy prose fallback.
     - `pytest.ini`: `testpaths = tests tl_tools/approved` (all 3 approved plugin tests updated and passing).
-  - **Current baseline**: **`198 passed, 2 warnings`** (offline `pytest`).
+    - **Dashboard overhaul (`5a1fe3c` → `ceeb26e`)**: Fixed mtime CSV sorting, removed silent `"NEUTRAL"`/`"OK"` defaults, surfaced `errors: []` across APIs, exposed `scan_quality`/`quant_*`/`tape_1d`/`structural_trend`/`discipline_warnings`/`approved_plugins_used`/6 hidden Story speakers, added **Market Today**, **Portfolio & Auth** (editable `data/portfolio.json`, live Upstox token check/masked updater, Reports Archive, allowlisted Windows Task Scheduler, Cache Maintenance), full Bench actions (`Sold`/`Audited`/`Note`/`Horizon`), and **Staging-Only Builders** (`Tool Smith`, `Screener Builder`, `Page Profiler`) behind `confirm=true` + `_loopback_origin_guard`.
+  - **Current baseline**: **`206 passed, 2 warnings`** (offline `pytest`).
 
 ---
 

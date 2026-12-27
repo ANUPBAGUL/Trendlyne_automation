@@ -196,4 +196,5 @@ Every browser function attaches to `http://127.0.0.1:9222` (`config.CDP_URL`) vi
   - `tool_promoter.py`: Strict `TIER_A_ALLOWED_IMPORTS` allowlist and `TIER_A_BLOCKED_CALLS`.
   - `tools.py`: Priority-ordered `_cap_snapshot_dict()` compaction protects `red_flag_filings`, `financials_yoy`, `news_reaction`, and `upstox_tech`.
   - `tl_tools/core/rules.py`: Split `tape_1d` and `structural_trend` inside `compute_market_regime()`, added `Date Alignment Note`, deduplicated Gift Nifty headline in `market_pulse.py`.
-  - `pytest.ini`: Includes `tl_tools/approved` (`198 passed, 2 warnings` offline `pytest`).
+  - `pytest.ini`: Includes `tl_tools/approved` (`206 passed, 2 warnings` offline `pytest`).
+- **Dashboard Honesty & Full Feature Parity (`5a1fe3c` → `ceeb26e`)**: `ui_server.py` + `ui/app.js` now sort CSVs by `st_mtime`, propagate real `errors: []`, remove silent `"NEUTRAL"`/`"OK"` defaults, expose **Market Today** & **Portfolio & Auth** (real `data/portfolio.json` editor, Upstox live check/masked updater, Reports Archive, allowlisted Windows Task Scheduler, `cache.db` Maintenance), full Bench actions, `scan_quality` scorecard, and `confirm=true` staging-only Builders (`Tool Smith`, `Screener Builder`, `Page Profiler`). Live watchlist writes stay HITL-gated.

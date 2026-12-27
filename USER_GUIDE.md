@@ -268,7 +268,12 @@ Get-ScheduledTask -TaskName "TrendlynePlatformScout" | Get-ScheduledTaskInfo
 ```powershell
 python -m pytest -q
 ```
-Expected baseline: **`198 passed, 2 warnings`** (covers `tests/` and `tl_tools/approved/`). Follow [TESTING_STRATEGY.md](TESTING_STRATEGY.md) for any coding changes.
+Expected baseline: **`206 passed, 2 warnings`** (covers `tests/` and `tl_tools/approved/`). Follow [TESTING_STRATEGY.md](TESTING_STRATEGY.md) for any coding changes.
+
+### Dashboard Tabs Quick Reference (`http://127.0.0.1:8765`)
+- **Market Today**: Live cached regime (`tape_1d` / `structural_trend`), Global Macro, Tickertape MMI / CNN F&G, 9-sector 1M rotation, ASM/GSM & NSE Events lookup, and one-click public/CDP cache refresh.
+- **Portfolio & Auth**: Editable local `data/portfolio.json` caps, live read-only Upstox token check + masked updater, `exports/*.md` Reports Archive, allowlisted **Windows Task Scheduler** (`TrendlyneBenchTracker`, `TrendlynePlatformScout`), and **Cache Maintenance** (`Clear Expired`, prefix clear, full clear).
+- **Curiosity & Tools**: `Verify (AST+pytest)` per staged tool, `tool_smith` reuse-first search, Trendlyne catalog search, Prompt Memory viewer, and **Staging-Only Builders** (`Tool Smith`, `Screener Builder`, `Page Profiler` — never auto-promote). Live watchlist writes stay strictly inside the Story Replay HITL `y/n` gate.
 
 ### Optional Real Portfolio Caps (`data/portfolio.json`)
 Copy [portfolio.example.json](portfolio.example.json) to `data/portfolio.json` (gitignored) with your real `total_capital_inr`, `cash_pct`, `current_drawdown_pct`, and `holdings` to activate deterministic drawdown, sector-concentration, cash-floor, max-position, and single-stock add-on caps across both daily scans and **Research This Stock**.
