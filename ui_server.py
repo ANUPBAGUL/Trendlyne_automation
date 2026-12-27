@@ -743,19 +743,20 @@ def api_stocks():
 
 
 def _lookup_csv_row(sym: str) -> tuple[dict[str, Any] | None, str, str]:
-    """Search exported CSVs by mtime (newest first) for `sym` to retrieve latest row + ISIN."""
+    """Search exported CSVs by mtime (newest first) across NSE Code AND BSE Code for `sym`."""
     for csv_fp in _list_export_csvs_newest():
         try:
             df = pd.read_csv(csv_fp)
             df.columns = [" ".join(str(c).split()) for c in df.columns]
-            code_col = "NSE Code" if "NSE Code" in df.columns else ("BSE Code" if "BSE Code" in df.columns else None)
-            if not code_col:
-                continue
-            hit = df[df[code_col].astype(str).str.replace(".0", "", regex=False).str.strip().str.upper() == sym]
-            if not hit.empty:
-                raw_d = hit.iloc[0].to_dict()
-                clean = {k: (None if pd.isna(v) else v) for k, v in raw_d.items()}
-                return clean, csv_fp.name, str(clean.get("ISIN") or "").strip()
+            for code_col in ("NSE Code", "BSE Code"):
+                if code_col not in df.columns:
+                    continue
+                norm = df[code_col].astype(str).str.replace(r"\.0$", "", regex=True).str.strip().str.upper()
+                hit = df[norm == sym]
+                if not hit.empty:
+                    raw_d = hit.iloc[0].to_dict()
+                    clean = {k: (None if pd.isna(v) else v) for k, v in raw_d.items()}
+                    return clean, csv_fp.name, str(clean.get("ISIN") or "").strip()
         except Exception as exc:
             logger.warning("Failed reading CSV %s while looking up %s: %s", csv_fp.name, sym, exc)
             continue
@@ -1038,9 +1039,15 @@ def api_shortlist():
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
                 """
-                SELECT * FROM journal_entries
-                WHERE action IN ('PRIORITY_WATCHLIST', 'ADD_TO_WATCHLIST', 'TRACK_WAIT_FOR_ENTRY', 'ALERT_ONLY', 'VERIFY_GAP')
-                ORDER BY id DESC
+                SELECT j.*
+                FROM journal_entries j
+                INNER JOIN (
+                    SELECT UPPER(ticker) AS ut, MAX(id) AS max_id
+                    FROM journal_entries
+                    GROUP BY UPPER(ticker)
+                ) latest ON j.id = latest.max_id
+                WHERE j.action IN ('PRIORITY_WATCHLIST', 'ADD_TO_WATCHLIST', 'TRACK_WAIT_FOR_ENTRY', 'ALERT_ONLY', 'VERIFY_GAP')
+                ORDER BY j.id DESC
                 """
             ).fetchall()
     except Exception as exc:
@@ -1550,23 +1557,29 @@ def api_single_stock_research(ticker: str, req: SingleResearchRequest):
 
 
 def _read_cache_entry_with_meta(key: str) -> tuple[dict[str, Any] | None, dict[str, Any]]:
-    meta = {"key": key, "present": False, "age_hours": None, "cached_at": ""}
+    meta = {"key": key, "present": False, "age_hours": None, "cached_at": "", "expired": False, "expired_mins": None}
     if not CACHE_DB.is_file():
         return None, meta
     try:
         with sqlite3.connect(str(CACHE_DB), timeout=5.0) as conn:
-            row = conn.execute(
-                "SELECT payload_json, created_at FROM cache_entries WHERE key = ?", (key,)
-            ).fetchone()
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(cache_entries)").fetchall()}
+            sel = "payload_json, created_at, expires_at" if "expires_at" in cols else "payload_json, created_at, NULL"
+            row = conn.execute(f"SELECT {sel} FROM cache_entries WHERE key = ?", (key,)).fetchone()
         if not row:
             return None, meta
         payload = json.loads(row[0])
         ca = float(row[1]) if row[1] else None
+        exp = float(row[2]) if row[2] is not None else None
+        now = time.time()
+        expired = bool(exp is not None and exp <= now)
+        exp_mins = round((now - exp) / 60.0) if expired and exp is not None else None
         meta = {
             "key": key,
             "present": True,
-            "age_hours": round(max(0.0, (time.time() - ca) / 3600.0), 1) if ca else None,
+            "age_hours": round(max(0.0, (now - ca) / 3600.0), 1) if ca else None,
             "cached_at": datetime.fromtimestamp(ca).isoformat(timespec="minutes") if ca else "",
+            "expired": expired,
+            "expired_mins": exp_mins,
         }
         return payload, meta
     except Exception as exc:

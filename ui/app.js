@@ -1928,6 +1928,23 @@ async function renderMarketView() {
   if ((reg.missing_signals || []).length) {
     host.appendChild(renderErrorBanner([`Missing regime signals: ${reg.missing_signals.join(", ")}`], "Incomplete Regime"));
   }
+  const expiredFeeds = Object.entries(cm)
+    .filter(([, meta]) => meta?.expired)
+    .map(([name, meta]) => `${name} (${meta.expired_mins != null ? `${meta.expired_mins}m` : ""} past TTL)`.replace("()", ""));
+  if (expiredFeeds.length) {
+    host.appendChild(el("div", { class: "gap-banner" }, [
+      el("strong", { text: "Expired Cache (Stale): " }),
+      document.createTextNode(`${expiredFeeds.join(" · ")} — click Refresh to update.`),
+    ]));
+  }
+  const mpDate = String(mp.captured_at || "").slice(0, 10);
+  const eodDate = String(mp.broad_indices_as_of || "").slice(0, 10);
+  if (mpDate && eodDate && mpDate !== eodDate) {
+    host.appendChild(el("div", { class: "gap-banner" }, [
+      el("strong", { text: "Date Alignment Note: " }),
+      document.createTextNode(`Trendlyne pulse is ${mpDate}; Upstox completed EOD bars are ${eodDate}.`),
+    ]));
+  }
 
   // Trendlyne Pulse summary (Indices, Breadth, FII/DII, 52W Extremes)
   const idxEntries = Object.entries(mp.indices || {});

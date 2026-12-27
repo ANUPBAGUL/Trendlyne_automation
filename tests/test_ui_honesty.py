@@ -204,4 +204,30 @@ def test_market_computes_days_away_and_backtests_strips_ui_noise(tmp_path: Path,
     assert "Click here" not in out["blockers"]["m"]
 
 
+def test_lookup_csv_row_checks_bse_code_when_nse_code_blank(tmp_path: Path, monkeypatch):
+    csv_fp = tmp_path / "quality_growth_20261227_215313.csv"
+    csv_fp.write_text(
+        "NSE Code,BSE Code,ISIN,PE TTM\n,534535.0,INE958L01034,6.47\nJAYBARMARU,520066,INE571B01028,7.76\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ui_server.config, "EXPORTS_DIR", tmp_path)
+    row, src, isin = ui_server._lookup_csv_row("534535")
+    assert src == "quality_growth_20261227_215313.csv"
+    assert row is not None and float(row["PE TTM"]) == 6.47
+    assert isin == "INE958L01034"
+
+
+def test_shortlist_excludes_tickers_whose_latest_verdict_is_skip_or_no_action(tmp_path: Path, monkeypatch):
+    jdb = tmp_path / "journal.db"
+    j = ResearchJournal(jdb)
+    j.log_entries("t1", [{"ticker": "DOWNGRADED", "action": "ALERT_ONLY", "conviction_score": 7, "track": "swing"}])
+    j.log_entries("t2", [{"ticker": "DOWNGRADED", "action": "SKIP", "conviction_score": 2, "track": "swing"}])
+    j.log_entries("t1", [{"ticker": "ACTIVE", "action": "TRACK_WAIT_FOR_ENTRY", "conviction_score": 6, "track": "long_term"}])
+    monkeypatch.setattr(ui_server, "JOURNAL_DB", jdb)
+    sl = ui_server.api_shortlist()
+    all_tickers = [x["ticker"] for arr in sl["buckets"].values() for x in arr]
+    assert all_tickers == ["ACTIVE"]
+
+
+
 
