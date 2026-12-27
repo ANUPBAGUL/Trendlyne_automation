@@ -25,7 +25,7 @@ if (-not (Test-Path $LogDir)) {
 $LogFile = Join-Path $LogDir "bench_runs.log"
 $Timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
 
-$ArgsList = @("bench_tracker.py", "--sync", "--check")
+$ArgsList = @("bench_tracker.py", "--sync", "--check", "--skip-if-unchanged")
 if ($Telegram) {
     $ArgsList += "--telegram"
 }

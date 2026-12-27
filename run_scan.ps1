@@ -12,6 +12,7 @@ param(
     [string]$Goal = "Find high-durability Indian stocks with strong ROE, reasonable PE, and positive momentum",
     [switch]$DryRun,
     [switch]$ReportOnly,
+    [switch]$SkipIfUnchanged,
     [switch]$RegisterDailyTask,
     [string]$TaskTime = "16:00"
 )
@@ -25,7 +26,7 @@ $Port       = 9222
 if ($RegisterDailyTask) {
     $ScriptPath = $MyInvocation.MyCommand.Path
     $TaskName = "TrendlyneDailyResearchScan"
-    $Action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$ScriptPath`" -DryRun -ReportOnly"
+    $Action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$ScriptPath`" -DryRun -ReportOnly -SkipIfUnchanged"
     $Trigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday,Tuesday,Wednesday,Thursday,Friday -At $TaskTime
     $Settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
     Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Force | Out-Null
@@ -87,6 +88,9 @@ if ($DryRun) {
 }
 if ($ReportOnly) {
     $ArgsList += "--report-only"
+}
+if ($SkipIfUnchanged) {
+    $ArgsList += "--skip-if-unchanged"
 }
 
 Write-Host "[run_scan] Running: $PythonExe $($ArgsList -join ' ')"

@@ -1123,6 +1123,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sync", action="store_true", help="Auto-enroll A/B vetted picks from journal.db")
     parser.add_argument("--backfill-rules", action="store_true", help="Infer structured trigger_rule JSON on legacy blank rows")
     parser.add_argument("--check", action="store_true", help="Evaluate active bench against completed EOD candles")
+    parser.add_argument("--skip-if-unchanged", action="store_true", help="Skip check when no new NIFTY 50 daily bar exists (auto-skips NSE holidays)")
     parser.add_argument("--telegram", action="store_true", help="Send Telegram alert on real state transitions")
     parser.add_argument("--list", action="store_true", help="List tracked positions")
     parser.add_argument("--buy", metavar="TICKER", help="Mark ticker as HOLDING")
@@ -1144,8 +1145,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.archive:
         print("[bench] archive:", json.dumps(bt.apply_user_action(args.archive, "archive", note=args.note)))
     if args.check:
+        gate = None
+        if args.skip_if_unchanged:
+            gate = upstox_data.check_market_session_changed(scope="bench")
+            print(f"[market_gate] {gate['reason']}")
+            if gate.get("changed") is False:
+                return 0
         res = bt.run_check(regime_stance=_detect_current_regime(), send_telegram=args.telegram)
         print("[bench] check:", json.dumps(res, indent=2))
+        if res.get("status") == "ok" and gate and gate.get("latest_bar_date"):
+            upstox_data.mark_market_session_seen("bench", gate["latest_bar_date"], close=gate.get("latest_close"))
     if args.list or not any([args.sync, args.check, args.buy, args.sell, args.archive]):
         rows = bt.list_positions()
         print(f"Tracking Bench ({len(rows)} active):")

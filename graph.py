@@ -2256,12 +2256,24 @@ def main() -> int:
         default="auto",
         help="Investment timeline profile (auto|swing_1w|positional_1m|long_term)",
     )
+    parser.add_argument(
+        "--skip-if-unchanged",
+        action="store_true",
+        help="Skip scan if no new NIFTY 50 daily bar exists (auto-skips NSE holidays & weekends, 0 LLM/CDP cost)",
+    )
     parser.add_argument("--yes", action="store_true", help="Auto-approve prompt (use with caution)")
     args = parser.parse_args()
 
     if args.resume and not args.thread_id:
         print("[ERROR] --resume requires --thread-id <ID>.")
         return 1
+
+    gate_info: dict[str, Any] | None = None
+    if args.skip_if_unchanged and not args.resume:
+        gate_info = upstox_data.check_market_session_changed(scope="scan")
+        print(f"[market_gate] {gate_info['reason']}")
+        if gate_info.get("changed") is False:
+            return 0
 
     thread_id = args.thread_id or f"scan_{datetime.now():%Y%m%d_%H%M%S}"
     run_cfg = {"configurable": {"thread_id": thread_id}}
@@ -2312,6 +2324,14 @@ def main() -> int:
             except Exception as exc:
                 print(f"[journal] warning: failed to persist entries: {exc}")
 
+        def _mark_session() -> None:
+            if gate_info and gate_info.get("latest_bar_date"):
+                upstox_data.mark_market_session_seen("scan", gate_info["latest_bar_date"], close=gate_info.get("latest_close"))
+            elif not args.resume:
+                nt = (state_vals.get("market_pulse") or {}).get("nifty_trend") or {}
+                if nt.get("as_of"):
+                    upstox_data.mark_market_session_seen("scan", str(nt["as_of"]), close=nt.get("ltp"))
+
         if "executor" in (snapshot.next or ()):
             _print_approval_table(state_vals)
             resume_cmd = f"python graph.py --thread-id {thread_id} --resume"
@@ -2330,6 +2350,7 @@ def main() -> int:
                 logs.append(f"[REPORT_ONLY] {alert_status}")
                 app.update_state(run_cfg, {"execution_logs": logs})
                 _persist_journal("pending_report_only")
+                _mark_session()
                 print(f"[graph] Report-only mode complete: {alert_status}")
                 return 0
 
@@ -2342,6 +2363,7 @@ def main() -> int:
                 print("[graph] Approved! Running executor ...")
                 final = app.invoke(None, config=run_cfg)
                 _persist_journal("approved")
+                _mark_session()
                 print("\n=== EXECUTION COMPLETE ===")
                 for line in final.get("execution_logs", [])[-8:]:
                     print(f"  {line}")

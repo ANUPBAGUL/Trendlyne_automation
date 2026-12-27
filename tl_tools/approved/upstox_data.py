@@ -615,3 +615,89 @@ def check_radar_price_triggers(
         if reasons:
             fired.append({"ticker": ticker, "trigger": trigger, "reasons": reasons})
     return fired
+
+
+TTL_SESSION_MARKER_SEC = 365 * 24 * 60 * 60  # 1 year
+
+
+def check_market_session_changed(
+    scope: str = "scan",
+    *,
+    cache: TTLCache | None = None,
+    candle_fetcher: Callable[[], tuple[list[dict[str, Any]], str]] | None = None,
+) -> dict[str, Any]:
+    """Holiday-free session gate: compares latest live NIFTY 50 bar date vs last processed date.
+
+    Fail-open on Upstox errors (`changed=None`) so expired tokens never silently skip forever.
+    """
+    c = cache if cache is not None else TTLCache()
+    key = f"meta:last_market_bar:{scope}"
+    prev_raw = c.get(key)
+    last_seen = str((prev_raw or {}).get("bar_date") or "").strip()[:10] if isinstance(prev_raw, dict) else ""
+
+    if candle_fetcher is not None:
+        candles, st = candle_fetcher()
+    else:
+        candles, st = fetch_daily_candles(NIFTY50_KEY, days=14, cache=None)
+
+    if st != "ok" or not candles:
+        return {
+            "changed": None,
+            "status": "unavailable",
+            "latest_bar_date": "",
+            "last_seen_bar_date": last_seen,
+            "latest_close": None,
+            "reason": f"NIFTY50 bar check unavailable (status={st}); proceeding fail-open.",
+        }
+
+    latest = candles[-1]
+    latest_date = str(latest.get("date") or "")[:10]
+    latest_close = latest.get("close")
+
+    if not latest_date:
+        return {
+            "changed": None,
+            "status": "unavailable",
+            "latest_bar_date": "",
+            "last_seen_bar_date": last_seen,
+            "latest_close": None,
+            "reason": "Latest NIFTY50 candle missing date; proceeding fail-open.",
+        }
+
+    if last_seen and latest_date <= last_seen:
+        return {
+            "changed": False,
+            "status": "holiday_or_unchanged",
+            "latest_bar_date": latest_date,
+            "last_seen_bar_date": last_seen,
+            "latest_close": latest_close,
+            "reason": f"Holiday/no new trading session (latest NIFTY50 bar {latest_date} <= last seen {last_seen}).",
+        }
+
+    return {
+        "changed": True,
+        "status": "new_session",
+        "latest_bar_date": latest_date,
+        "last_seen_bar_date": last_seen,
+        "latest_close": latest_close,
+        "reason": f"New trading session detected (latest NIFTY50 bar {latest_date} > last seen '{last_seen or 'none'}').",
+    }
+
+
+def mark_market_session_seen(
+    scope: str,
+    bar_date: str,
+    *,
+    close: float | None = None,
+    cache: TTLCache | None = None,
+) -> None:
+    """Persist the latest completed market session bar date after a successful run."""
+    dt = str(bar_date or "").strip()[:10]
+    if not dt:
+        return
+    c = cache if cache is not None else TTLCache()
+    c.set(
+        f"meta:last_market_bar:{scope}",
+        {"bar_date": dt, "close": close, "marked_at": datetime.now().isoformat(timespec="seconds")},
+        ttl_sec=TTL_SESSION_MARKER_SEC,
+    )
