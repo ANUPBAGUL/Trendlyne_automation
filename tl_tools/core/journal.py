@@ -63,7 +63,75 @@ class ResearchJournal:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_journal_ticker ON journal_entries(ticker)"
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS scan_quality (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    thread_id TEXT NOT NULL,
+                    run_date TEXT NOT NULL,
+                    screener TEXT DEFAULT '',
+                    regime TEXT DEFAULT 'NEUTRAL',
+                    regime_data_quality TEXT DEFAULT 'unknown',
+                    missing_signals_count INTEGER DEFAULT 0,
+                    eval_count INTEGER DEFAULT 0,
+                    ltp_populated_pct REAL DEFAULT 0.0,
+                    sector_populated_pct REAL DEFAULT 0.0,
+                    trigger_rule_pct REAL DEFAULT 0.0,
+                    verifier_flags_count INTEGER DEFAULT 0,
+                    critic_downgrades_count INTEGER DEFAULT 0,
+                    discipline_warnings_count INTEGER DEFAULT 0,
+                    pages_used INTEGER DEFAULT 0,
+                    max_pages INTEGER DEFAULT 0,
+                    llm_fallback_used INTEGER DEFAULT 0,
+                    commander_overridden INTEGER DEFAULT 0
+                )
+                """
+            )
             conn.commit()
+
+    def log_scan_quality(self, record: dict[str, Any]) -> None:
+        """Record a compact per-scan research-discipline & data-quality scorecard."""
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO scan_quality (
+                    thread_id, run_date, screener, regime, regime_data_quality,
+                    missing_signals_count, eval_count, ltp_populated_pct, sector_populated_pct,
+                    trigger_rule_pct, verifier_flags_count, critic_downgrades_count,
+                    discipline_warnings_count, pages_used, max_pages, llm_fallback_used,
+                    commander_overridden
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(record.get("thread_id") or ""),
+                    str(record.get("run_date") or now_iso),
+                    str(record.get("screener") or ""),
+                    str(record.get("regime") or "NEUTRAL"),
+                    str(record.get("regime_data_quality") or "unknown"),
+                    int(record.get("missing_signals_count") or 0),
+                    int(record.get("eval_count") or 0),
+                    float(record.get("ltp_populated_pct") or 0.0),
+                    float(record.get("sector_populated_pct") or 0.0),
+                    float(record.get("trigger_rule_pct") or 0.0),
+                    int(record.get("verifier_flags_count") or 0),
+                    int(record.get("critic_downgrades_count") or 0),
+                    int(record.get("discipline_warnings_count") or 0),
+                    int(record.get("pages_used") or 0),
+                    int(record.get("max_pages") or 0),
+                    1 if record.get("llm_fallback_used") else 0,
+                    1 if record.get("commander_overridden") else 0,
+                ),
+            )
+            conn.commit()
+
+    def list_scan_quality(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM scan_quality ORDER BY id DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     def log_entries(self, thread_id: str, entries: list[dict[str, Any]]) -> int:
         if not entries:

@@ -33,6 +33,21 @@ BLOCKED_IMPORTS = {
     "marshal",
 }
 BLOCKED_CALL_NAMES = {"eval", "exec", "compile", "__import__"}
+TIER_A_ALLOWED_IMPORTS = {
+    "__future__",
+    "typing",
+    "math",
+    "re",
+    "datetime",
+    "statistics",
+    "collections",
+    "functools",
+    "itertools",
+    "pandas",
+    "tl_tools.core.rules",
+    "tl_tools.core.cache",
+}
+TIER_A_BLOCKED_CALLS = {"open", "getattr", "setattr", "delattr", "globals", "locals", "vars"}
 BLOCKED_ATTR_CALLS = {
     ("os", "system"),
     ("os", "popen"),
@@ -54,7 +69,7 @@ BLOCKED_LITERALS = (
 )
 
 
-def ast_audit_file(py_path: Path) -> list[str]:
+def ast_audit_file(py_path: Path, *, strict_tier_a: bool = False) -> list[str]:
     """Return list of security violations found via static AST analysis."""
     source = py_path.read_text(encoding="utf-8")
     violations: list[str] = []
@@ -70,16 +85,23 @@ def ast_audit_file(py_path: Path) -> list[str]:
                 top = alias.name.split(".")[0]
                 if top in BLOCKED_IMPORTS:
                     violations.append(f"Blocked import '{alias.name}' (line {node.lineno})")
+                elif strict_tier_a and alias.name not in TIER_A_ALLOWED_IMPORTS:
+                    violations.append(f"TIER_A import '{alias.name}' not in allowlist (line {node.lineno})")
         elif isinstance(node, ast.ImportFrom):
-            top = (node.module or "").split(".")[0]
+            mod = node.module or ""
+            top = mod.split(".")[0]
             if top in BLOCKED_IMPORTS:
-                violations.append(f"Blocked import from '{node.module}' (line {node.lineno})")
+                violations.append(f"Blocked import from '{mod}' (line {node.lineno})")
+            elif strict_tier_a and mod not in TIER_A_ALLOWED_IMPORTS:
+                violations.append(f"TIER_A import from '{mod}' not in allowlist (line {node.lineno})")
             for alias in node.names:
                 if alias.name == "add_to_trendlyne_watchlist":
                     violations.append(f"Blocked mutation import '{alias.name}' (line {node.lineno})")
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id in BLOCKED_CALL_NAMES:
                 violations.append(f"Blocked call '{node.func.id}()' (line {node.lineno})")
+            elif strict_tier_a and isinstance(node.func, ast.Name) and node.func.id in TIER_A_BLOCKED_CALLS:
+                violations.append(f"TIER_A blocked call '{node.func.id}()' (line {node.lineno})")
             elif isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
                 pair = (node.func.value.id, node.func.attr)
                 if pair in BLOCKED_ATTR_CALLS:
@@ -142,8 +164,10 @@ def validate_staged_tool(
     if errors:
         return {"tool_name": tool_name, "passed": False, "errors": errors}
 
-    # 1. AST security check on tool.py
-    errors.extend(f"[AST] {v}" for v in ast_audit_file(tool_dir / "tool.py"))
+    # 1. AST security check on tool.py (strict allowlist for TIER_A pure filters)
+    risk_tier = classify_risk_tier(tool_dir)
+    is_tier_a = risk_tier == "TIER_A_PURE_FILTER"
+    errors.extend(f"[AST] {v}" for v in ast_audit_file(tool_dir / "tool.py", strict_tier_a=is_tier_a))
 
     # 2. Syntax compile check
     for fname in ("tool.py", "test_tool.py"):

@@ -561,8 +561,10 @@ def _cap_snapshot_dict(snapshot: dict[str, Any], max_chars: int) -> dict[str, An
     def _cur_len() -> int:
         return len(json.dumps(snapshot, ensure_ascii=False))
 
+    # Priority-tiered compaction: drop generic headlines and duplicate DVM prose first,
+    # keeping technicals (RSI/MACD/52W fall) and structured risk/financial fields intact.
     if _cur_len() > max_chars:
-        for field in ("recent_triggers", "technicals_summary", "ownership_summary", "dvm_summary"):
+        for field in ("recent_triggers", "dvm_summary", "ownership_summary", "technicals_summary"):
             val = snapshot.get(field)
             if isinstance(val, list):
                 while val and _cur_len() > max_chars:
@@ -573,7 +575,7 @@ def _cap_snapshot_dict(snapshot: dict[str, Any], max_chars: int) -> dict[str, An
                     snapshot[field] = val
 
     if _cur_len() > max_chars:
-        for field in ("recent_triggers", "technicals_summary", "ownership_summary", "dvm_summary"):
+        for field in ("recent_triggers", "dvm_summary", "ownership_summary", "technicals_summary"):
             if field in snapshot and _cur_len() > max_chars:
                 snapshot[field] = [] if isinstance(snapshot[field], list) else str(snapshot[field])[:80]
 

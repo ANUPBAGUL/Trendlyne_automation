@@ -7,6 +7,10 @@ from typing import Any
 
 # Matches standalone numeric literals (skips slash-scores like "7/10" handled separately)
 _NUMBER_RE = re.compile(r"(?<![A-Za-z0-9/])([+-]?\d+(?:,\d{3})*(?:\.\d+)?)\s*(%|x|cr\.?)?", re.I)
+_ZONE_PRICE_RE = re.compile(r"(?<!\d)(\d{1,6}(?:,\d{3})*(?:\.\d+)?)(?!\s*%|\s*x|\s*(?:dma|sma|ema|rsi)\b)", re.I)
+_VOL_PROSE_RE = re.compile(r"\b(?:higher\s+vol(?:umes?)?|vol(?:ume)?\s+spike|strong\s+vol(?:ume)?|with\s+vol(?:ume)?|high\s+vol(?:ume)?|vol(?:ume)?\s*>|vol(?:ume)?\s*above)\b", re.I)
+_HIGH_52W_PROSE_RE = re.compile(r"\b52\s*[- ]?\s*(?:w|wk|week)\s*high\b", re.I)
+_BREAKOUT_INTENT_RE = re.compile(r"\b(?:reclaim|breakout|break\s+above|above|cross(?:es)?|trigger)\b", re.I)
 _YEAR_RANGE = range(2015, 2036)
 _SCORE_RATIO_RE = re.compile(r"\b\d{1,3}(?:\.\d+)?\s*/\s*(?:10|100)\b")
 _CONTEXT_COUNT_RE = re.compile(
@@ -113,6 +117,70 @@ def _find_contradictions(text: str, bundle: dict[str, Any]) -> list[str]:
     return issues
 
 
+def _check_trade_plan_discipline(
+    updated: dict[str, Any],
+    evidence_bundle: dict[str, Any],
+) -> tuple[list[str], list[str]]:
+    """Deterministic checks for entry_zone realism and trigger_rule vs prose alignment.
+
+    Returns (contradictions, discipline_warnings).
+    """
+    contradictions: list[str] = []
+    warnings: list[str] = []
+    snap = evidence_bundle.get("snapshot") or {}
+    ut = snap.get("upstox_tech") or {}
+    ltp_raw = ut.get("ltp") if ut.get("ltp") is not None else snap.get("ltp")
+    ltp_f: float | None = None
+    if ltp_raw is not None:
+        try:
+            val = float(ltp_raw)
+            if val > 0:
+                ltp_f = val
+        except (TypeError, ValueError):
+            ltp_f = None
+
+    # 1. entry_zone sanity check vs LTP (catches CHENNPETRO '1350-1365' when LTP=1159.40)
+    entry_zone = str(updated.get("entry_zone") or "").strip()
+    if entry_zone and ltp_f is not None and not _BREAKOUT_INTENT_RE.search(entry_zone):
+        prices: list[float] = []
+        for m in _ZONE_PRICE_RE.finditer(entry_zone):
+            try:
+                p = float(m.group(1).replace(",", ""))
+                if p > 0:
+                    prices.append(p)
+            except ValueError:
+                continue
+        if prices:
+            lo_px = min(prices)
+            if lo_px > ltp_f * 1.08:
+                contradictions.append(
+                    f"Unrealistic entry_zone '{entry_zone}' sits >8% above LTP {ltp_f:.2f} without breakout/reclaim qualifier"
+                )
+
+    # 2. trigger_rule vs revisit_trigger prose alignment (0 LLM tokens)
+    prose = str(updated.get("revisit_trigger") or "").strip()
+    rule = updated.get("trigger_rule")
+    if prose and isinstance(rule, dict):
+        kind = str(rule.get("kind") or "").strip().lower()
+        min_vol = rule.get("min_vol_ratio")
+        # SKMEGGPROD: prose demanded higher volume while rule dropped min_vol_ratio
+        if _VOL_PROSE_RE.search(prose) and kind != "vol_ratio_above" and min_vol is None:
+            warnings.append("trigger_missing_volume_filter: prose asks for volume confirmation but trigger_rule omits min_vol_ratio")
+        # MONOLITH: prose says 52W high while rule fell back to manual_fundamental
+        if _HIGH_52W_PROSE_RE.search(prose) and kind == "manual_fundamental":
+            warnings.append("trigger_should_be_price: prose specifies 52W high breakout but trigger_rule is manual_fundamental")
+        # LUMAXTECH: prose says 'pullback' to DMA while price is already >8% above that DMA
+        if "pullback" in prose.lower() and kind == "dma_reclaim":
+            dma_n = rule.get("dma")
+            pct_vs_dma = ut.get(f"pct_vs_dma{dma_n}") if dma_n in (20, 50, 200) else None
+            if isinstance(pct_vs_dma, (int, float)) and float(pct_vs_dma) > 8.0:
+                warnings.append(
+                    f"trigger_already_extended: prose asks for {dma_n}DMA pullback but LTP is +{float(pct_vs_dma):.1f}% above {dma_n}DMA"
+                )
+
+    return contradictions, warnings
+
+
 def verify_evaluation(
     evaluation: dict[str, Any],
     evidence_bundle: dict[str, Any],
@@ -179,6 +247,8 @@ def verify_evaluation(
                 )
         except (TypeError, ValueError):
             pass
+    plan_contradictions, discipline_warnings = _check_trade_plan_discipline(updated, evidence_bundle)
+    contradictions.extend(plan_contradictions)
     contradictions = list(dict.fromkeys(contradictions))
 
     # 4. Hard deterministic action caps (override LLM recommendation unconditionally)
@@ -272,6 +342,7 @@ def verify_evaluation(
         "unverified_numbers": unverified_nums,
         "invalid_sources": invalid_sources,
         "contradictions": contradictions,
+        "discipline_warnings": discipline_warnings,
         "missing_verified_snapshot": not has_verified_snapshot,
         "critical_red_flag": has_critical_flag,
         "gate_reasons": gate_reasons,

@@ -315,7 +315,37 @@ def persist_journal_from_state(
                 "user_decision": decision,
             }
         )
-    return journal.log_entries(thread_id, entries)
+    count = journal.log_entries(thread_id, entries)
+    try:
+        n_ev = max(1, len(entries))
+        regime_d = state_vals.get("market_regime") or {}
+        ver_res = state_vals.get("verification_results") or []
+        logs_list = state_vals.get("execution_logs") or []
+        journal.log_scan_quality(
+            {
+                "thread_id": thread_id,
+                "screener": state_vals.get("selected_screener", ""),
+                "regime": regime_stance,
+                "regime_data_quality": regime_d.get("data_quality", "unknown"),
+                "missing_signals_count": len(regime_d.get("missing_signals") or []),
+                "eval_count": len(entries),
+                "ltp_populated_pct": round(100.0 * sum(1 for x in entries if x.get("ltp_at_call") is not None) / n_ev, 1),
+                "sector_populated_pct": round(100.0 * sum(1 for x in entries if x.get("sector")) / n_ev, 1),
+                "trigger_rule_pct": round(100.0 * sum(1 for x in entries if x.get("trigger_rule_json")) / n_ev, 1),
+                "verifier_flags_count": sum(1 for v in ver_res if not v.get("passed") or v.get("action_downgraded")),
+                "critic_downgrades_count": sum(
+                    1 for v in ver_res if any("critic_" in str(r) for r in (v.get("gate_reasons") or []))
+                ),
+                "discipline_warnings_count": sum(len(v.get("discipline_warnings") or []) for v in ver_res),
+                "pages_used": int(state_vals.get("page_loads_used") or 0),
+                "max_pages": int(state_vals.get("max_page_loads") or config.LIMITS.get("max_page_loads", 18)),
+                "llm_fallback_used": bool(state_vals.get("llm_fallback_used")),
+                "commander_overridden": any("guardrail overrode" in str(ln) for ln in logs_list),
+            }
+        )
+    except Exception as exc:
+        print(f"[journal] warning: failed to log scan_quality: {exc}")
+    return count
 
 
 def _merge_evaluations_by_ticker(
@@ -743,7 +773,11 @@ def format_markdown_report(state: ResearchState, execution_logs: list[str] | Non
             lines.append("")
 
     if ver_results:
-        flagged = [v for v in ver_results if not v.get("passed") or v.get("action_downgraded")]
+        flagged = [
+            v
+            for v in ver_results
+            if not v.get("passed") or v.get("action_downgraded") or v.get("discipline_warnings")
+        ]
         lines.append("## Verification Guard Summary")
         lines.append("")
         if not flagged:
@@ -753,6 +787,8 @@ def format_markdown_report(state: ResearchState, execution_logs: list[str] | Non
                 parts = []
                 if v.get("dropped_unknown_ticker"):
                     parts.append("dropped unknown ticker")
+                if v.get("discipline_warnings"):
+                    parts.append(f"discipline warnings: {'; '.join(v['discipline_warnings'])}")
                 if v.get("unverified_numbers"):
                     parts.append(f"unverified numbers {v['unverified_numbers']}")
                 if v.get("invalid_sources"):
@@ -1480,7 +1516,12 @@ def build_graph(
                     tech_by_ticker: dict[str, dict[str, Any]] = {}
                     for idx, snap in enumerate(snapshots):
                         t = str(snap.get("ticker", "")).strip().upper()
-                        key = upstox_data.resolve_instrument_key(t, isin=isin_by_ticker.get(t))
+                        isin = str(isin_by_ticker.get(t) or "").strip().upper()
+                        # BSE-only numeric codes use BSE_EQ|<ISIN> (matching bench_tracker.py)
+                        if t.isdigit() and re.match(r"^[A-Z]{2}[A-Z0-9]{9}\d$", isin):
+                            key = f"BSE_EQ|{isin}"
+                        else:
+                            key = upstox_data.resolve_instrument_key(t, isin=isin or None)
                         if not key:
                             continue
                         sc, sc_status = upstox_data.fetch_daily_candles(key, days=365, cache=c_store)

@@ -184,6 +184,8 @@ def parse_market_pulse_from_text(
     seen: set[str] = set()
     for ln in lines:
         low = ln.lower()
+        if (gift_note and ln == gift_note) or "gift nifty is trading" in low:
+            continue
         if any(k in low for k in ("nifty", "sensex", "rbi", "fii", "bags ", "order", "results", "rally", "rallies", "slumps", "markets")):
             if 28 <= len(ln) <= 180 and ln not in seen and "%" not in ln[-4:] and "|" not in ln and not re.search(r"\bfii\s+net\b", low):
                 headlines.append(ln)

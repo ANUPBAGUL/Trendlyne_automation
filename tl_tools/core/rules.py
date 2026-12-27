@@ -125,6 +125,8 @@ def compute_market_regime(pulse: dict[str, Any] | None) -> dict[str, Any]:
         return {
             "stance": "NEUTRAL",
             "score": 0.0,
+            "tape_1d": "unknown",
+            "structural_trend": "unknown",
             "reasons": ["Market pulse unavailable; defaulting to cautious NEUTRAL stance."],
             "data_quality": "missing",
         }
@@ -231,14 +233,52 @@ def compute_market_regime(pulse: dict[str, Any] | None) -> dict[str, Any]:
         else:
             reasons.append(f"US CNN F&G {cnn_val:.1f} ({rating})")
 
+    gm_bd = ((pulse.get("global_macro") or {}).get("backdrop") or {})
+    if gm_bd.get("stance"):
+        reasons.append(f"Global macro backdrop: {gm_bd['stance']}")
+
     if signals == 0:
         return {
             "stance": "NEUTRAL",
             "score": 0.0,
+            "tape_1d": "unknown",
+            "structural_trend": "unknown",
             "reasons": ["No usable numeric regime signals in market pulse."],
             "data_quality": "empty",
             "missing_signals": ["index", "breadth", "india_vix", "fii_dii", "nifty_trend", "tickertape_mmi"],
         }
+
+    # Separate 1-day tape vs multi-week structural trend strictly from real observed inputs
+    tape_signals = 0
+    tape_score = 0.0
+    if nifty_move is not None:
+        tape_signals += 1
+        tape_score += 1.0 if nifty_move >= 0.5 else (-1.0 if nifty_move <= -0.5 else 0.0)
+    if ratio is not None:
+        tape_signals += 1
+        tape_score += 1.0 if ratio >= 1.3 else (-1.0 if ratio <= 0.75 else 0.0)
+    if fii is not None:
+        tape_signals += 1
+        tape_score += 0.75 if fii >= 1000 else (-0.75 if fii <= -1500 else 0.0)
+    tape_1d = (
+        "unknown"
+        if tape_signals == 0
+        else ("RISK_ON" if tape_score >= 1.0 else ("RISK_OFF" if tape_score <= -1.0 else "NEUTRAL"))
+    )
+
+    struct_signals = 0
+    struct_score = 0.0
+    if vs_50 is not None and vs_200 is not None:
+        struct_signals += 1
+        struct_score += 1.0 if (vs_50 > 0 and vs_200 > 0) else (-1.0 if (vs_50 < 0 and vs_200 < 0) else 0.0)
+    if vix is not None:
+        struct_signals += 1
+        struct_score += 0.5 if vix <= 14.0 else (-1.0 if vix >= 20.0 else 0.0)
+    structural_trend = (
+        "unknown"
+        if struct_signals == 0
+        else ("BULLISH" if struct_score >= 1.0 else ("BEARISH" if struct_score <= -1.0 else "NEUTRAL"))
+    )
 
     missing_signals: list[str] = []
     if nifty_move is None:
@@ -266,6 +306,8 @@ def compute_market_regime(pulse: dict[str, Any] | None) -> dict[str, Any]:
     return {
         "stance": stance,
         "score": round(score, 2),
+        "tape_1d": tape_1d,
+        "structural_trend": structural_trend,
         "reasons": reasons,
         "data_quality": quality,
         "missing_signals": missing_signals,
@@ -320,11 +362,19 @@ def format_market_context_brief(
     dq = r.get("data_quality", "missing")
     miss = r.get("missing_signals") or []
     miss_txt = f" | missing={','.join(miss)}" if miss else ""
-    lines.append(f"Regime: {stance} (score={score}, quality={dq}{miss_txt})")
+    sub_bits: list[str] = []
+    if r.get("tape_1d") and r.get("tape_1d") != "unknown":
+        sub_bits.append(f"tape_1d={r['tape_1d']}")
+    if r.get("structural_trend") and r.get("structural_trend") != "unknown":
+        sub_bits.append(f"structural={r['structural_trend']}")
+    sub_txt = f", {', '.join(sub_bits)}" if sub_bits else ""
+    lines.append(f"Regime: {stance} (score={score}{sub_txt}, quality={dq}{miss_txt})")
 
+    pulse_dt = str(p.get("captured_at") or "")[:10]
     idx = p.get("indices") or {}
     if idx:
-        lines.append("Today Indices: " + ", ".join(f"{k} {v}" for k, v in idx.items()))
+        idx_lbl = f"Today Indices ({pulse_dt})" if pulse_dt else "Today Indices"
+        lines.append(f"{idx_lbl}: " + ", ".join(f"{k} {v}" for k, v in idx.items()))
     if p.get("gift_nifty_note"):
         lines.append(f"Gift Nifty: {p['gift_nifty_note']}")
 
@@ -358,11 +408,15 @@ def format_market_context_brief(
 
     sec_rot = p.get("sector_rotation") or []
     if sec_rot:
+        sec_as_of = str(sec_rot[0].get("as_of") or "")
+        sec_lbl = f"Sector Rotation (1M, Upstox {sec_as_of})" if sec_as_of else "Sector Rotation (1M)"
         top3 = ", ".join(f"{s['sector']} {s['ret_1m_pct']:+.1f}%" for s in sec_rot[:3] if s.get("ret_1m_pct") is not None)
         bot3 = ", ".join(f"{s['sector']} {s['ret_1m_pct']:+.1f}%" for s in reversed(sec_rot[-3:]) if s.get("ret_1m_pct") is not None)
-        lines.append(f"Sector Rotation (1M): Leading [{top3}] | Lagging [{bot3}]")
+        lines.append(f"{sec_lbl}: Leading [{top3}] | Lagging [{bot3}]")
+        if pulse_dt and sec_as_of and sec_as_of != pulse_dt:
+            lines.append(f"Date Alignment Note: Trendlyne pulse is {pulse_dt}; Upstox completed EOD bars are {sec_as_of}.")
     elif p.get("weak_sectors") or p.get("top_sectors"):
-        lines.append(f"Sectors: Top={p.get('top_sectors') or []} | Weak={p.get('weak_sectors') or []}")
+        lines.append(f"Sectors (1D Trendlyne): Top={p.get('top_sectors') or []} | Weak={p.get('weak_sectors') or []}")
 
     gm = p.get("global_macro") or {}
     if gm.get("assets"):

@@ -64,7 +64,8 @@ def test_parse_market_pulse_matches_live_trendlyne_multiline_layout():
     assert pulse["indices"]["NIFTY50"] == "-0.09%"
     assert pulse["indices"]["SENSEX"] == "+0.02%"
     assert pulse["fii_dii_net_cr"] == {"fii": -2534.31, "dii": 3331.44}
-    assert any("Gift Nifty" in h for h in pulse["top_headlines"])
+    assert "Gift Nifty" in pulse["gift_nifty_note"]
+    assert all("Gift Nifty is trading" not in h for h in pulse["top_headlines"])
 
 
 def test_registry_and_memory_helpers_are_compact():
