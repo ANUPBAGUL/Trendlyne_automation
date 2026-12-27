@@ -14,14 +14,16 @@ const state = {
 
 const VIEW_META = {
   story: ["Research Story", "Honest step-by-step conversation across nodes, critics, and zero-token guards"],
+  market: ["Market Today", "Cached snapshot of Trendlyne pulse, Upstox rotation, global macro, sentiment, ASM/GSM & NSE events"],
   shortlist: ["Recommended Stocks", "All unique flagged picks grouped by Priority, Radar (Wait-for-Entry), and Alert Only"],
   bench: ["Tracking Bench", "Persistent lifecycle tracker (0 LLM tokens, completed Upstox EOD bars, 2-close hysteresis)"],
   dossier: ["Stock Dossier", "Unified view of cached DVM, Upstox technicals, BSE/NSE filings, Trendlyne tabs, and journal"],
   radar: ["Radar & Audit", "Zero-token Event Radar (priced-in checks) and Cross-Source Forensic Auditor"],
   backtests: ["Backtest Lab", "13.8-year Trendlyne forensic leaderboard (Net 1% RT, Ex-Top5%, Tax, Drawdown & Liquidity)"],
   lab: ["Run Lab", "Launch dry-run or interactive scans with live SSE streaming and single-ticker sandboxes"],
-  curiosity: ["Curiosity & Tool Lab", "Weekly Platform Scout audits, promoted plugins, research frameworks, and staged tools"],
-  journal: ["Journal & Edge", "Multi-horizon thesis tracking, open Radar triggers, and excess return vs NIFTY 50"],
+  portfolio: ["Portfolio & Auth", "Local real portfolio.json caps, read-only Upstox token verification, and Reports Archive"],
+  curiosity: ["Curiosity & Tool Lab", "Weekly Platform Scout audits, tool search, catalog, playbook memory, and staged tools"],
+  journal: ["Journal & Edge", "Multi-horizon thesis tracking, scan quality scorecard, Radar triggers, and excess return vs NIFTY 50"],
 };
 
 function el(tag, attrs = {}, children = []) {
@@ -158,12 +160,14 @@ function switchView(name) {
   clear(document.getElementById("topbar-actions"));
 
   if (name === "story") renderStoryView();
+  else if (name === "market") renderMarketView();
   else if (name === "shortlist") renderShortlistView();
   else if (name === "bench") renderBenchView();
   else if (name === "dossier") renderDossierView(state.activeTicker);
   else if (name === "radar") renderRadarView();
   else if (name === "backtests") renderBacktestsView();
   else if (name === "lab") renderLabView();
+  else if (name === "portfolio") renderPortfolioView();
   else if (name === "curiosity") renderCuriosityView();
   else if (name === "journal") renderJournalView();
 }
@@ -996,6 +1000,59 @@ async function renderBenchView() {
             } catch (e) { toast(e.message, "err"); }
           },
         });
+    const sellBtn = p.bench_state === "HOLDING" || p.bench_state === "EXIT_REVIEW" || p.bench_state === "PROFIT_REVIEW"
+      ? el("button", {
+          class: "danger-btn",
+          style: "padding:4px 8px;font-size:11px;",
+          text: "Sold",
+          onclick: async () => {
+            const raw = window.prompt(`Exit price for ${p.ticker} (default ${p.last_ltp ?? ""}):`, String(p.last_ltp ?? ""));
+            if (raw === null) return;
+            const px = Number(raw);
+            if (!Number.isFinite(px) || px <= 0) return toast("Invalid exit price", "err");
+            try {
+              await api(`/api/bench/${encodeURIComponent(p.ticker)}/action`, { method: "POST", body: JSON.stringify({ action: "sell", price: px }) });
+              toast(`Marked ${p.ticker} SOLD @ ₹${px}`, "ok");
+              renderBenchView();
+            } catch (e) { toast(e.message, "err"); }
+          },
+        })
+      : null;
+    const auditBtn = el("button", {
+      class: "ghost-btn",
+      style: "padding:4px 8px;font-size:11px;",
+      text: "Audited",
+      onclick: async () => {
+        try {
+          await api(`/api/bench/${encodeURIComponent(p.ticker)}/action`, { method: "POST", body: JSON.stringify({ action: "mark_audited" }) });
+          toast(`Refreshed audit date for ${p.ticker}`, "ok");
+          renderBenchView();
+        } catch (e) { toast(e.message, "err"); }
+      },
+    });
+    const noteBtn = el("button", {
+      class: "ghost-btn",
+      style: "padding:4px 8px;font-size:11px;",
+      text: "Note",
+      onclick: async () => {
+        const txt = window.prompt(`Note for ${p.ticker}:`, String(p.user_note || ""));
+        if (txt === null) return;
+        try {
+          await api(`/api/bench/${encodeURIComponent(p.ticker)}/action`, { method: "POST", body: JSON.stringify({ action: "note", note: txt.slice(0, 240) }) });
+          toast(`Saved note for ${p.ticker}`, "ok");
+          renderBenchView();
+        } catch (e) { toast(e.message, "err"); }
+      },
+    });
+    const hzSel = el("select", {
+      style: "padding:2px 4px;font-size:11px;",
+      onchange: async (e) => {
+        try {
+          await api(`/api/bench/${encodeURIComponent(p.ticker)}/action`, { method: "POST", body: JSON.stringify({ action: "note", horizon: e.target.value, note: p.user_note || "" }) });
+          toast(`${p.ticker} horizon -> ${e.target.value}`, "ok");
+        } catch (err) { toast(err.message, "err"); }
+      },
+    }, ["long_term", "positional_1m", "swing_1w"].map((h) => el("option", { value: h, text: h, selected: p.horizon === h ? "selected" : null })));
     const histBtn = el("button", {
       class: "ghost-btn",
       style: "padding:4px 8px;font-size:11px;",
@@ -1057,7 +1114,7 @@ async function renderBenchView() {
       el("td", { class: "mono", text: p.rsi_14 != null ? Number(p.rsi_14).toFixed(1) : "—" }),
       el("td", { class: "mono", text: retCall }),
       el("td", {}, flagsBox),
-      el("td", {}, el("div", { class: "row", style: "gap:4px;" }, [resBtn, buyBtn, archBtn, histBtn])),
+      el("td", {}, el("div", { class: "row", style: "gap:4px;" }, [resBtn, buyBtn, sellBtn, auditBtn, noteBtn, hzSel, archBtn, histBtn])),
     ]));
   }
   host.appendChild(el("div", { class: "table-wrap", style: "margin-top:14px;" }, el("table", {}, [
@@ -1566,6 +1623,18 @@ async function renderCuriosityView() {
         : null,
       el("div", { class: "row" }, [
         el("button", { class: "ghost-btn", style: "padding:5px 10px;font-size:12px;", text: "SPEC.md", onclick: () => openDrawer(`${st.name} — SPEC.md`, st.spec_md) }),
+        el("button", {
+          class: "ghost-btn",
+          style: "padding:5px 10px;font-size:12px;",
+          text: "Verify (AST+pytest)",
+          onclick: async () => {
+            try {
+              const res = await api(`/api/tools/${encodeURIComponent(st.name)}/check`, { method: "POST" });
+              toast(`${st.name}: ${res.passed ? "PASSED" : "FAILED"} (${res.risk_tier || "?"})`, res.passed ? "ok" : "err");
+              openDrawer(`${st.name} — Full Verification`, res);
+            } catch (err) { toast(err.message, "err"); }
+          },
+        }),
         st.already_approved
           ? el("span", { class: "badge green", text: "PROMOTED" })
           : el("button", {
@@ -1654,6 +1723,396 @@ async function renderCuriosityView() {
       tb,
     ])));
   }
+
+  // Tool Smith reuse-first search & Trendlyne catalog search
+  const tsInp = el("input", { type: "search", placeholder: "Search existing tools (e.g. dividend yield low debt)", style: "flex:1;min-width:220px;" });
+  const tsOut = el("div", { class: "muted", style: "font-size:12px;margin-top:8px;", text: "Searches builtin, approved, and staging tools via tool_smith." });
+  const tsBtn = el("button", {
+    class: "ghost-btn",
+    text: "Search Tools",
+    onclick: async () => {
+      try {
+        const res = await api(`/api/tools/search?q=${encodeURIComponent(tsInp.value.trim())}`);
+        clear(tsOut);
+        if (!(res.matches || []).length) {
+          tsOut.textContent = "No matching tools found.";
+        } else {
+          tsOut.appendChild(el("div", { class: "badges-row" }, res.matches.map((m) =>
+            el("span", { class: `badge ${m.status === "approved" ? "green" : "sky"}`, text: `${m.name} (${m.status}, score ${m.score})` })
+          )));
+        }
+      } catch (e) { tsOut.textContent = `Error: ${e.message}`; }
+    },
+  });
+  const catInp = el("input", { type: "search", placeholder: "Search Trendlyne India catalog (e.g. ROE, Piotroski)", style: "flex:1;min-width:220px;" });
+  const catOut = el("div", { class: "muted", style: "font-size:12px;margin-top:8px;", text: "Searches verbatim data/trendlyne_params_india.json." });
+  const catBtn = el("button", {
+    class: "ghost-btn",
+    text: "Search Catalog",
+    onclick: async () => {
+      try {
+        const res = await api(`/api/catalog/search?q=${encodeURIComponent(catInp.value.trim())}`);
+        clear(catOut);
+        if ((res.errors || []).length) { catOut.textContent = res.errors.join("; "); return; }
+        catOut.appendChild(el("div", { class: "muted", style: "margin-bottom:6px;", text: `Showing ${(res.items || []).length} of ${res.total_catalog || 0} catalog params` }));
+        catOut.appendChild(el("button", { class: "ghost-btn", style: "padding:3px 8px;font-size:11px;", text: "Open JSON Results", onclick: () => openDrawer(`Catalog Search: ${res.query}`, res.items) }));
+      } catch (e) { catOut.textContent = `Error: ${e.message}`; }
+    },
+  });
+  host.appendChild(el("div", { class: "grid-2", style: "margin-top:20px;" }, [
+    el("div", { class: "card stack" }, [
+      el("h3", { style: "margin:0;font-size:14px;", text: "Reuse-First Tool Search (tool_smith)" }),
+      el("div", { class: "row" }, [tsInp, tsBtn]),
+      tsOut,
+    ]),
+    el("div", { class: "card stack" }, [
+      el("h3", { style: "margin:0;font-size:14px;", text: "Trendlyne Parameter Catalog" }),
+      el("div", { class: "row" }, [catInp, catBtn]),
+      catOut,
+    ]),
+  ]));
+
+  // Curiosity backlog + Playbook / Examples memory
+  const blItems = Array.isArray(data.backlog) ? data.backlog : (data.backlog?.items || data.backlog?.hypotheses || []);
+  if (blItems.length) {
+    host.appendChild(el("h3", { style: "margin:20px 0 8px;font-size:14px;", text: `Curiosity Backlog (${blItems.length})` }));
+    host.appendChild(el("div", { class: "card" }, [
+      el("button", { class: "ghost-btn", text: "Inspect Backlog JSON", onclick: () => openDrawer("Curiosity Backlog (data/curiosity_backlog.json)", data.backlog) }),
+    ]));
+  }
+  const memWrap = el("div", { class: "card", style: "margin-top:16px;" });
+  memWrap.appendChild(el("div", { class: "between" }, [
+    el("div", { style: "font-weight:700;font-size:14px;", text: "Prompt Memory (Playbook, Golden Examples & Screener Specs)" }),
+    el("button", {
+      class: "ghost-btn",
+      text: "Load Memory Artifacts",
+      onclick: async () => {
+        try {
+          const m = await api("/api/memory");
+          openDrawer("Prompt Memory & Saved Screener Specs", m);
+        } catch (e) { toast(e.message, "err"); }
+      },
+    }),
+  ]));
+  host.appendChild(memWrap);
+}
+
+// ---------------------------------------------------------------------------
+// 1A. MARKET TODAY VIEW (All 6 cached market-context modules, 0 LLM tokens)
+// ---------------------------------------------------------------------------
+async function renderMarketView() {
+  const host = document.getElementById("view-market");
+  const actions = document.getElementById("topbar-actions");
+  clear(actions);
+
+  const pubBtn = el("button", {
+    class: "ghost-btn",
+    text: "Refresh Public Feeds",
+    onclick: async () => {
+      pubBtn.disabled = true;
+      pubBtn.textContent = "Refreshing...";
+      try {
+        const res = await api("/api/market/refresh", { method: "POST", body: JSON.stringify({ include_pulse: false }) });
+        toast((res.errors || []).length ? `Partial: ${res.errors.join("; ")}` : "Macro, sentiment & NSE events refreshed", (res.errors || []).length ? "warn" : "ok");
+        renderMarketView();
+      } catch (e) { toast(e.message, "err"); }
+      finally { pubBtn.disabled = false; pubBtn.textContent = "Refresh Public Feeds"; }
+    },
+  });
+  const cdpBtn = el("button", {
+    class: "btn",
+    text: "Refresh All (+Trendlyne CDP)",
+    onclick: async () => {
+      cdpBtn.disabled = true;
+      cdpBtn.textContent = "Refreshing...";
+      try {
+        const res = await api("/api/market/refresh", { method: "POST", body: JSON.stringify({ include_pulse: true }) });
+        toast((res.errors || []).length ? `Partial: ${res.errors.join("; ")}` : "All market caches refreshed", (res.errors || []).length ? "warn" : "ok");
+        renderMarketView();
+      } catch (e) { toast(e.message, "err"); }
+      finally { cdpBtn.disabled = false; cdpBtn.textContent = "Refresh All (+Trendlyne CDP)"; }
+    },
+  });
+  actions.appendChild(pubBtn);
+  actions.appendChild(cdpBtn);
+
+  clear(host);
+  let data;
+  try {
+    data = await api("/api/market");
+  } catch (err) {
+    host.appendChild(el("div", { class: "card empty", text: `Failed to load market cache: ${err.message}` }));
+    return;
+  }
+  const mErr = renderErrorBanner(data.errors, "Market Cache Error");
+  if (mErr) host.appendChild(mErr);
+
+  const reg = data.regime || {};
+  const mp = data.market_pulse || {};
+  const gm = data.global_macro || {};
+  const mmi = data.tickertape_mmi || {};
+  const cnn = data.cnn_fear_greed || {};
+  const cm = data.cache_meta || {};
+
+  host.appendChild(el("div", { class: "grid-4" }, [
+    makeStat("Regime", reg.stance || "UNKNOWN", `1D: ${reg.tape_1d || "?"} · Trend: ${reg.structural_trend || "?"}`),
+    makeStat("Global Macro", gm.backdrop?.stance || "—", cm.global_macro?.age_hours != null ? `Cached ${cm.global_macro.age_hours}h ago` : "Not cached"),
+    makeStat("India MMI / US F&G", mmi.value != null ? `${Number(mmi.value).toFixed(1)} / ${cnn.score != null ? Number(cnn.score).toFixed(1) : "—"}` : "—", `${mmi.zone || "?"} / ${cnn.rating || "?"}`),
+    makeStat("Guards Cached", `${data.asm_gsm_count || 0} ASM · ${data.upcoming_events_count || 0} NSE`, `Insights ${data.insights_count || 0} · Results ${data.rapid_results_count || 0}`),
+  ]));
+
+  if ((reg.missing_signals || []).length) {
+    host.appendChild(renderErrorBanner([`Missing regime signals: ${reg.missing_signals.join(", ")}`], "Incomplete Regime"));
+  }
+
+  // ASM/GSM + Upcoming NSE Events lookup
+  const chkInp = el("input", { type: "text", placeholder: "Check ticker in ASM/GSM & NSE events", style: "min-width:240px;" });
+  const chkOut = el("div", { class: "muted", style: "font-size:12px;", text: "Uses cached 24h ASM/GSM list & 6h NSE event calendar." });
+  const chkBtn = el("button", {
+    class: "ghost-btn",
+    text: "Check Ticker",
+    onclick: async () => {
+      const sym = chkInp.value.trim().toUpperCase();
+      if (!sym) return;
+      try {
+        const res = await api(`/api/market?ticker=${encodeURIComponent(sym)}`);
+        const tc = res.ticker_check || {};
+        const surv = tc.surveillance;
+        const evs = tc.upcoming_events || [];
+        chkOut.textContent = `${sym}: Surveillance=${surv ? (surv.flagged ? `${surv.category} (${surv.severity})` : "Clean") : "No cache"} | Upcoming Events=${evs.length ? evs.map((e) => `${e.date} ${e.purpose}`).join(", ") : "None within 30d"}`;
+      } catch (e) { chkOut.textContent = `Error: ${e.message}`; }
+    },
+  });
+  host.appendChild(el("div", { class: "card stack", style: "margin-top:14px;" }, [
+    el("div", { class: "between" }, [
+      el("span", { style: "font-weight:700;font-size:13.5px;", text: "Surveillance & Event Calendar Lookup" }),
+      el("div", { class: "row" }, [chkInp, chkBtn]),
+    ]),
+    chkOut,
+  ]));
+
+  // Global Macro table
+  const assets = Object.entries(gm.assets || {});
+  if (assets.length) {
+    host.appendChild(el("h3", { style: "margin:18px 0 8px;font-size:14px;", text: `Global Macro Assets (${gm.captured_at || "?"})` }));
+    const tb = el("tbody");
+    for (const [k, v] of assets) {
+      tb.appendChild(el("tr", {}, [
+        el("td", { class: "mono", style: "font-weight:600;", text: k }),
+        el("td", { class: "mono", text: v.price != null ? String(v.price) : "—" }),
+        el("td", { class: "mono", text: v.chg_1m_pct != null ? `${v.chg_1m_pct >= 0 ? "+" : ""}${v.chg_1m_pct}%` : "—" }),
+      ]));
+    }
+    host.appendChild(el("div", { class: "table-wrap" }, el("table", {}, [
+      el("thead", {}, el("tr", {}, ["Asset", "Price", "1M Change"].map((h) => el("th", { text: h })))),
+      tb,
+    ])));
+  }
+
+  // Sector rotation table
+  const sectors = mp.sector_rotation || [];
+  if (sectors.length) {
+    host.appendChild(el("h3", { style: "margin:18px 0 8px;font-size:14px;", text: `Upstox 9-Sector Rotation (as of ${mp.broad_indices_as_of || "?"})` }));
+    const stb = el("tbody");
+    for (const s of sectors) {
+      stb.appendChild(el("tr", {}, [
+        el("td", { class: "mono", style: "font-weight:600;", text: s.sector }),
+        el("td", { class: "mono", text: s.ret_1d_pct != null ? `${s.ret_1d_pct >= 0 ? "+" : ""}${s.ret_1d_pct}%` : "—" }),
+        el("td", { class: "mono", text: s.ret_1w_pct != null ? `${s.ret_1w_pct >= 0 ? "+" : ""}${s.ret_1w_pct}%` : "—" }),
+        el("td", { class: "mono", text: s.ret_1m_pct != null ? `${s.ret_1m_pct >= 0 ? "+" : ""}${s.ret_1m_pct}%` : "—" }),
+        el("td", { class: "mono", text: s.pct_vs_dma50 != null ? `${s.pct_vs_dma50}%` : "—" }),
+        el("td", { class: "mono", text: s.rsi_14 != null ? String(s.rsi_14) : "—" }),
+      ]));
+    }
+    host.appendChild(el("div", { class: "table-wrap" }, el("table", {}, [
+      el("thead", {}, el("tr", {}, ["Sector", "1D", "1W", "1M", "vs 50DMA", "RSI14"].map((h) => el("th", { text: h })))),
+      stb,
+    ])));
+  }
+
+  // Upcoming NSE Events sample
+  const ups = data.upcoming_sample || [];
+  if (ups.length) {
+    host.appendChild(el("h3", { style: "margin:18px 0 8px;font-size:14px;", text: `Upcoming NSE Events (${data.upcoming_events_count} Total Tickers)` }));
+    const utb = el("tbody");
+    for (const u of ups) {
+      utb.appendChild(el("tr", {}, [
+        el("td", { class: "mono", style: "font-weight:600;", text: u.ticker }),
+        el("td", { class: "mono", text: u.date || "—" }),
+        el("td", { class: "mono", text: u.days_away != null ? `${u.days_away}d` : "—" }),
+        el("td", { text: u.purpose || "" }),
+      ]));
+    }
+    host.appendChild(el("div", { class: "table-wrap" }, el("table", {}, [
+      el("thead", {}, el("tr", {}, ["Ticker", "Date", "In", "Purpose"].map((h) => el("th", { text: h })))),
+      utb,
+    ])));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 3B. PORTFOLIO, UPSTOX AUTH & REPORTS ARCHIVE VIEW
+// ---------------------------------------------------------------------------
+async function renderPortfolioView() {
+  const host = document.getElementById("view-portfolio");
+  clear(host);
+  let pf, reps;
+  try {
+    [pf, reps] = await Promise.all([api("/api/portfolio"), api("/api/reports")]);
+  } catch (err) {
+    host.appendChild(el("div", { class: "card empty", text: `Failed loading Portfolio & Reports: ${err.message}` }));
+    return;
+  }
+  const pErr = renderErrorBanner(pf.errors, "portfolio.json Error");
+  if (pErr) host.appendChild(pErr);
+
+  host.appendChild(el("div", { class: "grid-4" }, [
+    makeStat("Portfolio Status", pf.configured ? "ACTIVE" : "NOT SET", pf.summary || ""),
+    makeStat("Holdings", `${pf.held_count || 0} / ${pf.max_positions || 15}`, pf.invested_pct != null ? `Invested ${pf.invested_pct}%` : "No weights yet"),
+    makeStat("Cash / Deployable", pf.cash_pct != null ? `${pf.cash_pct}%` : "—", pf.deployable_cash_pct != null ? `Deployable ${pf.deployable_cash_pct}% (floor ${pf.min_cash_pct}%)` : "Enter real cash %"),
+    makeStat("Drawdown", pf.current_drawdown_pct != null ? `${pf.current_drawdown_pct}%` : "—", `Risk/trade ${pf.risk_per_trade_pct}% · Max sec ${pf.max_sector_weight_pct}%`),
+  ]));
+
+  // Editable holdings state
+  const holdingsDraft = (pf.holdings || []).map((h) => ({ ...h }));
+  const numVal = (v) => (v === null || v === undefined ? "" : String(v));
+  const capInp = el("input", { type: "number", placeholder: "Total capital ₹ (optional)", value: numVal(pf.total_capital_inr) });
+  const cashInp = el("input", { type: "number", step: "0.1", placeholder: "Cash % (optional)", value: numVal(pf.cash_pct) });
+  const ddInp = el("input", { type: "number", step: "0.1", placeholder: "Drawdown % (optional)", value: numVal(pf.current_drawdown_pct) });
+  const riskInp = el("input", { type: "number", step: "0.05", value: numVal(pf.risk_per_trade_pct ?? 0.75) });
+  const maxSingleInp = el("input", { type: "number", step: "0.5", value: numVal(pf.max_single_weight_pct ?? 10) });
+  const maxSecInp = el("input", { type: "number", step: "1", value: numVal(pf.max_sector_weight_pct ?? 25) });
+  const maxPosInp = el("input", { type: "number", step: "1", value: numVal(pf.max_positions ?? 15) });
+  const minCashInp = el("input", { type: "number", step: "0.5", value: numVal(pf.min_cash_pct ?? 10) });
+
+  const hBox = el("div", { class: "stack", style: "gap:6px;" });
+  const drawHoldings = () => {
+    clear(hBox);
+    if (!holdingsDraft.length) {
+      hBox.appendChild(el("div", { class: "muted", style: "font-size:12px;", text: "No holdings saved yet. Add real holdings below." }));
+      return;
+    }
+    holdingsDraft.forEach((h, idx) => {
+      hBox.appendChild(el("div", { class: "row" }, [
+        el("input", { type: "text", placeholder: "TICKER", value: h.ticker || "", style: "width:110px;", onchange: (e) => { h.ticker = e.target.value.toUpperCase(); } }),
+        el("input", { type: "text", placeholder: "SECTOR", value: h.sector || "", style: "width:140px;", onchange: (e) => { h.sector = e.target.value.toUpperCase(); } }),
+        el("input", { type: "number", step: "0.1", placeholder: "Weight %", value: numVal(h.weight_pct), style: "width:95px;", onchange: (e) => { h.weight_pct = e.target.value === "" ? null : Number(e.target.value); } }),
+        el("input", { type: "number", placeholder: "Value ₹", value: numVal(h.value_inr), style: "width:120px;", onchange: (e) => { h.value_inr = e.target.value === "" ? null : Number(e.target.value); } }),
+        el("button", { class: "danger-btn", style: "padding:4px 8px;font-size:11px;", text: "Remove", onclick: () => { holdingsDraft.splice(idx, 1); drawHoldings(); } }),
+      ]));
+    });
+  };
+  drawHoldings();
+
+  const optN = (inp) => (inp.value.trim() === "" ? null : Number(inp.value));
+  host.appendChild(el("div", { class: "card stack", style: "margin-top:14px;" }, [
+    el("div", { class: "between" }, [
+      el("h3", { style: "margin:0;font-size:14px;", text: "Edit Real Portfolio (data/portfolio.json · Gitignored)" }),
+      el("div", { class: "row" }, [
+        el("button", { class: "ghost-btn", text: "+ Add Holding", onclick: () => { holdingsDraft.push({ ticker: "", sector: "", weight_pct: null, value_inr: null }); drawHoldings(); } }),
+        el("button", {
+          class: "ok-btn",
+          text: "Save Portfolio",
+          onclick: async () => {
+            try {
+              const saved = await api("/api/portfolio", {
+                method: "POST",
+                body: JSON.stringify({
+                  total_capital_inr: optN(capInp),
+                  cash_pct: optN(cashInp),
+                  current_drawdown_pct: optN(ddInp),
+                  risk_per_trade_pct: Number(riskInp.value || 0.75),
+                  max_single_weight_pct: Number(maxSingleInp.value || 10),
+                  max_sector_weight_pct: Number(maxSecInp.value || 25),
+                  max_positions: Number(maxPosInp.value || 15),
+                  min_cash_pct: Number(minCashInp.value || 10),
+                  holdings: holdingsDraft,
+                }),
+              });
+              toast(`Saved portfolio.json (${saved.held_count} holding(s))`, "ok");
+              refreshHealth();
+              renderPortfolioView();
+            } catch (e) { toast(`Save failed: ${e.message}`, "err"); }
+          },
+        }),
+      ]),
+    ]),
+    el("div", { class: "grid-4" }, [
+      el("label", { class: "stack", style: "gap:3px;font-size:11.5px;" }, ["Total Capital ₹", capInp]),
+      el("label", { class: "stack", style: "gap:3px;font-size:11.5px;" }, ["Cash %", cashInp]),
+      el("label", { class: "stack", style: "gap:3px;font-size:11.5px;" }, ["Drawdown %", ddInp]),
+      el("label", { class: "stack", style: "gap:3px;font-size:11.5px;" }, ["Risk / Trade %", riskInp]),
+      el("label", { class: "stack", style: "gap:3px;font-size:11.5px;" }, ["Max Single %", maxSingleInp]),
+      el("label", { class: "stack", style: "gap:3px;font-size:11.5px;" }, ["Max Sector %", maxSecInp]),
+      el("label", { class: "stack", style: "gap:3px;font-size:11.5px;" }, ["Max Positions", maxPosInp]),
+      el("label", { class: "stack", style: "gap:3px;font-size:11.5px;" }, ["Min Cash Floor %", minCashInp]),
+    ]),
+    hBox,
+  ]));
+
+  // Upstox Token Check & Masked Update
+  const tokInp = el("input", { type: "password", placeholder: "Paste new Upstox V3 token (masked, never shown)", style: "flex:1;min-width:260px;" });
+  const tokStatus = el("div", { class: "muted", style: "font-size:12px;", text: "Click 'Verify Token Live' to test Upstox V3 without caching." });
+  host.appendChild(el("div", { class: "card stack", style: "margin-top:14px;" }, [
+    el("h3", { style: "margin:0;font-size:14px;", text: "Upstox V3 Read-Only Auth (upstox_auth.py)" }),
+    el("div", { class: "row" }, [
+      el("button", {
+        class: "ghost-btn",
+        text: "Verify Token Live",
+        onclick: async () => {
+          tokStatus.textContent = "Checking Upstox V3...";
+          try {
+            const res = await api("/api/upstox/check", { method: "POST" });
+            tokStatus.textContent = res.message || res.status;
+            toast(res.ok ? "Upstox token valid" : "Upstox token invalid/expired", res.ok ? "ok" : "err");
+          } catch (e) { tokStatus.textContent = `Error: ${e.message}`; }
+        },
+      }),
+      tokInp,
+      el("button", {
+        class: "btn",
+        text: "Verify & Save Token",
+        onclick: async () => {
+          if (!tokInp.value.trim()) return toast("Paste a token first", "warn");
+          try {
+            const res = await api("/api/upstox/token", { method: "POST", body: JSON.stringify({ token: tokInp.value.trim(), verify: true }) });
+            tokInp.value = "";
+            tokStatus.textContent = res.message || "Saved.";
+            toast("Upstox token verified & saved to .env", "ok");
+            refreshHealth();
+          } catch (e) { toast(e.message, "err"); }
+        },
+      }),
+    ]),
+    tokStatus,
+  ]));
+
+  // Reports archive
+  const rItems = reps.reports || [];
+  host.appendChild(el("h3", { style: "margin:20px 0 8px;font-size:14px;", text: `Saved Reports Archive (${rItems.length} in exports/)` }));
+  const rtb = el("tbody");
+  for (const r of rItems) {
+    rtb.appendChild(el("tr", {}, [
+      el("td", {}, el("button", {
+        class: "ticker-link",
+        style: "font-size:12.5px;",
+        text: r.name,
+        onclick: async () => {
+          try {
+            const doc = await api(`/api/reports/${encodeURIComponent(r.name)}`);
+            openDrawer(doc.name, doc.markdown);
+          } catch (e) { toast(e.message, "err"); }
+        },
+      })),
+      el("td", {}, el("span", { class: "badge", text: r.kind })),
+      el("td", { class: "mono", text: `${r.size_kb} KB` }),
+      el("td", { class: "mono muted", text: r.mtime.replace("T", " ") }),
+    ]));
+  }
+  host.appendChild(el("div", { class: "table-wrap" }, el("table", {}, [
+    el("thead", {}, el("tr", {}, ["Report", "Type", "Size", "Modified"].map((h) => el("th", { text: h })))),
+    rtb,
+  ])));
 }
 
 // ---------------------------------------------------------------------------
@@ -1703,6 +2162,14 @@ async function renderJournalView() {
       rev?.scored_rows ? `Updated ${String(rev.updated_at).slice(0, 10)}` : "Too early — waits for 30/90/180/365d mileage"
     ),
   ]));
+  if (rev?.scored_rows > 0 && rev.summary_by_track) {
+    host.appendChild(el("div", { class: "card", style: "margin-top:12px;" }, [
+      el("div", { class: "between" }, [
+        el("strong", { text: "Multi-Horizon Edge Summary vs NIFTY 50" }),
+        el("button", { class: "ghost-btn", text: "Inspect Breakdown", onclick: () => openDrawer("Journal Review Breakdown", rev) }),
+      ]),
+    ]));
+  }
 
   const sqRows = data.scan_quality || [];
   if (sqRows.length) {

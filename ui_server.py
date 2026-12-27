@@ -1541,6 +1541,351 @@ def api_single_stock_research(ticker: str, req: SingleResearchRequest):
         _RUN_LOCK.release()
 
 
+def _read_cache_entry_with_meta(key: str) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    meta = {"key": key, "present": False, "age_hours": None, "cached_at": ""}
+    if not CACHE_DB.is_file():
+        return None, meta
+    try:
+        with sqlite3.connect(str(CACHE_DB), timeout=5.0) as conn:
+            row = conn.execute(
+                "SELECT payload_json, created_at FROM cache_entries WHERE key = ?", (key,)
+            ).fetchone()
+        if not row:
+            return None, meta
+        payload = json.loads(row[0])
+        ca = float(row[1]) if row[1] else None
+        meta = {
+            "key": key,
+            "present": True,
+            "age_hours": round(max(0.0, (time.time() - ca) / 3600.0), 1) if ca else None,
+            "cached_at": datetime.fromtimestamp(ca).isoformat(timespec="minutes") if ca else "",
+        }
+        return payload, meta
+    except Exception as exc:
+        logger.warning("Failed reading cache entry %s: %s", key, exc)
+        meta["error"] = str(exc)
+        return None, meta
+
+
+class PortfolioSaveRequest(BaseModel):
+    total_capital_inr: float | None = None
+    cash_pct: float | None = None
+    current_drawdown_pct: float | None = None
+    risk_per_trade_pct: float = Field(default=0.75, ge=0.05, le=5.0)
+    max_single_weight_pct: float = Field(default=10.0, ge=1.0, le=50.0)
+    max_sector_weight_pct: float = Field(default=25.0, ge=5.0, le=100.0)
+    max_positions: int = Field(default=15, ge=1, le=100)
+    min_cash_pct: float = Field(default=10.0, ge=0.0, le=95.0)
+    holdings: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class UpstoxTokenUpdateRequest(BaseModel):
+    token: str = Field(min_length=10, max_length=2000)
+    verify: bool = True
+
+
+class MarketRefreshRequest(BaseModel):
+    include_pulse: bool = False
+
+
+@app.get("/api/market")
+def api_get_market(ticker: str = Query(default="")):
+    """Read-only snapshot of all cached market-context modules (0 network/CDP calls on load)."""
+    from tl_tools.approved import asm_gsm_guard, upcoming_events
+    from tl_tools.core.rules import compute_market_regime
+
+    pulse, mp_meta = _read_cache_entry_with_meta("market_pulse:latest")
+    macro, mc_meta = _read_cache_entry_with_meta("global_macro:latest")
+    mmi, mmi_meta = _read_cache_entry_with_meta("ext_sentiment:tickertape_mmi")
+    cnn, cnn_meta = _read_cache_entry_with_meta("ext_sentiment:cnn_fear_greed")
+    asm, asm_meta = _read_cache_entry_with_meta("asm_gsm:active_list")
+    ue, ue_meta = _read_cache_entry_with_meta("nse:upcoming_event_calendar")
+    insights, ins_meta = _read_cache_entry_with_meta("events:market_insights:hype=0")
+    rapid, rap_meta = _read_cache_entry_with_meta("events:rapid_results")
+
+    errors: list[str] = []
+    for lbl, m in (
+        ("market_pulse", mp_meta), ("global_macro", mc_meta),
+        ("tickertape_mmi", mmi_meta), ("cnn_fear_greed", cnn_meta),
+        ("asm_gsm", asm_meta), ("upcoming_events", ue_meta),
+    ):
+        if m.get("error"):
+            errors.append(f"{lbl}: {m['error']}")
+
+    regime = None
+    if isinstance(pulse, dict):
+        # Enrich copy for accurate regime calculation if macro/sentiment are cached separately
+        p_copy = dict(pulse)
+        if macro and not p_copy.get("global_macro"):
+            p_copy["global_macro"] = macro
+        if mmi and not p_copy.get("tickertape_mmi"):
+            p_copy["tickertape_mmi"] = mmi
+        if cnn and not p_copy.get("cnn_fear_greed"):
+            p_copy["cnn_fear_greed"] = cnn
+        try:
+            regime = compute_market_regime(p_copy)
+        except Exception as exc:
+            errors.append(f"regime: {exc}")
+
+    ticker_check = None
+    sym = re.sub(r"[^A-Z0-9._-]+", "", (ticker or "").strip().upper())
+    if sym:
+        ticker_check = {
+            "ticker": sym,
+            "surveillance": asm_gsm_guard.check_ticker_surveillance(sym, asm) if asm else None,
+            "upcoming_events": upcoming_events.get_ticker_upcoming_events(sym, ue, max_days=30) if ue else [],
+        }
+
+    asm_count = len((asm or {}).get("tickers") or {}) if isinstance(asm, dict) else 0
+    ue_tickers = (ue or {}).get("by_ticker") or {} if isinstance(ue, dict) else {}
+    upcoming_sample = []
+    if isinstance(ue_tickers, dict):
+        for tk, evs in list(ue_tickers.items())[:20]:
+            if evs and isinstance(evs, list):
+                ev0 = evs[0]
+                upcoming_sample.append({"ticker": tk, "date": ev0.get("date"), "purpose": ev0.get("purpose"), "days_away": ev0.get("days_away")})
+        upcoming_sample.sort(key=lambda x: int(x.get("days_away") if x.get("days_away") is not None else 999))
+
+    return _safe_json({
+        "regime": regime,
+        "market_pulse": pulse,
+        "global_macro": macro,
+        "tickertape_mmi": mmi,
+        "cnn_fear_greed": cnn,
+        "asm_gsm_count": asm_count,
+        "upcoming_events_count": len(ue_tickers) if isinstance(ue_tickers, dict) else 0,
+        "upcoming_sample": upcoming_sample[:12],
+        "insights_count": len((insights or {}).get("items") or []) if isinstance(insights, dict) else 0,
+        "rapid_results_count": len((rapid or {}).get("items") or []) if isinstance(rapid, dict) else 0,
+        "ticker_check": ticker_check,
+        "cache_meta": {
+            "market_pulse": mp_meta,
+            "global_macro": mc_meta,
+            "tickertape_mmi": mmi_meta,
+            "cnn_fear_greed": cnn_meta,
+            "asm_gsm": asm_meta,
+            "upcoming_events": ue_meta,
+            "insights": ins_meta,
+            "rapid_results": rap_meta,
+        },
+        "errors": errors,
+    })
+
+
+@app.post("/api/market/refresh")
+def api_refresh_market(req: MarketRefreshRequest):
+    """Refresh public read-only market caches (0 LLM tokens); Trendlyne pulse optional via CDP mutex."""
+    from tl_tools.approved import external_sentiment, global_macro, market_pulse, upcoming_events
+
+    cache = TTLCache(CACHE_DB)
+    results: dict[str, str] = {}
+    errors: list[str] = []
+    try:
+        gm = global_macro.fetch_global_macro(cache=cache, force_refresh=True)
+        results["global_macro"] = str(gm.get("status") or "ok")
+    except Exception as exc:
+        errors.append(f"global_macro: {exc}")
+    try:
+        sent = external_sentiment.fetch_external_sentiment(cache=cache, force_refresh=True)
+        results["tickertape_mmi"] = str((sent.get("tickertape_mmi") or {}).get("status") or "ok")
+        results["cnn_fear_greed"] = str((sent.get("cnn_fear_greed") or {}).get("status") or "ok")
+    except Exception as exc:
+        errors.append(f"external_sentiment: {exc}")
+    try:
+        ue = upcoming_events.fetch_upcoming_events(cache=cache, force_refresh=True)
+        results["upcoming_events"] = str(ue.get("status") or "ok")
+    except Exception as exc:
+        errors.append(f"upcoming_events: {exc}")
+
+    if req.include_pulse:
+        if not _RUN_LOCK.acquire(blocking=False):
+            errors.append("market_pulse: browser mutex busy")
+        else:
+            try:
+                mp = market_pulse.get_market_pulse(cache=cache, force_refresh=True)
+                results["market_pulse"] = str(mp.get("status") or "ok")
+            except Exception as exc:
+                errors.append(f"market_pulse: {exc}")
+            finally:
+                _RUN_LOCK.release()
+
+    return _safe_json({"results": results, "errors": errors})
+
+
+@app.get("/api/portfolio")
+def api_get_portfolio():
+    pf = portfolio_mod.load_portfolio()
+    return _safe_json({**pf, "summary": portfolio_mod.format_portfolio_summary(pf)})
+
+
+@app.post("/api/portfolio")
+def api_save_portfolio(req: PortfolioSaveRequest):
+    """Save user's real local data/portfolio.json atomically (never invents missing values)."""
+    clean_holdings: list[dict[str, Any]] = []
+    for h in req.holdings:
+        if not isinstance(h, dict):
+            continue
+        tk = re.sub(r"[^A-Z0-9._-]+", "", str(h.get("ticker") or "").strip().upper())
+        if not tk:
+            continue
+        sec = str(h.get("sector") or "").strip().upper()
+        def _opt_f(v: Any) -> float | None:
+            if v is None or v == "":
+                return None
+            try:
+                f = float(v)
+                return f if f == f else None
+            except (TypeError, ValueError):
+                return None
+        clean_holdings.append({
+            "ticker": tk,
+            "sector": sec,
+            "weight_pct": _opt_f(h.get("weight_pct")),
+            "value_inr": _opt_f(h.get("value_inr")),
+            "qty": _opt_f(h.get("qty")),
+            "avg_price": _opt_f(h.get("avg_price")),
+        })
+
+    payload = {
+        "total_capital_inr": req.total_capital_inr,
+        "cash_pct": req.cash_pct,
+        "current_drawdown_pct": req.current_drawdown_pct,
+        "risk_per_trade_pct": req.risk_per_trade_pct,
+        "max_single_weight_pct": req.max_single_weight_pct,
+        "max_sector_weight_pct": req.max_sector_weight_pct,
+        "max_positions": req.max_positions,
+        "min_cash_pct": req.min_cash_pct,
+        "holdings": clean_holdings,
+    }
+    fp = portfolio_mod.DEFAULT_PORTFOLIO_PATH
+    fp.parent.mkdir(parents=True, exist_ok=True)
+    tmp = fp.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    os.replace(tmp, fp)
+    loaded = portfolio_mod.load_portfolio(fp)
+    return _safe_json({**loaded, "summary": portfolio_mod.format_portfolio_summary(loaded)})
+
+
+@app.post("/api/upstox/check")
+def api_upstox_check():
+    """Live read-only Upstox V3 token check (never exposes token value)."""
+    import upstox_auth
+
+    return _safe_json(upstox_auth.check_token_status())
+
+
+@app.post("/api/upstox/token")
+def api_upstox_update_token(req: UpstoxTokenUpdateRequest):
+    """Save a pasted Upstox token into local .env (never echoes token value back)."""
+    import upstox_auth
+
+    tok = req.token.strip()
+    if not tok:
+        raise HTTPException(status_code=400, detail="Empty token.")
+    check = upstox_auth.check_token_status(token=tok) if req.verify else {"ok": True, "status": "unverified", "message": "Saved without live check."}
+    if req.verify and not check.get("ok"):
+        raise HTTPException(status_code=400, detail=check.get("message") or "Upstox rejected token.")
+    upstox_auth.upsert_env_var(config.BASE_DIR / ".env", upstox_data.UPSTOX_TOKEN_ENV, tok)
+    os.environ[upstox_data.UPSTOX_TOKEN_ENV] = tok
+    return _safe_json({"saved": True, "ok": check.get("ok"), "status": check.get("status"), "latest_candle_date": check.get("latest_candle_date", ""), "message": check.get("message", "Saved.")})
+
+
+@app.get("/api/reports")
+def api_list_reports(limit: int = Query(default=40, ge=1, le=200)):
+    """List saved Markdown reports across exports/ and data/tool_requests/."""
+    items: list[dict[str, Any]] = []
+    if config.EXPORTS_DIR.is_dir():
+        files = sorted(config.EXPORTS_DIR.glob("*.md"), key=lambda p: p.stat().st_mtime, reverse=True)[:limit]
+        for fp in files:
+            items.append({
+                "name": fp.name,
+                "kind": "radar" if fp.name.startswith("event_radar_") else ("audit" if fp.name.startswith("audit_") else ("scout" if fp.name.startswith("scout_") else ("single" if fp.name.startswith("single_") else "scan"))),
+                "size_kb": round(fp.stat().st_size / 1024.0, 1),
+                "mtime": datetime.fromtimestamp(fp.stat().st_mtime).isoformat(timespec="minutes"),
+            })
+    return {"reports": items}
+
+
+@app.get("/api/reports/{name}")
+def api_read_report(name: str):
+    if "/" in name or "\\" in name or ".." in name or not name.endswith(".md"):
+        raise HTTPException(status_code=400, detail="Invalid report filename.")
+    fp = (config.EXPORTS_DIR / name).resolve()
+    if fp.parent != config.EXPORTS_DIR.resolve() or not fp.is_file():
+        raise HTTPException(status_code=404, detail="Report not found.")
+    return {"name": fp.name, "markdown": fp.read_text(encoding="utf-8", errors="ignore")}
+
+
+@app.post("/api/tools/{name}/check")
+def api_check_staged_tool(name: str):
+    """Run full AST + py_compile + pytest validation on a staged tool without promoting."""
+    safe_name = re.sub(r"[^a-z0-9_]+", "", name.lower())
+    if safe_name != name:
+        raise HTTPException(status_code=400, detail="Invalid tool name.")
+    return _safe_json(validate_staged_tool(safe_name, run_pytest=True))
+
+
+@app.get("/api/tools/search")
+def api_search_tools(q: str = Query(default="", max_length=200)):
+    """Reuse-first search across builtin, approved, and staged tools via tool_smith."""
+    import tool_smith
+
+    if not q.strip():
+        return {"query": "", "matches": []}
+    return _safe_json({"query": q.strip(), "matches": tool_smith.find_existing_tools(q.strip())})
+
+
+@app.get("/api/catalog/search")
+def api_search_catalog(q: str = Query(default="", max_length=120)):
+    """Search verbatim Trendlyne India screener parameter catalog (no hardcoded list)."""
+    cat_path = config.DATA_DIR / "trendlyne_params_india.json"
+    if not cat_path.is_file():
+        return {"query": q, "items": [], "errors": ["trendlyne_params_india.json not found"]}
+    try:
+        raw = json.loads(cat_path.read_text(encoding="utf-8"))
+        items = raw if isinstance(raw, list) else (raw.get("params") or raw.get("parameters") or [])
+    except Exception as exc:
+        return {"query": q, "items": [], "errors": [str(exc)]}
+    needle = q.strip().lower()
+    hits = []
+    for it in items:
+        blob = json.dumps(it, ensure_ascii=False).lower()
+        if not needle or needle in blob:
+            hits.append(it)
+        if len(hits) >= 40:
+            break
+    return _safe_json({"query": q, "total_catalog": len(items), "items": hits, "errors": []})
+
+
+@app.get("/api/memory")
+def api_get_memory():
+    """Read-only view of playbook.json, examples.json, and saved screener_specs."""
+    errors: list[str] = []
+    playbook = None
+    examples = None
+    pb_path = config.DATA_DIR / "playbook.json"
+    ex_path = config.DATA_DIR / "examples.json"
+    if pb_path.is_file():
+        try:
+            playbook = json.loads(pb_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            errors.append(f"playbook.json: {exc}")
+    if ex_path.is_file():
+        try:
+            examples = json.loads(ex_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            errors.append(f"examples.json: {exc}")
+    specs = []
+    if SPECS_DIR.is_dir():
+        for fp in sorted(SPECS_DIR.glob("*.json")):
+            try:
+                d = json.loads(fp.read_text(encoding="utf-8"))
+                specs.append({"name": fp.stem, "description": d.get("description") or d.get("rationale") or "", "track": d.get("track") or ""})
+            except Exception as exc:
+                errors.append(f"spec {fp.name}: {exc}")
+    return _safe_json({"playbook": playbook, "examples": examples, "screener_specs": specs, "errors": errors})
+
+
 def main() -> None:
     import uvicorn
 

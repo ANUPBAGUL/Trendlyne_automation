@@ -99,3 +99,37 @@ def test_app_js_has_no_innerhtml_or_stale_hardcoded_values():
     assert ".innerHTML" not in js_text
     assert "?? 1373" not in js_text
     assert '"pending_report_only", "pending", "approved", "declined"' not in js_text
+
+
+def test_portfolio_save_and_report_traversal_guard(tmp_path: Path, monkeypatch):
+    from fastapi import HTTPException
+    from tl_tools.core import portfolio as portfolio_mod
+
+    pf_path = tmp_path / "portfolio.json"
+    monkeypatch.setattr(portfolio_mod, "DEFAULT_PORTFOLIO_PATH", pf_path)
+    req = ui_server.PortfolioSaveRequest(
+        total_capital_inr=500000,
+        cash_pct=None,
+        current_drawdown_pct=4.0,
+        holdings=[{"ticker": "tcs", "sector": "IT", "value_inr": 100000}],
+    )
+    saved = ui_server.api_save_portfolio(req)
+    assert saved["configured"] is True
+    assert saved["holding_weights_pct"] == {"TCS": 20.0}
+    assert saved["cash_pct"] == 80.0
+
+    # Path traversal blocked cleanly
+    try:
+        ui_server.api_read_report("../.env")
+        raise AssertionError("Expected HTTPException for traversal")
+    except HTTPException as exc:
+        assert exc.status_code == 400
+
+
+def test_tools_search_and_catalog_search_work():
+    res = ui_server.api_search_tools(q="dividend yield")
+    assert isinstance(res["matches"], list)
+    cat = ui_server.api_search_catalog(q="ROE")
+    assert cat["errors"] == []
+    assert cat["total_catalog"] > 0
+
