@@ -1879,7 +1879,9 @@ async function renderMarketView() {
         const tc = res.ticker_check || {};
         const surv = tc.surveillance;
         const evs = tc.upcoming_events || [];
-        chkOut.textContent = `${sym}: Surveillance=${surv ? (surv.flagged ? `${surv.category} (${surv.severity})` : "Clean") : "No cache"} | Upcoming Events=${evs.length ? evs.map((e) => `${e.date} ${e.purpose}`).join(", ") : "None within 30d"}`;
+        const hasAsmCache = Boolean(res.cache_meta?.asm_gsm?.present);
+        const survTxt = surv ? `${surv.category || surv.list || "FLAGGED"} (${surv.severity || "warning"})` : (hasAsmCache ? "Clean" : "No cache");
+        chkOut.textContent = `${sym}: Surveillance=${survTxt} | Upcoming Events=${evs.length ? evs.map((e) => `${e.date} ${e.purpose}`).join(", ") : "None within 30d"}`;
       } catch (e) { chkOut.textContent = `Error: ${e.message}`; }
     },
   });

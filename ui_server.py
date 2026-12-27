@@ -1636,7 +1636,7 @@ def api_get_market(ticker: str = Query(default="")):
             "upcoming_events": upcoming_events.get_ticker_upcoming_events(sym, ue, max_days=30) if ue else [],
         }
 
-    asm_count = len((asm or {}).get("tickers") or {}) if isinstance(asm, dict) else 0
+    asm_count = len((asm or {}).get("by_ticker") or (asm or {}).get("tickers") or {}) if isinstance(asm, dict) else 0
     ue_tickers = (ue or {}).get("by_ticker") or {} if isinstance(ue, dict) else {}
     upcoming_sample = []
     if isinstance(ue_tickers, dict):
