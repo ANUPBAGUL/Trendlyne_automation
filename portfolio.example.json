@@ -1,0 +1,11 @@
+{
+  "total_capital_inr": null,
+  "cash_pct": null,
+  "current_drawdown_pct": null,
+  "risk_per_trade_pct": 0.75,
+  "max_single_weight_pct": 10.0,
+  "max_sector_weight_pct": 25.0,
+  "max_positions": 15,
+  "min_cash_pct": 10.0,
+  "holdings": []
+}

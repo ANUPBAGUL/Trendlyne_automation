@@ -995,11 +995,24 @@ def check_red_flags(bundle: dict[str, Any]) -> list[dict[str, str]]:
             }
         )
 
-    # Portfolio / Bench sector crowding guard
+    # Portfolio / Bench sector crowding guard (real rupee exposure beats watchlist count)
     book = bundle.get("book_context") or {}
     crowded_n = int(book.get("sector_bench_count") or 0)
-    if crowded_n >= 3:
-        sec_label = str(book.get("sector") or metrics.get("Sector") or snapshot.get("sector") or "same sector")
+    real_sec_wt = _to_float(book.get("sector_weight_pct"))
+    max_sec_wt = _to_float(book.get("max_sector_weight_pct"))
+    sec_label = str(book.get("sector") or metrics.get("Sector") or snapshot.get("sector") or "same sector")
+    if bool(book.get("portfolio_configured")) and real_sec_wt is not None and max_sec_wt and real_sec_wt >= max_sec_wt * 0.85:
+        flags.append(
+            {
+                "code": "SECTOR_CROWDING",
+                "severity": "warning",
+                "detail": (
+                    f"Real portfolio already holds {real_sec_wt:.1f}% in {sec_label} "
+                    f"(limit {max_sec_wt:.1f}%); watch sector concentration."
+                ),
+            }
+        )
+    elif crowded_n >= 3:
         flags.append(
             {
                 "code": "SECTOR_CROWDING",
@@ -1255,9 +1268,55 @@ def compute_deterministic_position_plan(
     flags = red_flags if red_flags is not None else (b.get("red_flags") or [])
     ev = eval_item or {}
     ut = (b.get("snapshot") or {}).get("upstox_tech") or {}
+    book = b.get("book_context") or {}
+    pf_configured = bool(book.get("portfolio_configured"))
+    if pf_configured:
+        if _to_float(book.get("risk_per_trade_pct")) is not None:
+            risk_per_trade_pct = float(book["risk_per_trade_pct"])
+        if _to_float(book.get("max_single_weight_pct")) is not None:
+            max_single_weight_pct = float(book["max_single_weight_pct"])
+
     cap_info = compute_position_sizing_cap(b, regime, flags)
     max_tier = cap_info["max_size_tier"]
     reasons = list(cap_info["reasons"])
+
+    # Real portfolio drawdown & hard-limit brakes (active only when real fields exist)
+    dd_pct = _to_float(book.get("drawdown_pct"))
+    if dd_pct is not None:
+        if dd_pct >= 10.0:
+            max_tier = cap_size_tier(max_tier, "STARTER")
+            reasons.append(f"portfolio_drawdown>=10%({dd_pct:.1f}%)")
+        elif dd_pct >= 5.0:
+            max_tier = cap_size_tier(max_tier, "HALF")
+            reasons.append(f"portfolio_drawdown>=5%({dd_pct:.1f}%)")
+
+    hard_blocks: list[str] = []
+    if pf_configured:
+        sec_room = _to_float(book.get("sector_room_pct"))
+        if sec_room is not None and sec_room <= 0.0:
+            hard_blocks.append("sector_cap_full")
+        dep_cash = _to_float(book.get("deployable_cash_pct"))
+        if dep_cash is not None and dep_cash <= 0.0:
+            hard_blocks.append("cash_floor_reached")
+        held_n = int(book.get("held_count") or 0)
+        max_pos = _to_float(book.get("max_positions"))
+        if not bool(book.get("already_held")) and max_pos is not None and held_n >= int(max_pos):
+            hard_blocks.append("max_positions_reached")
+        if bool(book.get("already_held")):
+            cur_wt = _to_float(book.get("current_weight_pct"))
+            if cur_wt is not None and max_single_weight_pct - cur_wt <= 0.0:
+                hard_blocks.append("already_at_max_weight")
+
+    if hard_blocks:
+        reasons.extend(hard_blocks)
+        return {
+            "size_tier": "NONE",
+            "size_tier_cap": "NONE",
+            "suggested_weight_pct": 0.0,
+            "stop_distance_pct": None,
+            "sizing_basis": "blocked by portfolio limit: " + ", ".join(hard_blocks),
+            "reasons": reasons,
+        }
 
     if max_tier == "NONE":
         return {
@@ -1306,6 +1365,13 @@ def compute_deterministic_position_plan(
     if stance == "RISK_OFF":
         mult *= 0.5
         basis_bits.append("RISK_OFF 0.5x")
+    if dd_pct is not None:
+        if dd_pct >= 10.0:
+            mult *= 0.5
+            basis_bits.append(f"DD {dd_pct:.1f}% 0.5x")
+        elif dd_pct >= 5.0:
+            mult *= 0.75
+            basis_bits.append(f"DD {dd_pct:.1f}% 0.75x")
     warn_codes = {str(f.get("code") or "") for f in flags if f.get("severity") == "warning"}
     risk_warns = warn_codes & {
         "LOW_LIQUIDITY",
@@ -1322,7 +1388,31 @@ def compute_deterministic_position_plan(
         basis_bits.append(f"{len(risk_warns)} warn {w_mult}x")
 
     wt = round(max(0.5, min(max_single_weight_pct, raw_wt * mult)), 1)
-    if wt < 3.0:
+
+    # Apply real portfolio headroom clamps (sector, deployable cash, existing single-stock weight)
+    if pf_configured:
+        sec_room = _to_float(book.get("sector_room_pct"))
+        if sec_room is not None and wt > sec_room:
+            wt = round(max(0.0, sec_room), 1)
+            reasons.append(f"sector_room<={wt:.1f}%")
+            basis_bits.append(f"sector room {wt:.1f}%")
+        dep_cash = _to_float(book.get("deployable_cash_pct"))
+        if dep_cash is not None and wt > dep_cash:
+            wt = round(max(0.0, dep_cash), 1)
+            reasons.append(f"deployable_cash<={wt:.1f}%")
+            basis_bits.append(f"cash room {wt:.1f}%")
+        if bool(book.get("already_held")):
+            cur_wt = _to_float(book.get("current_weight_pct"))
+            if cur_wt is not None:
+                stock_room = round(max(0.0, max_single_weight_pct - cur_wt), 1)
+                if wt > stock_room:
+                    wt = stock_room
+                    reasons.append(f"single_weight_room<={wt:.1f}%")
+                    basis_bits.append(f"single room {wt:.1f}%")
+
+    if wt <= 0.0:
+        raw_tier = "NONE"
+    elif wt < 3.0:
         raw_tier = "STARTER"
     elif wt < 6.5:
         raw_tier = "HALF"

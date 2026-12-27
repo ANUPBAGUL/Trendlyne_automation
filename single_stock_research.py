@@ -303,9 +303,9 @@ def research_single_stock(
             active_regime = None
 
     book_ctx: dict[str, Any] = {}
+    sec_key = str(metrics.get("Sector") or snapshot.get("sector") or "").strip().upper()
     try:
         bench_sum = bench_tracker.get_bench_exposure_summary(journal_db)
-        sec_key = str(metrics.get("Sector") or snapshot.get("sector") or "").strip().upper()
         book_ctx = {
             "already_tracked": sym in set(bench_sum.get("active_tickers") or []),
             "sector": sec_key,
@@ -313,6 +313,12 @@ def research_single_stock(
         }
     except Exception:
         book_ctx = {}
+    try:
+        from tl_tools.core.portfolio import get_ticker_portfolio_context, load_portfolio
+
+        book_ctx.update(get_ticker_portfolio_context(sym, sec_key, load_portfolio()))
+    except Exception:
+        pass
 
     # 7. Deterministic zero-token rules
     if upstox_tech or snapshot.get("red_flag_filings"):

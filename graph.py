@@ -696,6 +696,12 @@ def format_markdown_report(state: ResearchState, execution_logs: list[str] | Non
     if regime:
         reasons = "; ".join(regime.get("reasons") or [])
         lines.append(f"**Market Regime**: `{regime.get('stance', 'NEUTRAL')}` (score {regime.get('score', 0)}, quality `{regime.get('data_quality', 'unknown')}`) — {reasons}")
+    try:
+        from tl_tools.core.portfolio import format_portfolio_summary
+
+        lines.append(f"**Portfolio Book**: {format_portfolio_summary()}")
+    except Exception:
+        pass
     brief_md = format_market_context_brief(state.get("market_pulse"), regime)
     if brief_md and len(brief_md.splitlines()) > 1:
         lines.extend(["", "## Market Context Brief (Consumed by Agents)", ""] + [f"- {ln}" for ln in brief_md.splitlines()] + [""])
@@ -1747,6 +1753,13 @@ def build_graph(
                 bench_summary = {}
         active_bench_set = set(bench_summary.get("active_tickers") or [])
         bench_sec_counts = bench_summary.get("sector_counts") or {}
+        try:
+            from tl_tools.core.portfolio import get_ticker_portfolio_context, load_portfolio
+
+            portfolio_state = load_portfolio()
+        except Exception:
+            portfolio_state = None
+            get_ticker_portfolio_context = None  # type: ignore[assignment]
         evidence_by_ticker: dict[str, dict[str, Any]] = {}
         valid_names: dict[str, str] = {}
         for row in candidates:
@@ -1761,6 +1774,13 @@ def build_graph(
             if not (metrics_d.get("Industry") or metrics_d.get("Industry Name")) and snap_d.get("industry"):
                 metrics_d["Industry"] = snap_d["industry"]
             sec_key = str(metrics_d.get("Sector") or metrics_d.get("Sector Name") or "").strip().upper()
+            book_ctx: dict[str, Any] = {
+                "already_tracked": t in active_bench_set,
+                "sector": sec_key,
+                "sector_bench_count": int(bench_sec_counts.get(sec_key, 0)) if sec_key else 0,
+            }
+            if get_ticker_portfolio_context is not None and portfolio_state is not None:
+                book_ctx.update(get_ticker_portfolio_context(t, sec_key, portfolio_state))
             bundle = {
                 "ticker": t,
                 "metrics": metrics_d,
@@ -1769,11 +1789,7 @@ def build_graph(
                 "sector_rotation": sec_rot_ctx,
                 "surveillance": asm_gsm_guard.check_ticker_surveillance(t, asm_ctx),
                 "upcoming_events": upcoming_events.get_ticker_upcoming_events(t, ue_ctx, max_days=14),
-                "book_context": {
-                    "already_tracked": t in active_bench_set,
-                    "sector": sec_key,
-                    "sector_bench_count": int(bench_sec_counts.get(sec_key, 0)) if sec_key else 0,
-                },
+                "book_context": book_ctx,
             }
             flags = check_red_flags(bundle)
             bundle["red_flags"] = flags
