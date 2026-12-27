@@ -1886,6 +1886,270 @@ def api_get_memory():
     return _safe_json({"playbook": playbook, "examples": examples, "screener_specs": specs, "errors": errors})
 
 
+_ALLOWED_TASKS = {
+    "TrendlyneBenchTracker": {
+        "script": "run_bench.ps1",
+        "register_args": ["-RegisterWeekdayTask"],
+        "schedule": "Mon–Fri 16:00 IST",
+    },
+    "TrendlynePlatformScout": {
+        "script": "run_scout.ps1",
+        "register_args": ["-Dynamic", "-StageTop", "1", "-RegisterWeeklyTask"],
+        "schedule": "Sundays 10:00 IST",
+    },
+}
+
+
+class SchedulerActionRequest(BaseModel):
+    task: Literal["TrendlyneBenchTracker", "TrendlynePlatformScout"]
+    confirm: bool = False
+
+
+class BuildToolRequest(BaseModel):
+    requirement: str = Field(min_length=5, max_length=240)
+    force_new: bool = False
+    confirm: bool = False
+
+
+class BuildScreenerRequest(BaseModel):
+    name: str = Field(min_length=2, max_length=60)
+    goal: str = Field(min_length=5, max_length=280)
+    track: Literal["long_term", "swing"] = "long_term"
+    confirm: bool = False
+
+
+class BuildConnectorRequest(BaseModel):
+    name: str = Field(min_length=2, max_length=60)
+    url: str = Field(min_length=10, max_length=400)
+    ttl_hours: float = Field(default=4.0, ge=0.5, le=168.0)
+    max_items: int = Field(default=12, ge=3, le=30)
+    overwrite: bool = False
+    confirm: bool = False
+
+
+class CacheClearRequest(BaseModel):
+    mode: Literal["expired", "prefix", "all"]
+    prefix: str = Field(default="", max_length=64)
+    confirm: bool = False
+
+
+@app.get("/api/scheduler")
+def api_get_scheduler():
+    """Read-only status of the two allowlisted Windows Scheduled Tasks."""
+    import subprocess
+
+    ps_cmd = (
+        "$out = @(); "
+        "foreach ($name in @('TrendlyneBenchTracker','TrendlynePlatformScout')) { "
+        "  $t = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue; "
+        "  if ($null -eq $t) { "
+        "    $out += [pscustomobject]@{ TaskName=$name; Exists=$false; State='NOT_REGISTERED'; LastRunTime=''; LastTaskResult=''; NextRunTime='' } "
+        "  } else { "
+        "    $i = Get-ScheduledTaskInfo -TaskName $name -ErrorAction SilentlyContinue; "
+        "    $out += [pscustomobject]@{ "
+        "      TaskName=$name; Exists=$true; State=[string]$t.State; "
+        "      LastRunTime=if($i -and $i.LastRunTime){$i.LastRunTime.ToString('s')}else{''}; "
+        "      LastTaskResult=if($i){[string]$i.LastTaskResult}else{''}; "
+        "      NextRunTime=if($i -and $i.NextRunTime){$i.NextRunTime.ToString('s')}else{''} "
+        "    } "
+        "  } "
+        "}; $out | ConvertTo-Json -Compress"
+    )
+    try:
+        cp = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            cwd=str(config.BASE_DIR),
+        )
+        if cp.returncode != 0:
+            return {"tasks": [], "errors": [cp.stderr.strip() or f"powershell exit {cp.returncode}"]}
+        raw = json.loads(cp.stdout.strip() or "[]")
+        items = raw if isinstance(raw, list) else [raw]
+        for it in items:
+            meta = _ALLOWED_TASKS.get(str(it.get("TaskName") or ""), {})
+            it["Schedule"] = meta.get("schedule", "")
+            it["Script"] = meta.get("script", "")
+        return {"tasks": items, "errors": []}
+    except Exception as exc:
+        return {"tasks": [], "errors": [f"{type(exc).__name__}: {exc}"]}
+
+
+@app.post("/api/scheduler/register")
+def api_scheduler_register(req: SchedulerActionRequest):
+    import subprocess
+
+    if not req.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required (confirm=true).")
+    meta = _ALLOWED_TASKS[req.task]
+    script_path = config.BASE_DIR / meta["script"]
+    if not script_path.is_file():
+        raise HTTPException(status_code=404, detail=f"{meta['script']} not found.")
+    cp = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script_path), *meta["register_args"]],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        cwd=str(config.BASE_DIR),
+    )
+    if cp.returncode != 0:
+        raise HTTPException(status_code=500, detail=cp.stderr.strip() or cp.stdout.strip() or "Register failed.")
+    return {"status": "registered", "task": req.task, "output": (cp.stdout or "").strip()}
+
+
+@app.post("/api/scheduler/unregister")
+def api_scheduler_unregister(req: SchedulerActionRequest):
+    import subprocess
+
+    if not req.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required (confirm=true).")
+    cp = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-Command", f"Unregister-ScheduledTask -TaskName '{req.task}' -Confirm:$false -ErrorAction Stop"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if cp.returncode != 0:
+        raise HTTPException(status_code=500, detail=cp.stderr.strip() or "Unregister failed.")
+    return {"status": "unregistered", "task": req.task}
+
+
+@app.post("/api/scheduler/run_now")
+def api_scheduler_run_now(req: SchedulerActionRequest):
+    import subprocess
+
+    if not req.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required (confirm=true).")
+    cp = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-Command", f"Start-ScheduledTask -TaskName '{req.task}' -ErrorAction Stop"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if cp.returncode != 0:
+        raise HTTPException(status_code=500, detail=cp.stderr.strip() or "Start task failed.")
+    return {"status": "started", "task": req.task}
+
+
+@app.post("/api/builders/tool")
+def api_build_tool(req: BuildToolRequest):
+    """Synthesize a Tier-A declarative tool into tl_tools/staging/ only (never auto-promotes)."""
+    import tool_smith
+
+    if not req.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required (confirm=true).")
+    matches = tool_smith.find_existing_tools(req.requirement.strip())
+    if matches and not req.force_new:
+        return _safe_json({"status": "existing_matches", "matches": matches, "message": "Existing tools match. Enable 'Force new' to build anyway."})
+    spec = tool_smith.draft_spec_from_requirement(req.requirement.strip())
+    out_dir = tool_smith.write_staged_tool(spec, overwrite=False)
+    ver = tool_smith.verify_staged_tool_honestly(spec.name)
+    return _safe_json({"status": "staged", "name": spec.name, "path": str(out_dir), "spec": spec.model_dump(), "verification": ver})
+
+
+@app.post("/api/builders/screener")
+def api_build_screener(req: BuildScreenerRequest):
+    """Design & stage a Trendlyne custom screener bundle into tl_tools/staging/ (never auto-promotes)."""
+    import screener_builder
+
+    if not req.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required (confirm=true).")
+    spec = screener_builder._design_spec_with_llm(req.name.strip(), req.goal.strip(), track=req.track)
+    res = screener_builder.build_staged_screener_bundle(spec)
+    gate = validate_staged_tool(spec.name, run_pytest=True)
+    return _safe_json({"status": "staged", "name": spec.name, "spec": spec.model_dump(), "bundle": res, "verification": gate})
+
+
+@app.post("/api/builders/connector")
+def api_build_connector(req: BuildConnectorRequest):
+    """Profile an allowlisted HTTPS URL and stage a Tier-B read-only connector (never auto-promotes)."""
+    import page_profiler
+
+    if not req.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required (confirm=true).")
+    if not req.url.strip().lower().startswith("https://"):
+        raise HTTPException(status_code=400, detail="Only https:// URLs are allowed.")
+    if not _RUN_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Browser mutex busy; try again shortly.")
+    try:
+        res = page_profiler.build_and_smoke_connector(
+            req.name.strip(),
+            req.url.strip(),
+            ttl_hours=req.ttl_hours,
+            max_items=req.max_items,
+            overwrite=req.overwrite,
+        )
+        return _safe_json(res)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        _RUN_LOCK.release()
+
+
+@app.get("/api/cache/summary")
+def api_cache_summary():
+    """Read-only breakdown of data/cache.db entries by prefix."""
+    if not CACHE_DB.is_file():
+        return {"total_entries": 0, "total_kb": 0.0, "expired_count": 0, "prefixes": [], "errors": ["cache.db missing"]}
+    now = time.time()
+    by_pref: dict[str, dict[str, Any]] = {}
+    total_entries = 0
+    total_bytes = 0
+    expired_total = 0
+    try:
+        with sqlite3.connect(str(CACHE_DB), timeout=5.0) as conn:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(cache_entries)").fetchall()}
+            has_exp = "expires_at" in cols
+            sel = "key, length(payload_json), created_at, expires_at" if has_exp else "key, length(payload_json), created_at, NULL"
+            for key, sz, ca, exp in conn.execute(f"SELECT {sel} FROM cache_entries").fetchall():
+                k = str(key or "")
+                pref = k.split(":", 1)[0] if ":" in k else k
+                sz_i = int(sz or 0)
+                is_exp = bool(has_exp and exp is not None and float(exp) <= now)
+                total_entries += 1
+                total_bytes += sz_i
+                if is_exp:
+                    expired_total += 1
+                bucket = by_pref.setdefault(pref, {"prefix": pref, "count": 0, "expired": 0, "kb": 0.0, "newest_age_h": None})
+                bucket["count"] += 1
+                bucket["expired"] += int(is_exp)
+                bucket["kb"] = round(bucket["kb"] + sz_i / 1024.0, 1)
+                if ca:
+                    age_h = round(max(0.0, (now - float(ca)) / 3600.0), 1)
+                    if bucket["newest_age_h"] is None or age_h < bucket["newest_age_h"]:
+                        bucket["newest_age_h"] = age_h
+        items = sorted(by_pref.values(), key=lambda x: (-x["count"], x["prefix"]))
+        return {"total_entries": total_entries, "total_kb": round(total_bytes / 1024.0, 1), "expired_count": expired_total, "prefixes": items, "errors": []}
+    except Exception as exc:
+        return {"total_entries": 0, "total_kb": 0.0, "expired_count": 0, "prefixes": [], "errors": [str(exc)]}
+
+
+@app.post("/api/cache/clear")
+def api_cache_clear(req: CacheClearRequest):
+    """Explicitly confirmed cache cleanup (expired, single prefix, or full clear)."""
+    if not req.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required (confirm=true).")
+    if not CACHE_DB.is_file():
+        return {"deleted": 0, "mode": req.mode}
+    now = time.time()
+    with sqlite3.connect(str(CACHE_DB), timeout=5.0) as conn:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(cache_entries)").fetchall()}
+        if req.mode == "expired":
+            if "expires_at" not in cols:
+                return {"deleted": 0, "mode": req.mode, "note": "No expires_at column"}
+            cur = conn.execute("DELETE FROM cache_entries WHERE expires_at <= ?", (now,))
+        elif req.mode == "prefix":
+            safe_pref = re.sub(r"[^a-zA-Z0-9_.-]+", "", req.prefix.strip())
+            if not safe_pref:
+                raise HTTPException(status_code=400, detail="Valid prefix required.")
+            cur = conn.execute("DELETE FROM cache_entries WHERE key = ? OR key LIKE ?", (safe_pref, f"{safe_pref}:%"))
+        else:
+            cur = conn.execute("DELETE FROM cache_entries")
+        conn.commit()
+        return {"deleted": int(cur.rowcount), "mode": req.mode, "prefix": req.prefix}
+
+
 def main() -> None:
     import uvicorn
 

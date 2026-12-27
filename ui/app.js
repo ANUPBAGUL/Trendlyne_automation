@@ -1795,6 +1795,76 @@ async function renderCuriosityView() {
     }),
   ]));
   host.appendChild(memWrap);
+
+  // Staging-only Builders (writes to tl_tools/staging/ only; never auto-promotes)
+  const btReq = el("input", { type: "text", placeholder: "e.g. Low debt high ROE compounders with Piotroski >= 7", style: "flex:1;min-width:240px;" });
+  const btForce = el("input", { type: "checkbox" });
+  const btBtn = el("button", {
+    class: "btn",
+    text: "Build Staged Tool",
+    onclick: async () => {
+      if (!btReq.value.trim()) return toast("Enter a requirement first", "warn");
+      if (!window.confirm("Draft & verify a new Tier-A tool in tl_tools/staging/? (Never auto-promotes)")) return;
+      btBtn.disabled = true; btBtn.textContent = "Building...";
+      try {
+        const res = await api("/api/builders/tool", { method: "POST", body: JSON.stringify({ requirement: btReq.value.trim(), force_new: btForce.checked, confirm: true }) });
+        toast(res.status === "existing_matches" ? "Existing tool matches found" : `Staged '${res.name}'`, res.status === "staged" ? "ok" : "warn");
+        openDrawer(`Tool Smith: ${res.name || res.status}`, res);
+        if (res.status === "staged") renderCuriosityView();
+      } catch (e) { toast(e.message, "err"); }
+      finally { btBtn.disabled = false; btBtn.textContent = "Build Staged Tool"; }
+    },
+  });
+
+  const sbName = el("input", { type: "text", placeholder: "snake_case_name", style: "width:160px;" });
+  const sbGoal = el("input", { type: "text", placeholder: "Screener goal (e.g. Quality midcaps with YoY growth)", style: "flex:1;min-width:200px;" });
+  const sbTrack = el("select", {}, ["long_term", "swing"].map((t) => el("option", { value: t, text: t })));
+  const sbBtn = el("button", {
+    class: "btn",
+    text: "Build Screener Spec",
+    onclick: async () => {
+      if (!sbName.value.trim() || !sbGoal.value.trim()) return toast("Enter name and goal", "warn");
+      if (!window.confirm(`Stage custom screener '${sbName.value.trim()}' in tl_tools/staging/?`)) return;
+      sbBtn.disabled = true; sbBtn.textContent = "Building...";
+      try {
+        const res = await api("/api/builders/screener", { method: "POST", body: JSON.stringify({ name: sbName.value.trim(), goal: sbGoal.value.trim(), track: sbTrack.value, confirm: true }) });
+        toast(`Staged screener '${res.name}'`, "ok");
+        openDrawer(`Screener Builder: ${res.name}`, res);
+        renderCuriosityView();
+      } catch (e) { toast(e.message, "err"); }
+      finally { sbBtn.disabled = false; sbBtn.textContent = "Build Screener Spec"; }
+    },
+  });
+
+  const ppName = el("input", { type: "text", placeholder: "connector_name", style: "width:150px;" });
+  const ppUrl = el("input", { type: "text", placeholder: "https://allowlisted-url...", style: "flex:1;min-width:220px;" });
+  const ppTtl = el("input", { type: "number", step: "0.5", value: "4", style: "width:70px;" });
+  const ppBtn = el("button", {
+    class: "ghost-btn",
+    text: "Profile & Stage Connector",
+    onclick: async () => {
+      if (!ppName.value.trim() || !ppUrl.value.trim()) return toast("Enter name and https:// URL", "warn");
+      if (!window.confirm(`Profile URL and stage Tier-B connector '${ppName.value.trim()}'? (Never auto-promotes)`)) return;
+      ppBtn.disabled = true; ppBtn.textContent = "Profiling...";
+      try {
+        const res = await api("/api/builders/connector", { method: "POST", body: JSON.stringify({ name: ppName.value.trim(), url: ppUrl.value.trim(), ttl_hours: Number(ppTtl.value || 4), confirm: true }) });
+        toast(`Connector result: ${res.status}`, res.status === "handoff_ticket" ? "warn" : "ok");
+        openDrawer(`Page Profiler: ${ppName.value.trim()}`, res);
+        renderCuriosityView();
+      } catch (e) { toast(e.message, "err"); }
+      finally { ppBtn.disabled = false; ppBtn.textContent = "Profile & Stage Connector"; }
+    },
+  });
+
+  host.appendChild(el("div", { class: "card stack", style: "margin-top:16px;" }, [
+    el("div", { class: "between" }, [
+      el("h3", { style: "margin:0;font-size:14px;", text: "On-Demand Builders (Staging Only · Never Auto-Promotes)" }),
+      el("span", { class: "badge amber", text: "Writes to tl_tools/staging/" }),
+    ]),
+    el("div", { class: "row" }, [btReq, el("label", { class: "row", style: "font-size:11.5px;gap:4px;" }, [btForce, "Force new"]), btBtn]),
+    el("div", { class: "row" }, [sbName, sbGoal, sbTrack, sbBtn]),
+    el("div", { class: "row" }, [ppName, ppUrl, ppTtl, el("span", { class: "muted", style: "font-size:11px;", text: "hrs TTL" }), ppBtn]),
+  ]));
 }
 
 // ---------------------------------------------------------------------------
@@ -2115,6 +2185,91 @@ async function renderPortfolioView() {
     el("thead", {}, el("tr", {}, ["Report", "Type", "Size", "Modified"].map((h) => el("th", { text: h })))),
     rtb,
   ])));
+
+  // Windows Task Scheduler panel (allowlisted Trendlyne tasks only)
+  const schedBox = el("div", { class: "card stack", style: "margin-top:18px;" }, [
+    el("h3", { style: "margin:0;font-size:14px;", text: "Windows Task Scheduler (Allowlisted Tasks)" }),
+    el("div", { class: "muted", style: "font-size:12px;", text: "Loading scheduled tasks..." }),
+  ]);
+  host.appendChild(schedBox);
+  api("/api/scheduler").then((sc) => {
+    clear(schedBox);
+    schedBox.appendChild(el("h3", { style: "margin:0;font-size:14px;", text: "Windows Task Scheduler (Allowlisted Tasks)" }));
+    const sErr = renderErrorBanner(sc.errors, "Scheduler Error");
+    if (sErr) schedBox.appendChild(sErr);
+    const stb = el("tbody");
+    for (const t of sc.tasks || []) {
+      const act = async (endpoint, label) => {
+        if (!window.confirm(`${label} Windows Scheduled Task '${t.TaskName}'?`)) return;
+        try {
+          const res = await api(endpoint, { method: "POST", body: JSON.stringify({ task: t.TaskName, confirm: true }) });
+          toast(`${t.TaskName}: ${res.status}`, "ok");
+          renderPortfolioView();
+        } catch (e) { toast(e.message, "err"); }
+      };
+      stb.appendChild(el("tr", {}, [
+        el("td", { class: "mono", style: "font-weight:600;", text: t.TaskName }),
+        el("td", {}, el("span", { class: `badge ${t.Exists ? "green" : "amber"}`, text: t.State || "?" })),
+        el("td", { class: "muted", text: t.Schedule || "" }),
+        el("td", { class: "mono muted", text: t.LastRunTime ? t.LastRunTime.replace("T", " ") : "—" }),
+        el("td", { class: "mono muted", text: t.NextRunTime ? t.NextRunTime.replace("T", " ") : "—" }),
+        el("td", {}, el("div", { class: "row", style: "gap:4px;" }, [
+          el("button", { class: "ok-btn", style: "padding:4px 8px;font-size:11px;", text: t.Exists ? "Re-register" : "Register", onclick: () => act("/api/scheduler/register", "Register") }),
+          t.Exists ? el("button", { class: "ghost-btn", style: "padding:4px 8px;font-size:11px;", text: "Run Now", onclick: () => act("/api/scheduler/run_now", "Run Now") }) : null,
+          t.Exists ? el("button", { class: "danger-btn", style: "padding:4px 8px;font-size:11px;", text: "Unregister", onclick: () => act("/api/scheduler/unregister", "Unregister") }) : null,
+        ])),
+      ]));
+    }
+    schedBox.appendChild(el("div", { class: "table-wrap" }, el("table", {}, [
+      el("thead", {}, el("tr", {}, ["Task", "State", "Schedule", "Last Run", "Next Run", "Actions"].map((h) => el("th", { text: h })))),
+      stb,
+    ])));
+  }).catch((e) => { schedBox.appendChild(renderErrorBanner([e.message], "Scheduler Error")); });
+
+  // Cache Maintenance panel (data/cache.db)
+  const cacheBox = el("div", { class: "card stack", style: "margin-top:18px;" }, [
+    el("h3", { style: "margin:0;font-size:14px;", text: "Cache Maintenance (data/cache.db)" }),
+    el("div", { class: "muted", style: "font-size:12px;", text: "Loading cache summary..." }),
+  ]);
+  host.appendChild(cacheBox);
+  api("/api/cache/summary").then((cs) => {
+    clear(cacheBox);
+    const clearCache = async (mode, prefix = "") => {
+      const desc = mode === "all" ? "ALL cache entries" : mode === "prefix" ? `all '${prefix}' cache entries` : "expired cache entries";
+      if (!window.confirm(`Delete ${desc} from data/cache.db?`)) return;
+      try {
+        const res = await api("/api/cache/clear", { method: "POST", body: JSON.stringify({ mode, prefix, confirm: true }) });
+        toast(`Cleared ${res.deleted} cache row(s) (${mode})`, "ok");
+        renderPortfolioView();
+      } catch (e) { toast(e.message, "err"); }
+    };
+    cacheBox.appendChild(el("div", { class: "between" }, [
+      el("div", {}, [
+        el("h3", { style: "margin:0;font-size:14px;", text: `Cache Maintenance (${cs.total_entries} keys · ${cs.total_kb} KB · ${cs.expired_count} expired)` }),
+      ]),
+      el("div", { class: "row" }, [
+        el("button", { class: "ghost-btn", style: "padding:5px 10px;font-size:12px;", text: "Clear Expired", onclick: () => clearCache("expired") }),
+        el("button", { class: "danger-btn", style: "padding:5px 10px;font-size:12px;", text: "Clear All Cache", onclick: () => clearCache("all") }),
+      ]),
+    ]));
+    const cErr = renderErrorBanner(cs.errors, "Cache Error");
+    if (cErr) cacheBox.appendChild(cErr);
+    const ctb = el("tbody");
+    for (const p of cs.prefixes || []) {
+      ctb.appendChild(el("tr", {}, [
+        el("td", { class: "mono", style: "font-weight:600;", text: p.prefix }),
+        el("td", { class: "mono", text: String(p.count) }),
+        el("td", { class: "mono", text: String(p.expired) }),
+        el("td", { class: "mono", text: `${p.kb} KB` }),
+        el("td", { class: "mono muted", text: p.newest_age_h != null ? `${p.newest_age_h}h ago` : "—" }),
+        el("td", {}, el("button", { class: "danger-btn", style: "padding:3px 8px;font-size:11px;", text: "Clear", onclick: () => clearCache("prefix", p.prefix) })),
+      ]));
+    }
+    cacheBox.appendChild(el("div", { class: "table-wrap" }, el("table", {}, [
+      el("thead", {}, el("tr", {}, ["Prefix", "Keys", "Expired", "Size", "Newest", "Action"].map((h) => el("th", { text: h })))),
+      ctb,
+    ])));
+  }).catch((e) => { cacheBox.appendChild(renderErrorBanner([e.message], "Cache Error")); });
 }
 
 // ---------------------------------------------------------------------------

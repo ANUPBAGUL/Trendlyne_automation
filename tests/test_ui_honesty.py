@@ -133,3 +133,48 @@ def test_tools_search_and_catalog_search_work():
     assert cat["errors"] == []
     assert cat["total_catalog"] > 0
 
+
+def test_personal_endpoints_require_confirm_and_cache_clear_works(tmp_path: Path, monkeypatch):
+    import sqlite3
+    import time
+    from fastapi import HTTPException
+
+    for fn, req in (
+        (ui_server.api_scheduler_register, ui_server.SchedulerActionRequest(task="TrendlyneBenchTracker", confirm=False)),
+        (ui_server.api_scheduler_unregister, ui_server.SchedulerActionRequest(task="TrendlyneBenchTracker", confirm=False)),
+        (ui_server.api_build_tool, ui_server.BuildToolRequest(requirement="Low debt ROE >= 15", confirm=False)),
+        (ui_server.api_build_screener, ui_server.BuildScreenerRequest(name="t_scr", goal="Quality stocks", confirm=False)),
+        (ui_server.api_build_connector, ui_server.BuildConnectorRequest(name="t_con", url="https://example.com", confirm=False)),
+        (ui_server.api_cache_clear, ui_server.CacheClearRequest(mode="expired", confirm=False)),
+    ):
+        try:
+            fn(req)
+            raise AssertionError(f"Expected 400 confirm guard on {fn.__name__}")
+        except HTTPException as exc:
+            assert exc.status_code == 400
+
+    # Non-HTTPS connector blocked even with confirm=True
+    try:
+        ui_server.api_build_connector(ui_server.BuildConnectorRequest(name="t_con", url="http://example.com", confirm=True))
+        raise AssertionError("Expected 400 for http://")
+    except HTTPException as exc:
+        assert exc.status_code == 400
+
+    # Cache summary + clear expired/prefix against isolated tmp cache.db
+    cdb = tmp_path / "cache.db"
+    now = time.time()
+    with sqlite3.connect(str(cdb)) as conn:
+        conn.execute("CREATE TABLE cache_entries (key TEXT PRIMARY KEY, payload_json TEXT, created_at REAL, expires_at REAL)")
+        conn.execute("INSERT INTO cache_entries VALUES ('old:1', '{}', ?, ?)", (now - 7200, now - 60))
+        conn.execute("INSERT INTO cache_entries VALUES ('upstox:1', '{}', ?, ?)", (now, now + 3600))
+        conn.execute("INSERT INTO cache_entries VALUES ('keep:1', '{}', ?, ?)", (now, now + 3600))
+        conn.commit()
+    monkeypatch.setattr(ui_server, "CACHE_DB", cdb)
+    summary = ui_server.api_cache_summary()
+    assert summary["total_entries"] == 3
+    assert summary["expired_count"] == 1
+    assert ui_server.api_cache_clear(ui_server.CacheClearRequest(mode="expired", confirm=True))["deleted"] == 1
+    assert ui_server.api_cache_clear(ui_server.CacheClearRequest(mode="prefix", prefix="upstox", confirm=True))["deleted"] == 1
+    assert ui_server.api_cache_summary()["total_entries"] == 1
+
+
