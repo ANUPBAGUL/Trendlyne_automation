@@ -85,10 +85,12 @@ def _derive_target(
     min_target = ltp * 1.03
     cons = bundle.get("consensus") if isinstance(bundle.get("consensus"), dict) else {}
     cons_metrics = cons.get("metrics") if isinstance(cons.get("metrics"), dict) else {}
+    snap_cons_metrics = snap.get("consensus_metrics") if isinstance(snap.get("consensus_metrics"), dict) else {}
     candidates = (
         ("consensus_target", cons.get("target_price")),
         ("consensus_target", cons_metrics.get("target_price")),
         ("consensus_target", snap.get("consensus_target")),
+        ("consensus_target", snap_cons_metrics.get("target_price")),
         ("high_52w", ut.get("high_52w")),
         ("swing_high_20d", ut.get("swing_high_20d")),
     )
@@ -278,6 +280,8 @@ def compute_quant_score(
             "quant_components": {},
             "track": str(cls.get("track") or "long_term"),
             "broken_trend_cap": False,
+            "surveillance_cap": "ASM_GSM_SURVEILLANCE" in flag_codes,
+            "corp_action_suspect": bool(ut.get("corp_action_suspect") or "CORP_ACTION_SUSPECT" in flag_codes),
         }
 
     base_0_10 = (sum(factors[k] * weights[k] for k in factors) / total_w) * 10.0
@@ -343,12 +347,17 @@ def compute_quant_score(
     surveillance_cap = "ASM_GSM_SURVEILLANCE" in flag_codes
     if surveillance_cap:
         final_score = min(final_score, 4)
+    corp_action_cap = bool(ut.get("corp_action_suspect") or "CORP_ACTION_SUSPECT" in flag_codes)
+    if corp_action_cap:
+        final_score = min(final_score, 4)
     has_critical = crit_n > 0
     timing = str(cls.get("entry_timing") or "WAIT")
     track = "swing" if horizon == "swing_1w" else ("long_term" if horizon == "long_term" else str(cls.get("track") or "long_term"))
 
     # Deterministic action gate (matches verifier.py hard caps)
-    if has_critical or "MISSING_VERIFIED_SNAPSHOT" in flag_codes:
+    if corp_action_cap:
+        action = "VERIFY_GAP"
+    elif has_critical or "MISSING_VERIFIED_SNAPSHOT" in flag_codes:
         action = "VERIFY_GAP" if final_score >= 5 else "SKIP"
     elif surveillance_cap:
         action = "ALERT_ONLY" if final_score >= 4 else "SKIP"
@@ -376,6 +385,7 @@ def compute_quant_score(
         "track": track,
         "broken_trend_cap": broken_trend_cap,
         "surveillance_cap": surveillance_cap,
+        "corp_action_suspect": corp_action_cap,
     }
 
 
@@ -570,6 +580,7 @@ def apply_quant_layer(
     item["quant_components"] = q["quant_components"]
     item["broken_trend_cap"] = bool(q.get("broken_trend_cap"))
     item["surveillance_cap"] = bool(q.get("surveillance_cap"))
+    item["corp_action_suspect"] = bool(q.get("corp_action_suspect") or plan.get("corp_action_suspect"))
     if plan.get("corp_action_suspect"):
         item["corp_action_suspect"] = True
         item["entry_zone"] = plan["entry_zone"]
@@ -639,13 +650,17 @@ def apply_quant_layer(
         eff_inv = _to_float(item.get("invalidation_price"))
         eff_tgt = _to_float(item.get("target_price"))
         risk_pct, reward_pct, rr_ratio = _compute_rr(rr_base, eff_inv, eff_tgt)
+        # Deterministic repaired levels supersede any stale LLM risk/reward numbers.
+        item["risk_pct"] = risk_pct
+        item["reward_pct"] = reward_pct
+        item["rr_ratio"] = rr_ratio
     else:
         risk_pct, reward_pct, rr_ratio = plan.get("risk_pct"), plan.get("reward_pct"), plan.get("rr_ratio")
-    if item.get("risk_pct") is None:
-        item["risk_pct"] = risk_pct
-    if item.get("reward_pct") is None:
-        item["reward_pct"] = reward_pct
-    if item.get("rr_ratio") is None:
-        item["rr_ratio"] = rr_ratio
+        if item.get("risk_pct") is None:
+            item["risk_pct"] = risk_pct
+        if item.get("reward_pct") is None:
+            item["reward_pct"] = reward_pct
+        if item.get("rr_ratio") is None:
+            item["rr_ratio"] = rr_ratio
 
     return item

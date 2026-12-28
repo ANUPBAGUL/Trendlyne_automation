@@ -140,6 +140,7 @@ def compute_market_regime(
             "sub_regime": "UNKNOWN",
             "reasons": ["Market pulse unavailable; defaulting to cautious NEUTRAL stance."],
             "data_quality": "missing",
+            "global_macro_stance": "",
         }
 
     score = 0.0
@@ -258,6 +259,7 @@ def compute_market_regime(
             "reasons": ["No usable numeric regime signals in market pulse."],
             "data_quality": "empty",
             "missing_signals": ["index", "breadth", "india_vix", "fii_dii", "nifty_trend", "tickertape_mmi"],
+            "global_macro_stance": str(gm_bd.get("stance") or "").strip().upper(),
         }
 
     # Separate 1-day tape vs multi-week structural trend strictly from real observed inputs
@@ -362,6 +364,7 @@ def compute_market_regime(
         "hysteresis_pending": "",
         "india_vix": vix,
         "mmi_value": mmi_val,
+        "global_macro_stance": str(gm_bd.get("stance") or "").strip().upper(),
         "reasons": reasons,
         "data_quality": quality,
         "missing_signals": missing_signals,
@@ -707,16 +710,32 @@ def format_market_context_brief(
 
 
 _SECTOR_ALIAS_TO_INDEX: dict[str, tuple[str, ...]] = {
-    "IT": ("software", "it consulting", "it software", "it services", "tech"),
+    "IT": ("software", "it consulting", "it software", "it services", "information technology"),
     "PHARMA": ("pharma", "pharmaceutical", "biotech", "healthcare", "hospital"),
     "AUTO": ("auto", "automobile", "tyre", "2/3 wheeler", "commercial vehicle"),
     "METAL": ("metal", "mining", "steel", "iron", "aluminium", "copper", "zinc", "ferro"),
     "FMCG": ("fmcg", "packaged food", "personal product", "household", "beverage", "tobacco"),
     "PSU_BANK": ("psu bank", "public sector bank"),
-    "PVT_BANK": ("private bank", "banking", "banks"),
+    "PVT_BANK": ("private bank", "private sector bank"),
     "ENERGY": ("oil", "gas", "energy", "power", "refiner", "petro"),
     "REALTY": ("realty", "real estate", "property"),
 }
+
+_COMPANY_MATCH_SUFFIX_RE = re.compile(
+    r"\b(?:ltd|limited|india|industries|industry|corp|corporation|co|company|inc|plc|pvt|private|the)\b",
+    re.I,
+)
+_INDUSTRY_GENERIC_TOKENS = {
+    "and", "or", "other", "misc", "products", "services", "sector", "sectoral",
+    "banks", "bank", "financial", "finance", "companies", "company",
+    "industries", "industry", "equipment", "parts",
+}
+
+
+def _normalize_company_match(raw: Any) -> str:
+    s = re.sub(r"[^a-z0-9]+", " ", str(raw or "").lower())
+    s = _COMPANY_MATCH_SUFFIX_RE.sub(" ", s)
+    return re.sub(r"\s+", " ", s).strip()
 
 
 # Whitespace-/case-insensitive Trendlyne CSV column aliases so rank_candidates and
@@ -833,21 +852,34 @@ def _match_sector_code(sec_txt: str, sec_code: str) -> bool:
 
 
 def match_industry_entry(sec_txt: str, entries: list[dict[str, Any]] | None) -> dict[str, Any] | None:
-    """Match a normalized stock sector/industry string against Trendlyne industry_results entries."""
-    txt = str(sec_txt or "").lower().strip()
+    """Match a stock sector/industry string against Trendlyne industry_results entries.
+
+    Requires an exact normalized phrase or meaningful multi-token overlap so adjacent
+    industries such as public-sector vs private-sector banks never collide on a generic token.
+    """
+    txt = re.sub(r"\s+", " ", str(sec_txt or "").lower().strip())
     if not txt or not entries:
         return None
-    txt_tokens = set(re.findall(r"[a-z0-9]+", txt))
+    txt_tokens = {
+        t for t in re.findall(r"[a-z0-9]+", txt)
+        if len(t) >= 4 and t not in _INDUSTRY_GENERIC_TOKENS
+    }
     for item in entries:
         if not isinstance(item, dict):
             continue
-        ind = str(item.get("industry") or "").lower().strip()
+        ind = re.sub(r"\s+", " ", str(item.get("industry") or "").lower().strip())
         if not ind:
             continue
         if ind in txt or (len(txt) >= 4 and txt in ind):
             return item
-        ind_tokens = {t for t in re.findall(r"[a-z0-9]+", ind) if len(t) >= 4 and t not in ("and", "other", "misc", "products", "services")}
-        if ind_tokens and any(t in txt_tokens for t in ind_tokens):
+        ind_tokens = {
+            t for t in re.findall(r"[a-z0-9]+", ind)
+            if len(t) >= 4 and t not in _INDUSTRY_GENERIC_TOKENS
+        }
+        if not ind_tokens or not txt_tokens:
+            continue
+        overlap = ind_tokens & txt_tokens
+        if overlap and (len(overlap) >= 2 or len(ind_tokens) == 1 or overlap == ind_tokens):
             return item
     return None
 
@@ -857,25 +889,26 @@ def match_insider_stock(
     stock_name: str,
     group_insider: dict[str, Any] | None,
 ) -> tuple[bool, bool]:
-    """Return (promoter_buy_match, promoter_disposal_match) from group_insider payload."""
+    """Return (promoter_buy_match, promoter_disposal_match) using exact ticker/name match."""
     if not isinstance(group_insider, dict) or not group_insider:
         return False, False
     tk_u = str(ticker or "").strip().upper()
-    name_clean = re.sub(r"\b(ltd|limited|india|industries|corp|corporation|co|inc)\b", "", str(stock_name or ""), flags=re.I)
-    name_clean = re.sub(r"\s+", " ", name_clean).strip().lower()
+    name_clean = _normalize_company_match(stock_name)
 
     def _hits(entries: Any) -> bool:
         for it in entries or []:
             if not isinstance(it, dict):
                 continue
-            raw_st = str(it.get("stock") or it.get("ticker") or "").strip()
-            if not raw_st:
+            raw_tk = str(it.get("ticker") or "").strip().upper()
+            raw_st = str(it.get("stock") or "").strip()
+            if not raw_tk and not raw_st:
                 continue
-            if tk_u and (raw_st.upper() == tk_u or re.search(rf"\({re.escape(tk_u)}\)", raw_st, re.I)):
+            if tk_u and raw_tk and raw_tk == tk_u:
                 return True
-            st_clean = re.sub(r"\b(ltd|limited|india|industries|corp|corporation|co|inc)\b", "", raw_st, flags=re.I)
-            st_clean = re.sub(r"\s+", " ", st_clean).strip().lower()
-            if name_clean and len(name_clean) >= 4 and (st_clean == name_clean or name_clean in st_clean or st_clean in name_clean):
+            if tk_u and raw_st and (raw_st.upper() == tk_u or re.search(rf"\({re.escape(tk_u)}\)", raw_st, re.I)):
+                return True
+            st_clean = _normalize_company_match(raw_st)
+            if name_clean and len(name_clean) >= 4 and st_clean == name_clean:
                 return True
         return False
 
@@ -1530,6 +1563,17 @@ def check_red_flags(bundle: dict[str, Any]) -> list[dict[str, str]]:
                 }
             )
 
+    # Unadjusted split/bonus price discontinuity guard (blocks false levels/R:R)
+    if ut.get("corp_action_suspect"):
+        jump_txt = f" ({ut.get('corp_action_jump_pct')}% on {ut.get('corp_action_date')})" if ut.get("corp_action_jump_pct") else ""
+        flags.append(
+            {
+                "code": "CORP_ACTION_SUSPECT",
+                "severity": "critical",
+                "detail": f"Suspected unadjusted split/bonus price discontinuity{jump_txt}; verify corporate-action adjustment before acting.",
+            }
+        )
+
     # Volatility / overnight gap guard from real ATR-14 & worst 20d gap-down
     atr_pct = _to_float(ut.get("atr_14_pct"))
     max_gap_dn = _to_float(ut.get("max_gap_down_20d_pct"))
@@ -1685,6 +1729,7 @@ def classify_quality_and_timing(
         or "SELL_THE_NEWS_RISK" in codes
         or "LOW_VOLUME_RALLY" in codes
         or "PE_SELL_ZONE" in codes
+        or "CORP_ACTION_SUSPECT" in codes
         or mom < 45.0
     ):
         entry_timing = "WAIT"

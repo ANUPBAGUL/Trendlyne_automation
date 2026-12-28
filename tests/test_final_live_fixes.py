@@ -16,7 +16,8 @@ import single_stock_research
 import tools
 import ui_server
 from tl_tools.approved import nse_announcements, stock_section, upstox_data
-from tl_tools.core import verifier
+from tl_tools.core import scoring, signal_card, verifier
+from tl_tools.core.rules import check_red_flags
 
 BASE_URL = "http://127.0.0.1:8765"
 
@@ -437,6 +438,238 @@ def test_confirmed_mutation_routes_execute_with_stubbed_services(monkeypatch, tm
     monkeypatch.setattr(ui_server.audit_report, "run_audit", lambda tickers=None, max_stocks=4: {"status": "ok"})
     r8 = c.post("/api/audit/run", json={"tickers": "INFY", "max_stocks": 1, "confirm": True})
     assert r8.status_code == 200 and r8.json()["status"] == "ok"
+
+
+def _base_cap_bundle():
+    snap = {
+        "url": "https://trendlyne.com/equity/1/TEST/test-ltd/",
+        "snapshot_status": "ok",
+        "dvm_summary": "Durability Score: 90/100",
+        "technicals_summary": "Day RSI: 58.0 | Day MACD: 1.0",
+        "upstox_tech": {
+            "ltp": 100.0,
+            "pct_vs_dma50": 4.0,
+            "pct_vs_dma200": 12.0,
+            "rsi_14": 58.0,
+            "vol_ratio_20d": 1.2,
+            "atr_14_pct": 3.0,
+            "rs_1m_pct": 5.0,
+            "rs_vs_nifty_1m": 5.0,
+        },
+    }
+    return {
+        "ticker": "TEST",
+        "metrics": {
+            "Durability Score": 90,
+            "Valuation Score": 75,
+            "Momentum Score": 80,
+            "ROE Annual %": 25,
+            "PE TTM": 16,
+            "Revenue YoY Growth %": 20,
+            "Net Profit YoY Growth %": 30,
+        },
+        "snapshot": snap,
+        "red_flags": [],
+        "surveillance_status": "ok",
+        "book_context": {},
+        "classification": {"entry_timing": "READY", "track": "long_term"},
+    }
+
+
+def _strong_eval(action="ADD_TO_WATCHLIST", score=8):
+    return {
+        "ticker": "TEST",
+        "conviction_score": score,
+        "recommended_action": action,
+        "bull_points": ["ROE 25% [screener]"],
+        "bear_risks": ["Risk noted [snapshot]"],
+        "one_line_verdict": "Strong setup.",
+    }
+
+
+def test_quant_and_surveillance_caps_are_hard_verifier_and_proposal_gates():
+    # Stage-I ASM is a warning flag, but must still hard-cap score/action and block proposals.
+    bundle = _base_cap_bundle()
+    bundle["red_flags"] = [
+        {"code": "ASM_GSM_SURVEILLANCE", "severity": "warning", "detail": "Long Term Stage I"}
+    ]
+    updated, res = verifier.verify_evaluation(
+        _strong_eval(), bundle, {"screener", "snapshot", "rules", "red_flag", "red_flags"}, min_conviction_for_action=7
+    )
+    assert "surveillance_cap" in res["gate_reasons"]
+    assert res["action_downgraded"] is True
+    assert res["final_action"] == "ALERT_ONLY"
+    assert updated["conviction_score"] <= 4
+    assert graph._build_proposed_actions([updated], 7) == []
+
+    # Broken trend cap (DMA200 < 0 and RS1M < -5) must cap score/action.
+    broken = _base_cap_bundle()
+    broken["snapshot"]["rs_vs_nifty_1m"] = -8.5
+    broken["snapshot"]["upstox_tech"].update({"pct_vs_dma200": -12.0, "rs_vs_nifty_1m": -8.5})
+    updated_b, res_b = verifier.verify_evaluation(
+        _strong_eval("PRIORITY_WATCHLIST"), broken, {"screener", "snapshot", "rules"}, min_conviction_for_action=7
+    )
+    assert "broken_trend_cap" in res_b["gate_reasons"]
+    assert res_b["final_action"] == "ALERT_ONLY"
+    assert updated_b["conviction_score"] <= 5
+    assert graph._build_proposed_actions([updated_b], 7) == []
+
+    # Unadjusted split/corp-action suspect must hard-block to VERIFY_GAP and never propose.
+    split = _base_cap_bundle()
+    split["snapshot"]["upstox_tech"].update({"corp_action_suspect": True, "corp_action_jump_pct": -66.7})
+    split["red_flags"] = check_red_flags(split)
+    updated_c, res_c = verifier.verify_evaluation(
+        _strong_eval("PRIORITY_WATCHLIST"),
+        split,
+        {"screener", "snapshot", "rules", "red_flag", "red_flags"},
+        min_conviction_for_action=7,
+    )
+    assert "CORP_ACTION_SUSPECT" in {f["code"] for f in split["red_flags"]}
+    assert "corp_action_suspect" in res_c["gate_reasons"]
+    assert res_c["final_action"] == "VERIFY_GAP"
+    assert graph._build_proposed_actions([updated_c], 7) == []
+    # Defense in depth even if a caller skips verifier entirely.
+    assert graph._build_proposed_actions(
+        [{"ticker": "SPLIT", "conviction_score": 8, "recommended_action": "PRIORITY_WATCHLIST", "corp_action_suspect": True}],
+        7,
+    ) == []
+
+
+def test_graph_analyst_bundle_carries_consensus_and_delivery_into_quant_plan():
+    class _Chain:
+        def invoke(self, _messages, *_args, **_kwargs):
+            return graph.AnalystBatch(
+                evaluations=[
+                    graph.StockEvaluation(
+                        ticker="TEST",
+                        conviction_score=6,
+                        recommended_action="ALERT_ONLY",
+                        bull_points=["Durability 85 [screener]"],
+                        bear_risks=["Thin coverage [snapshot]"],
+                        one_line_verdict="Balanced setup.",
+                    )
+                ]
+            )
+
+    snap = {
+        "ticker": "TEST",
+        "url": "https://trendlyne.com/equity/1/TEST/test/",
+        "snapshot_status": "ok",
+        "dvm_summary": "Durability Score: 85/100",
+        "upstox_tech": {
+            "ltp": 100.0,
+            "pct_vs_dma50": 4.0,
+            "pct_vs_dma200": 10.0,
+            "rsi_14": 58.0,
+            "vol_ratio_20d": 1.2,
+            "atr_14_pct": 3.0,
+            "rs_1m_pct": 4.0,
+            "high_52w": 130.0,
+        },
+        "consensus_metrics": {"target_price": 125.0, "upside_pct": 25.0, "rating": "STRONG BUY"},
+        "delivery": {"latest_delivery_pct": 62.0, "week_avg_delivery_pct": 52.0, "delivery_chg_pp": 10.0, "rising": True, "up_day": True},
+    }
+    cand = {
+        "ticker": "TEST",
+        "stock_name": "Test Ltd",
+        "Durability Score": 85,
+        "Valuation Score": 65,
+        "Momentum Score": 68,
+        "PE TTM": 20.0,
+        "ROE Annual %": 22.0,
+        "ROCE Annual %": 24.0,
+        "Revenue YoY Growth %": 18.0,
+        "Net Profit YoY Growth %": 24.0,
+    }
+    app = graph.build_graph(
+        screener_fn=lambda *_a, **_kw: [cand],
+        snapshot_fn=lambda _t: snap,
+        market_pulse_fn=lambda: None,
+        analyst_chain=_Chain(),
+    )
+    state = {
+        "user_goal": "test",
+        "attempt": 1,
+        "selected_screener": "quality_growth",
+        "horizon": "long_term",
+        "filtered_candidates": [cand],
+        "deep_snapshots": [snap],
+        "market_pulse": {},
+        "market_regime": {"stance": "NEUTRAL"},
+        "market_events": {},
+        "executed_sources": ["screener", "snapshot", "consensus", "delivery"],
+        "execution_logs": [],
+        "data_gaps": [],
+    }
+    out = app.nodes["analyst"].bound.func(state)
+    bundle = out["evidence_bundles"][0]
+    assert bundle["consensus"]["target_price"] == 125.0
+    assert bundle["delivery"]["rising"] is True
+    ev = out["raw_evaluations"][0]
+    assert ev["target_price"] == 125.0
+    assert ev["target_source"] == "consensus_target"
+    assert ev["quant_components"]["delivery_adj"] == 0.25
+    assert "ENTRY:" in signal_card.format_signal_card_prompt(out["signal_cards"]["TEST"])
+
+
+def test_delivery_and_consensus_sections_wire_into_plan_scoring_and_signal_card():
+    snap = {
+        "ticker": "TEST",
+        "url": "https://trendlyne.com/equity/1/TEST/test/",
+        "snapshot_status": "ok",
+        "upstox_tech": {
+            "ltp": 100.0,
+            "pct_vs_dma50": 4.0,
+            "pct_vs_dma200": 10.0,
+            "rsi_14": 58.0,
+            "vol_ratio_20d": 1.2,
+            "atr_14_pct": 3.0,
+            "rs_1m_pct": 4.0,
+            "high_52w": 130.0,
+        },
+    }
+    deliv = stock_section.parse_delivery_analysis_rows(
+        [
+            ["24 Dec '26", "6863", "4250", "62.0%", "2.0%", "Rising delivery", "8567", "52.0%", "1940"],
+            ["23 Dec '26", "6147", "3000", "48.0%", "0%", "", "7963", "50.0%", "1990"],
+        ]
+    )
+    assert deliv["delivery_chg_pp"] == 10.0 and deliv["rising"] is True and deliv["up_day"] is True
+    snap, applied = graph._apply_section_data_to_snapshot(snap, "delivery", deliv)
+    assert applied is True and snap["delivery"]["delivery_chg_pp"] == 10.0
+    cons = stock_section.parse_consensus_estimates_text(
+        "Test Ltd has a share price target of Rs 125, with an upside of 25%. "
+        "The consensus recommendation from 20 analysts for Test Ltd is STRONG BUY"
+    )
+    snap, applied_c = graph._apply_section_data_to_snapshot(snap, "consensus", cons)
+    assert applied_c is True and snap["consensus_metrics"]["target_price"] == 125.0
+
+    bundle = {
+        "ticker": "TEST",
+        "metrics": {
+            "Durability Score": 80,
+            "Valuation Score": 65,
+            "Momentum Score": 68,
+            "PE TTM": 20.0,
+            "ROE Annual %": 22.0,
+            "ROCE Annual %": 24.0,
+            "Revenue YoY Growth %": 18.0,
+            "Net Profit YoY Growth %": 24.0,
+        },
+        "snapshot": snap,
+        "delivery": snap["delivery"],
+        "consensus": snap["consensus_metrics"],
+        "red_flags": [],
+        "classification": {"entry_timing": "READY", "track": "long_term"},
+    }
+    plan = scoring.compute_trade_plan(bundle, track="long_term")
+    assert plan["target_price"] == 125.0 and plan["target_source"] == "consensus_target"
+    q = scoring.compute_quant_score(bundle)
+    assert q["quant_components"]["delivery_adj"] == 0.25
+    assert q["quant_components"]["consensus_adj"] == 0.25
+    card = signal_card.build_signal_card(bundle, quant_result=q, trade_plan=plan)
+    joined_bull = " ".join(card["bull_signals"])
+    assert "DELIVERY:" in joined_bull and "CONSENSUS:" in joined_bull
 
 
 @pytest.mark.parametrize(

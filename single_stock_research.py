@@ -37,7 +37,7 @@ from tl_tools.core.rules import (
     compute_market_regime,
     compute_news_reaction_flag,
 )
-from tl_tools.core.scoring import apply_quant_layer
+from tl_tools.core.scoring import apply_quant_layer, compute_quant_score
 from tl_tools.core.verifier import verify_batch
 
 
@@ -573,12 +573,16 @@ def research_single_stock(
                 verification = ver_results[0]
 
     if not evaluation:
-        # Honest deterministic summary when LLM disabled/unavailable
+        # Honest deterministic summary when LLM disabled/unavailable.
+        # In deterministic-only mode the transparent quant model is the verdict itself,
+        # so score/action never contradict the displayed Quant Model line.
         has_crit = any(f.get("severity") == "critical" for f in red_flags)
-        act = "VERIFY_GAP" if has_crit else ("TRACK_WAIT_FOR_ENTRY" if classification["entry_timing"] != "READY" else "ALERT_ONLY")
+        q_det = compute_quant_score(bundle, regime=active_regime, horizon=hz)
+        act = str(q_det.get("quant_action") or ("VERIFY_GAP" if has_crit else "ALERT_ONLY"))
+        score_det = max(1, min(10, int(q_det.get("quant_score") or 1)))
         evaluation = {
             "ticker": sym,
-            "conviction_score": 5 if not has_crit else 3,
+            "conviction_score": score_det,
             "recommended_action": act,
             "quality_grade": classification["quality_grade"],
             "entry_timing": classification["entry_timing"],

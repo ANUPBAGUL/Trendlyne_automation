@@ -5,8 +5,12 @@ from __future__ import annotations
 import pytest
 
 from tl_tools.core.rules import (
+    _match_sector_code,
     check_red_flags,
     compute_deterministic_position_plan,
+    compute_market_regime,
+    match_industry_entry,
+    match_insider_stock,
     rank_candidates,
 )
 from tl_tools.core.scoring import compute_quant_score
@@ -187,16 +191,37 @@ class TestRulesAlphaGuards:
 
     def test_global_macro_headwind_sizing_haircut(self):
         b = _base_bundle(upstox_tech={"ltp": 100.0, "atr_14_pct": 4.0, "swing_low_20d": 90.0})
-        plan_base = compute_deterministic_position_plan(b, regime={"stance": "NEUTRAL"}, red_flags=[])
-        plan_hw = compute_deterministic_position_plan(
-            b,
-            regime={"stance": "NEUTRAL", "global_macro_stance": "HEADWIND"},
-            red_flags=[],
-        )
+        regime_base = compute_market_regime(None)
+        regime_hw = compute_market_regime({"global_macro": {"backdrop": {"stance": "HEADWIND"}}})
+        assert regime_hw["global_macro_stance"] == "HEADWIND"
+        plan_base = compute_deterministic_position_plan(b, regime=regime_base, red_flags=[])
+        plan_hw = compute_deterministic_position_plan(b, regime=regime_hw, red_flags=[])
         assert "HEADWIND" not in plan_base["sizing_basis"]
         assert "macro HEADWIND 0.85x" in plan_hw["sizing_basis"]
         # raw_wt = min(10, 0.75 / 0.10) = 7.5; hw = 7.5 * 0.85 = 6.375 -> 6.4 (HALF)
         assert plan_hw["suggested_weight_pct"] == pytest.approx(round(plan_base["suggested_weight_pct"] * 0.85, 1), abs=0.1)
+
+    def test_matching_guards_reject_substring_and_generic_token_collisions(self):
+        # Promoter collateral: exact ticker/name only, never bidirectional substring.
+        gi = {
+            "promoter_market_buys": [{"stock": "Pearl Global Industries Ltd."}],
+            "promoter_disposals": [{"stock": "Testco Textiles Ltd."}],
+        }
+        assert match_insider_stock("GLOBAL", "Global Education Ltd", gi) == (False, False)
+        assert match_insider_stock("TESTCO", "Testco Textiles Ltd", gi) == (False, True)
+        # Industry matching: public vs private sector banks must not collide on "sector"/"banks".
+        assert match_industry_entry(
+            "Public Sector Banks",
+            [{"industry": "Private Sector Banks", "pat_yoy_pct": 30.0}],
+        ) is None
+        assert match_industry_entry(
+            "Pharmaceuticals",
+            [{"industry": "Pharmaceuticals", "pat_yoy_pct": 20.0}],
+        )["pat_yoy_pct"] == 20.0
+        # Sector aliases: "biotech" is not IT; PSU bank is not private bank.
+        assert _match_sector_code("biotech", "IT") is False
+        assert _match_sector_code("public sector bank", "PVT_BANK") is False
+        assert _match_sector_code("private sector bank", "PVT_BANK") is True
 
     def test_rank_candidates_industry_and_insider_bonuses_and_default_unchanged(self):
         rows = [

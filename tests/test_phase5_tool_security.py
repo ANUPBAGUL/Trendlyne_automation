@@ -234,10 +234,17 @@ def test_browser_connectors_reject_redirect_to_disallowed_host(monkeypatch):
 
 
 def test_pead_staged_tool_filters_missing_and_nan_metrics():
+    import sys
+
     path = Path(__file__).resolve().parents[1] / "tl_tools" / "staging" / "pead_earnings_drift_alpha" / "tool.py"
     spec = importlib.util.spec_from_file_location("pead_phase5", path)
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    old_bytecode = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = old_bytecode
 
     assert mod._passes_default_filters({}) is False
     assert mod._passes_default_filters({"Market Capitalization": "nan", "Day volume multiple of week": "nan"}) is False

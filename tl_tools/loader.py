@@ -11,6 +11,7 @@ Security boundary:
 from __future__ import annotations
 
 import importlib.util
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -57,7 +58,12 @@ def _load_module(name: str, tool_py: Path):
     if spec is None or spec.loader is None:
         raise ImportError(f"Could not create module spec for {tool_py}")
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    old_bytecode = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = old_bytecode
     return module
 
 
@@ -259,10 +265,11 @@ def run_matching_approved_plugins(
             selected = [p for p in catalog if p.get("track") in (track, "all")]
         if not selected:
             selected = catalog
-    selected = selected[: max(1, int(max_plugins))]
+    max_exec = max(1, int(max_plugins))
 
     used: list[dict[str, Any]] = []
     consensus: dict[str, list[str]] = {}
+    executed = 0
     for meta in selected:
         if not allow_tier_b and meta.get("risk_tier") != "TIER_A_PURE_FILTER":
             used.append(
@@ -290,6 +297,10 @@ def run_matching_approved_plugins(
                     }
                 )
                 continue
+        # Missing-column plugins report their skips but do not consume the execution cap.
+        if executed >= max_exec:
+            continue
+        executed += 1
         res = run_approved_plugin(
             meta["name"],
             rows,

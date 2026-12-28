@@ -54,6 +54,18 @@ def _isolate_default_runtime_and_fixture_paths(monkeypatch, tmp_path):
 
             json.loads(p.read_text(encoding="utf-8"))
 
+    # Offline tests must never inherit live credentials loaded from the developer's
+    # .env (otherwise graph tests can attempt real LLM/Upstox calls). Tests that
+    # exercise credential builders explicitly monkeypatch these variables.
+    for secret_key in (
+        "GOOGLE_API_KEY",
+        "GROQ_API_KEY",
+        "UPSTOX_ACCESS_TOKEN",
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_CHAT_ID",
+    ):
+        monkeypatch.delenv(secret_key, raising=False)
+
     tmp_root = tmp_path / "_isolated_runtime"
     tmp_data = tmp_root / "data"
     tmp_exports = tmp_root / "exports"

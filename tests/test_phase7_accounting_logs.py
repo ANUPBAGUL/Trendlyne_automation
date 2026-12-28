@@ -328,6 +328,8 @@ def test_tool_builder_and_screener_builder_set_llm_timeouts(monkeypatch):
     assert tool_smith._build_llm_chain() is not None
     assert captured["groq"][-1]["timeout"] == timeout
     assert captured["groq"][-1]["max_retries"] == 0
+    assert captured["groq"][-1]["model"] == config.MODELS["analyst_fallback"]
+    assert captured["groq"][-1]["model"] != config.MODELS["analyst"]
 
     monkeypatch.setenv("GOOGLE_API_KEY", "fake-google")
     out = screener_builder._design_spec_with_llm("t_scr", "quality stocks")

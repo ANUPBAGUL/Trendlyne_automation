@@ -1,6 +1,6 @@
 # Implementation Plan & v2 Upgrade Roadmap
 
-## Current Status (2026-12-28 — `362 passed, 2 warnings` offline pytest; historical Sprint notes from 2026-12-23 `a5f710d`)
+## Current Status (2026-12-28 — `488 passed, 2 warnings` offline pytest; historical Sprint notes from 2026-12-23 `a5f710d`)
 
 - **Sprint 1 — Screener Export Verification** ✅: `config.py`, `sprint1.py`, live CSV export verified (10 rows at `Page Size: 10`).
 - **Sprint 2 — Deterministic Tools** ✅: `tools.py` implements CSV validation + applied/skipped filter tracking, fail-fast autocomplete navigation, strict `<=2,500` char snapshots (`VISAKAIND` live-verified), single-tab reuse, `.dropdown-menu.wldd` visible-only watchlist detection (`INFY` live-verified returning `FAILED_MODAL_TARGET_NOT_FOUND` cleanly), and safe Telegram chunking.
@@ -73,7 +73,7 @@
 - **Files**: `graph.py`, `.env.example`, `.gitignore`
 - **Tasks**:
   - Build `ResearchState` with `SqliteSaver` (`data/checkpoints.db`).
-  - Wire Commander (`gemini-3.1-flash-lite`) + Analyst (`openai/gpt-oss-120b` `.with_fallbacks([gemini_flash])`).
+  - Wire Commander (`gemini-3.1-flash-lite`) + Analyst (`gemini-3.1-flash-lite` `.with_fallbacks([openai/gpt-oss-120b])`).
   - Add conditional router: if Pass 1 finds `< 2` ideas with `conviction_score >= 7`, retry Pass 2 with `"backup_value"`.
   - Add `interrupt_before=["executor"]` and clean `y/n` terminal approval prompt.
 - **Acceptance Criteria**:

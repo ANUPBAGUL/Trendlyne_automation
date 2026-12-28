@@ -19,8 +19,12 @@ from __future__ import annotations
 import argparse
 import csv
 import math
+import sys
 from pathlib import Path
 from typing import Any
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from tl_tools.approved import asm_gsm_guard
 from tl_tools.core.rules import _match_sector_code, metric_float
@@ -384,8 +388,10 @@ def rank_pead_universe(
             comp_z = round(comp_z + sec_tw, 4)
             pead_score = round(_clip(50.0 + 18.0 * comp_z, 1.0, 99.0), 1)
         else:
+            # No measured pillar or excluded: never let an unmeasured ticker outrank
+            # a real negative-score candidate via a neutral 50.
             comp_z = 0.0
-            pead_score = 0.0 if not e["investable"] else 50.0
+            pead_score = 0.0
 
         results.append({
             "ticker": tk,

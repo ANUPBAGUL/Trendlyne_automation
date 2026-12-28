@@ -392,8 +392,9 @@ LIMITS: dict[str, float | int] = {
     "telegram_chunk_size": 3800,
 }
 
-# Free-tier LLM models (gemini-3.1-flash-lite promoted to Analyst primary after 2026-12-28 counterfactual eval:
-# Gemini 8/8 non-timeout vs Groq governance_shock fail + 429 TPM)
+# Free-tier LLM models (gemini-3.1-flash-lite promoted to Analyst primary after 2026-12-28
+# standalone 10-case counterfactual eval: Gemini 8/8 non-timeout vs Groq governance_shock fail + 429 TPM;
+# eval_agent_comprehension.py is a diagnostic harness, not the production prompt path).
 MODELS: dict[str, str] = {
     "commander": "gemini-3.1-flash-lite",
     "analyst": "gemini-3.1-flash-lite",

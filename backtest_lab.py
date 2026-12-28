@@ -180,6 +180,39 @@ def _compute_benchmark_post_tax_10y_cagr_pct(benchmark_cagr_pct: float) -> float
     return round(((net_multiple ** 0.1) - 1.0) * 100.0, 2)
 
 
+def _post_tax_cagr_pct(
+    periods: list[dict[str, Any]],
+    ppy: float,
+    *,
+    turnovers: list[float],
+    rt_cost: float,
+    tax_bucket: str,
+) -> float:
+    """Compute post-tax CAGR with timing consistent with the benchmark convention.
+
+    - LTCG: gains accrue gross and deferred 12.5% tax is paid on terminal gain
+      (same convention as ``_compute_benchmark_post_tax_10y_cagr_pct``).
+    - STCG: positive gains are taxed at 20% each period (shorter holding period,
+      realized on rebalance).
+    """
+    if not periods:
+        return 0.0
+    factor = 1.0
+    for idx, p in enumerate(periods):
+        to = turnovers[idx] if idx < len(turnovers) else 0.0
+        net_f = max(0.01, 1.0 + (float(p["avg_chg_pct"]) / 100.0) - to * rt_cost)
+        if tax_bucket == "STCG":
+            gain = max(0.0, net_f - 1.0)
+            net_f = 1.0 + gain * (1.0 - STCG_TAX_RATE)
+        factor *= net_f
+    if tax_bucket == "LTCG":
+        gain = max(0.0, factor - 1.0)
+        factor = 1.0 + gain * (1.0 - LTCG_TAX_RATE)
+    years = max(len(periods) / max(ppy, 0.25), 0.25)
+    cagr = ((factor ** (1.0 / years)) - 1.0) * 100.0
+    return round(cagr, 2)
+
+
 def analyze_backtest_csv(
     csv_path: Path,
     *,
@@ -189,9 +222,9 @@ def analyze_backtest_csv(
     """Compute honest friction-adjusted forensic metrics from a downloaded backtest CSV.
 
     ``benchmark_cagr_pct`` defaults to 13.5%, an approximate Nifty 500 TRI reference
-    (not live-fetched). Post-tax figures use simplified India equity delivery drag:
-    20% STCG (hold < 12M) or 12.5% LTCG (hold >= 12M) on ``net_cagr_1pct_rt``, versus
-    a 10Y deferred 12.5% LTCG exit on the benchmark reference.
+    (not live-fetched). Post-tax figures use simplified India equity delivery tax timing:
+    20% STCG taxed on positive gains each period (hold < 12M), or 12.5% LTCG deferred on
+    terminal gain (hold >= 12M), matched to a 10Y deferred 12.5% LTCG benchmark reference.
     """
     periods = parse_backtest_csv(csv_path)
     name = label or csv_path.stem
@@ -228,8 +261,13 @@ def analyze_backtest_csv(
     net_2pct_cagr, _ = _cagr_from_periods(periods, ppy, rt_cost=0.02, turnovers=turnovers)
     max_dd = _max_drawdown_pct(nav_curve)
 
-    tax_rate = STCG_TAX_RATE if tax_bucket == "STCG" else LTCG_TAX_RATE
-    est_post_tax_cagr = round(net_1pct_cagr * (1.0 - tax_rate), 2)
+    est_post_tax_cagr = _post_tax_cagr_pct(
+        periods,
+        ppy,
+        turnovers=turnovers,
+        rt_cost=0.01,
+        tax_bucket=tax_bucket,
+    )
     benchmark_post_tax_10y = _compute_benchmark_post_tax_10y_cagr_pct(benchmark_cagr_pct)
     est_excess_post_tax_vs_bm = round(est_post_tax_cagr - benchmark_post_tax_10y, 2)
     calmar_ratio = round(net_1pct_cagr / max_dd, 2) if max_dd > 0 else None
@@ -357,9 +395,10 @@ def render_lab_markdown(results: list[dict[str, Any]], *, blockers: dict[str, st
         bm_ref = f"{next(iter(bm_rates)):.1f}%" if len(bm_rates) == 1 else f"{DEFAULT_BENCHMARK_CAGR_PCT:.1f}%"
         lines.append("")
         lines.append(
-            f"_Note: `Post-Tax` applies simplified India equity delivery drag on `Net 1% RT` "
-            f"(20% STCG if hold < 12M, 12.5% LTCG if >= 12M); `vs BM` compares against an approximate "
-            f"{bm_ref} Nifty 500 TRI reference (not live-fetched) held 10Y with deferred 12.5% LTCG._"
+            f"_Note: `Post-Tax` uses `Net 1% RT` with simplified India equity tax timing "
+            f"(20% STCG on positive gains each period if est. hold < 12M; 12.5% LTCG deferred on terminal gain if >= 12M); "
+            f"`vs BM` compares against an approximate {bm_ref} Nifty 500 TRI reference (not live-fetched) "
+            f"held 10Y with deferred 12.5% LTCG._"
         )
         lines.append("")
         lines.append("## Regime & Liquidity Notes")

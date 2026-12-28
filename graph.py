@@ -7,7 +7,8 @@ Topology:
 
 LLMs (configured in config.MODELS):
   - Commander: gemini-3.1-flash-lite (Google AI Studio free tier)
-  - Analyst:   openai/gpt-oss-120b (Groq free tier) with .with_fallbacks([gemini-3.1-flash-lite])
+  - Analyst:   gemini-3.1-flash-lite primary, openai/gpt-oss-120b fallback
+  - Critic:    gemini-3.1-flash-lite primary, openai/gpt-oss-120b fallback
 """
 
 from __future__ import annotations
@@ -205,43 +206,6 @@ class CriticBatch(BaseModel):
 _UNTRUSTED_TAG_RE = re.compile(r"</?\s*untrusted_market_data\s*>", re.I)
 
 
-_PROMPT_NOISE_KEYS: frozenset[str] = frozenset({
-    "char_count",
-    "captured_at",
-    "source_url",
-    "cache_hit",
-    "csv_path",
-    "source_screeners",
-    "matched_approved_tools",
-})
-
-
-def _compact_for_analyst_prompt(obj: Any) -> Any:
-    """Recursively strip nulls, empties, and non-evidence metadata to trim LLM prompt tokens.
-
-    Preserves numeric values (including 0/0.0 and False), ticker, url, and exchange_flag.
-    """
-    if isinstance(obj, dict):
-        cleaned: dict[str, Any] = {}
-        for k, v in obj.items():
-            if k in _PROMPT_NOISE_KEYS:
-                continue
-            cv = _compact_for_analyst_prompt(v)
-            if cv is None or cv == "" or cv == [] or cv == {}:
-                continue
-            cleaned[k] = cv
-        return cleaned
-    if isinstance(obj, list):
-        cleaned_list = []
-        for item in obj:
-            ci = _compact_for_analyst_prompt(item)
-            if ci is None or ci == "" or ci == [] or ci == {}:
-                continue
-            cleaned_list.append(ci)
-        return cleaned_list
-    return obj
-
-
 _COMPANY_SUFFIX_RE = re.compile(
     r"\b(?:ltd|limited|india|industries|industry|corp|corporation|co|company|inc|plc|pvt|private|the)\b",
     re.I,
@@ -288,7 +252,16 @@ def _match_discover_risk_alerts(
         exact_ticker = bool(tk_u and (raw_upper == tk_u or f"({tk_u})" in raw_upper))
         norm_stock = _normalize_company_name(raw_stock)
         exact_name = bool(norm_name and norm_stock and norm_stock == norm_name)
-        if exact_ticker or exact_name:
+        # Discover cards truncate long company names to 50 chars; allow a strict prefix
+        # match only for genuine truncation-length strings.
+        truncated_prefix = bool(
+            len(raw_stock) >= 45
+            and norm_name
+            and norm_stock
+            and len(norm_stock) >= 6
+            and norm_name.startswith(norm_stock)
+        )
+        if exact_ticker or exact_name or truncated_prefix:
             hits.append(it)
     return hits[:4]
 
@@ -636,6 +609,13 @@ def _build_proposed_actions(evals: list[dict[str, Any]], min_score: int) -> list
         score = coerce_conviction_score(e.get("conviction_score", 0))
         track = e.get("track")
         verifier_downgraded = bool(e.get("verifier_downgraded"))
+        quant_hard_cap = bool(
+            e.get("corp_action_suspect") or e.get("surveillance_cap") or e.get("broken_trend_cap")
+        )
+        if quant_hard_cap:
+            # Defense in depth: these deterministic caps can never be proposed even if an upstream
+            # caller forgets to route the evaluation through verifier.py.
+            continue
         if action in ("ADD_TO_WATCHLIST", "PRIORITY_WATCHLIST") and score >= min_score and not verifier_downgraded:
             out.append(
                 {
@@ -1157,10 +1137,26 @@ def _apply_section_data_to_snapshot(
             snap["financials_yoy"] = merged_fin
     elif sec == "delivery":
         snap["delivery_summary"] = summary_txt[:240]
+        snap["delivery"] = {
+            k: sec_data.get(k)
+            for k in (
+                "latest_delivery_pct",
+                "week_avg_delivery_pct",
+                "avg_5d_delivery_pct",
+                "delivery_chg_pp",
+                "rising",
+                "up_day",
+                "latest_insight",
+            )
+            if sec_data.get(k) is not None
+        }
     elif sec == "consensus":
         snap["consensus_summary"] = summary_txt[:240]
         if sec_data.get("metrics"):
-            snap["consensus_metrics"] = dict(sec_data["metrics"])
+            metrics_d = dict(sec_data["metrics"])
+            snap["consensus_metrics"] = metrics_d
+            if metrics_d.get("target_price") is not None:
+                snap["consensus_target"] = metrics_d["target_price"]
     elif sec == "insider_sast":
         snap["insider_sast_summary"] = summary_txt[:240]
         if sec_data.get("signal") and sec_data.get("signal") != "NEUTRAL":
@@ -2888,6 +2884,8 @@ def build_graph(
                 "snapshot": snap_d,
                 "financials": snap_d.get("financials_yoy") or {},
                 "shareholding": snap_d.get("shareholding") or {},
+                "consensus": snap_d.get("consensus_metrics") or {},
+                "delivery": snap_d.get("delivery") or {},
                 "sector_rotation": sec_rot_ctx,
                 "surveillance": asm_gsm_guard.check_ticker_surveillance(t, asm_ctx),
                 "upcoming_events": upcoming_events.get_ticker_upcoming_events(t, ue_ctx, max_days=14),

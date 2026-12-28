@@ -293,10 +293,11 @@ def format_signal_card_prompt(card: dict[str, Any]) -> str:
     stop = f"₹{pa['invalidation_price']}" if pa.get("invalidation_price") is not None else "n/a"
     tgt = f"₹{pa['target_price']}" if pa.get("target_price") is not None else "n/a"
     rr = f"{pa['rr_ratio']:.2f}x" if isinstance(pa.get("rr_ratio"), (int, float)) else "n/a"
+    entry = str(pa.get("entry_zone") or "n/a")
     lines = [
         f"STOCK_ID: {card.get('ticker', 'UNKNOWN')} | TRACK: {card.get('track', 'long_term')} | "
         f"QUANT_PRIOR: {qp.get('score', 0)}/10 ({qp.get('action', 'VERIFY_GAP')}, cov {qp.get('coverage_pct', 0):.0f}%) | "
-        f"STOP/TARGET/R:R: {stop}/{tgt}/{rr}",
+        f"ENTRY: {entry} | STOP/TARGET/R:R: {stop}/{tgt}/{rr}",
         "BULL:",
         *(f"  - {s}" for s in (card.get("bull_signals") or ["none"])),
         "BEAR:",

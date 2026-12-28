@@ -285,15 +285,10 @@ def test_discover_risk_alerts_strict_matching_blocks_substring_collision():
     assert graph._match_discover_risk_alerts("OTHER", "Some Other Name", payload) == []
 
 
-def test_examples_json_and_fixture_are_identical_with_four_edge_cases():
-    repo_root = Path(__file__).resolve().parents[1]
-    main_fp = repo_root / "data" / "examples.json"
-    fix_fp = repo_root / "tests" / "fixtures" / "catalogs" / "examples.json"
-    main_raw = main_fp.read_text(encoding="utf-8")
-    fix_raw = fix_fp.read_text(encoding="utf-8")
-    assert main_raw == fix_raw
-
-    items = json.loads(main_raw)
+def test_examples_fixture_has_four_edge_cases():
+    fix_fp = Path(__file__).resolve().parent / "fixtures" / "catalogs" / "examples.json"
+    raw = fix_fp.read_text(encoding="utf-8")
+    items = json.loads(raw)
     assert isinstance(items, list)
     assert len(items) == 4
     by_label = {it["label"]: it["evaluation"] for it in items}

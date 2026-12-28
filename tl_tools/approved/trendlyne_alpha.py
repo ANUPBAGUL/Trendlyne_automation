@@ -425,21 +425,43 @@ def match_discover_alerts(
     stock_name: str | None,
     payload: dict[str, Any] | None,
 ) -> list[dict[str, str]]:
-    """Match cached Discover risk/catalyst filings against a stock name/ticker."""
+    """Match cached Discover risk/catalyst filings strictly by ticker or normalized company name."""
     if not payload or not isinstance(payload, dict):
         return []
     items = list(payload.get("risks") or []) + list(payload.get("catalysts") or [])
     if not items:
         return []
     tk_u = str(ticker or "").strip().upper()
-    name_clean = re.sub(r"\b(ltd|limited|india|industries|corp|corporation|co|inc)\b", "", str(stock_name or ""), flags=re.I)
-    name_clean = re.sub(r"\s+", " ", name_clean).strip().lower()
+
+    def _norm(raw: Any) -> str:
+        s = re.sub(r"[^a-z0-9]+", " ", str(raw or "").lower())
+        s = re.sub(r"\b(ltd|limited|india|industries|industry|corp|corporation|co|company|inc|plc)\b", " ", s)
+        return re.sub(r"\s+", " ", s).strip()
+
+    name_clean = _norm(stock_name)
     hits: list[dict[str, str]] = []
     for it in items:
-        st_l = str(it.get("stock") or "").strip().lower()
-        if not st_l:
+        raw_stock = str(it.get("stock") or "").strip()
+        if not raw_stock:
             continue
-        if (tk_u and len(tk_u) >= 4 and tk_u.lower() in st_l) or (name_clean and len(name_clean) >= 4 and (name_clean in st_l or st_l in name_clean)):
+        st_clean = _norm(raw_stock)
+        ticker_match = bool(
+            tk_u
+            and (
+                raw_stock.upper() == tk_u
+                or re.search(rf"\({re.escape(tk_u)}\)", raw_stock, re.I)
+            )
+        )
+        name_match = bool(
+            name_clean
+            and len(name_clean) >= 4
+            and st_clean
+            and (
+                st_clean == name_clean
+                or (len(raw_stock) >= 45 and len(st_clean) >= 6 and name_clean.startswith(st_clean))
+            )
+        )
+        if ticker_match or name_match:
             hits.append(it)
     return hits[:3]
 

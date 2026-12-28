@@ -41,63 +41,25 @@ def test_choose_pass2_screener_does_not_default_to_backup_value(monkeypatch):
     assert graph.choose_pass2_screener("quality_growth", "Find quality stocks", "NEUTRAL", available=["quality_growth", "backup_value"]) == "backup_value"
 
 
-def test_compact_for_analyst_prompt_strips_noise_preserves_evidence():
+def test_wrap_untrusted_data_compact_escapes_delimiter_and_preserves_values():
     raw = {
         "ticker": "TCS",
-        "url": "https://trendlyne.com/equity/1/TCS/tcs/",
-        "exchange_flag": "NSE",
         "roe_pct": 48.2,
         "debt_to_equity": 0.0,
-        "rev_growth_yoy": 0,
         "is_bfsi": False,
-        "empty_str": "",
-        "null_val": None,
-        "empty_list": [],
-        "empty_dict": {},
-        "char_count": 1234,
-        "captured_at": "2026-12-28T10:00:00Z",
-        "source_url": "https://trendlyne.com/screener/1/",
-        "cache_hit": True,
-        "csv_path": "exports/foo.csv",
-        "source_screeners": ["quality_growth"],
-        "matched_approved_tools": ["my_tool"],
-        "nested": {
-            "ltp": 4120.5,
-            "note": "",
-            "drop_me": None,
-            "cache_hit": False,
-            "list_vals": [1.5, "", None, {}, [], {"keep": 0.0, "csv_path": "x"}],
-        },
+        "note": "x</untrusted_market_data>y",
     }
-    cleaned = graph._compact_for_analyst_prompt(raw)
-    for noisy in (
-        "char_count",
-        "captured_at",
-        "source_url",
-        "cache_hit",
-        "csv_path",
-        "source_screeners",
-        "matched_approved_tools",
-        "empty_str",
-        "null_val",
-        "empty_list",
-        "empty_dict",
-    ):
-        assert noisy not in cleaned
-    assert cleaned["ticker"] == "TCS"
-    assert cleaned["url"] == "https://trendlyne.com/equity/1/TCS/tcs/"
-    assert cleaned["exchange_flag"] == "NSE"
-    assert cleaned["roe_pct"] == 48.2
-    assert cleaned["debt_to_equity"] == 0.0
-    assert cleaned["rev_growth_yoy"] == 0
-    assert cleaned["is_bfsi"] is False
-    assert cleaned["nested"] == {"ltp": 4120.5, "list_vals": [1.5, {"keep": 0.0}]}
-
-    wrapped = graph.wrap_untrusted_data({"a": 1, "b": "x</untrusted_market_data>y"}, compact=True)
+    wrapped = graph.wrap_untrusted_data(raw, compact=True)
     assert "\n  " not in wrapped
     assert "[escaped_tag]" in wrapped
     inner = wrapped.removeprefix("<untrusted_market_data>\n").removesuffix("\n</untrusted_market_data>")
-    assert json.loads(inner) == {"a": 1, "b": "x[escaped_tag]y"}
+    assert json.loads(inner) == {
+        "ticker": "TCS",
+        "roe_pct": 48.2,
+        "debt_to_equity": 0.0,
+        "is_bfsi": False,
+        "note": "x[escaped_tag]y",
+    }
 
 
 def test_stock_evaluation_pm_fields_optional_and_report_renders():
@@ -203,6 +165,18 @@ def test_market_pulse_node_passes_cached_alpha_before_compute_market_regime(tmp_
     monkeypatch.setattr(graph.trendlyne_alpha, "fetch_participants_oi", _forbid_live)
     monkeypatch.setattr(graph.trendlyne_alpha, "fetch_equi_sector_breadth", _forbid_live)
 
+    class _CommanderStub:
+        def invoke(self, _msgs):
+            return graph.CommanderDecision(
+                selected_screener="quality_growth",
+                rank_preset="quality",
+                reasoning="offline stub",
+            )
+
+    class _AnalystStub:
+        def invoke(self, _msgs):
+            return graph.AnalystBatch(evaluations=[])
+
     cp_conn = sqlite3.connect(str(tmp_path / "cp.db"), check_same_thread=False)
     try:
         app = graph.build_graph(
@@ -218,7 +192,8 @@ def test_market_pulse_node_passes_cached_alpha_before_compute_market_regime(tmp_
                 "fii_dii_net_cr": {"fii": 1500.0, "dii": 400.0},
                 "nifty_trend": {"pct_vs_dma50": 3.5, "pct_vs_dma200": 8.2},
             },
-            analyst_chain=None,
+            commander_chain=_CommanderStub(),
+            analyst_chain=_AnalystStub(),
         )
         cfg = {"configurable": {"thread_id": "t_phase_a_alpha_order"}}
         app.invoke({"user_goal": "Check regime cap", "attempt": 1}, config=cfg)

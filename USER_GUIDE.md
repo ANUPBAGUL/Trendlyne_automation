@@ -17,8 +17,8 @@ Or do these **4 quick checks** manually (takes ~60 seconds):
 
 ### Step 2 — `.env` Keys Check
 Verify your local `.env` has (never paste keys into chat or git):
-- `GOOGLE_API_KEY` — Commander + Critic + Analyst fallback (`gemini-3.1-flash-lite`)
-- `GROQ_API_KEY` — Analyst primary (`openai/gpt-oss-120b`)
+- `GOOGLE_API_KEY` - Commander + Analyst + Critic primary (`gemini-3.1-flash-lite`)
+- `GROQ_API_KEY` - Analyst/Critic fallback + Tool Smith (`openai/gpt-oss-120b`)
 - `UPSTOX_ACCESS_TOKEN` — **read-only** daily token *(Upstox tokens expire daily — refresh when you see `auth_expired` in logs)*
 - `TELEGRAM_BOT_TOKEN` & `TELEGRAM_CHAT_ID` — *(optional)* phone alerts
 
@@ -268,7 +268,7 @@ Get-ScheduledTask -TaskName "TrendlynePlatformScout" | Get-ScheduledTaskInfo
 ```powershell
 python -m pytest -q
 ```
-Expected baseline: **`362 passed, 2 warnings`** (covers `tests/` and `tl_tools/approved/`, workspace + clean clone). Follow [TESTING_STRATEGY.md](TESTING_STRATEGY.md) for any coding changes.
+Expected baseline: **`488 passed, 2 warnings`** (covers `tests/` and `tl_tools/approved/`, workspace + clean clone). Follow [TESTING_STRATEGY.md](TESTING_STRATEGY.md) for any coding changes.
 
 ### One-Click Full Analysis (`http://127.0.0.1:8765`)
 Click **`Run Full Analysis`** at the top of the left sidebar (visible on every tab) after **`16:00 IST`** on trading days. It runs strictly in safe **`dry_run=True` + `report_only=True`** mode (zero Trendlyne watchlist writes):

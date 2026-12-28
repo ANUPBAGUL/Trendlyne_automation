@@ -1,6 +1,9 @@
 """Opt-in live adversarial counterfactual comprehension eval suite for financial LLM agents.
 
 Intentionally NOT named ``test_*.py`` so offline ``pytest`` skips it.
+This is a standalone 5-layer diagnostic harness with its own synthetic cards/renderer;
+it is not the production signal-card prompt path and should not be treated as an
+end-to-end production guardrail certification.
 
 Usage:
     python tests/eval_agent_comprehension.py --provider groq

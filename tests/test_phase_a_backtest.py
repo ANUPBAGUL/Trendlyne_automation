@@ -34,7 +34,7 @@ def _diversified_trades(tickers: list[str], start_px: float = 100.0, chg: float 
 
 
 def test_stcg_20pct_post_tax_and_lagged_benchmark(tmp_path: Path):
-    """Quarterly full-turnover run near ~14.24% net STCG should drop to ~11.39% (< 12.43% BM)."""
+    """Quarterly full-turnover net run ~14.22% taxed on positive period gains drops to ~11.26% (< 12.44% BM)."""
     # Period 1: 0% turnover; Periods 2..4: 100% turnover -> avg_to = 1.0, ppy = 4 -> ann_to = 400% -> STCG.
     # Each period cost = 1.0% except period 1 (0%). To land net_cagr_1pct_rt near 14.24%:
     # gross factors across 4 quarters -> net factor = 1.1424.
@@ -53,7 +53,10 @@ def test_stcg_20pct_post_tax_and_lagged_benchmark(tmp_path: Path):
 
     assert r["tax_bucket"] == "STCG"
     assert r["net_cagr_1pct_rt"] == pytest.approx(14.22, abs=0.05)
-    assert r["est_post_tax_cagr_pct"] == round(r["net_cagr_1pct_rt"] * 0.80, 2)
+    # Per-period STCG: each net +3.38% period becomes +2.704% after 20% tax on gains.
+    expected_stcg = round((((1.0 + 0.0338 * 0.80) ** 4) - 1.0) * 100.0, 2)
+    assert r["est_post_tax_cagr_pct"] == expected_stcg
+    assert r["est_post_tax_cagr_pct"] == 11.26
     assert r["benchmark_post_tax_10y_cagr_pct"] == 12.44
     assert r["est_excess_post_tax_vs_bm_pct"] == round(r["est_post_tax_cagr_pct"] - 12.44, 2)
     assert r["est_excess_post_tax_vs_bm_pct"] < 0
@@ -77,9 +80,13 @@ def test_ltcg_12_5pct_post_tax_and_benchmark_outperformance(tmp_path: Path):
 
     assert r["tax_bucket"] == "LTCG"
     assert r["net_cagr_1pct_rt"] == 20.0
-    assert r["est_post_tax_cagr_pct"] == round(20.0 * 0.875, 2)  # 17.50
+    # Deferred terminal 12.5% LTCG on 1.2^3 gross multiple -> 17.86% post-tax CAGR.
+    expected_ltcg = round((((1.0 + ((1.2 ** 3) - 1.0) * 0.875) ** (1.0 / 3.0)) - 1.0) * 100.0, 2)
+    assert expected_ltcg == 17.86
+    assert r["est_post_tax_cagr_pct"] == expected_ltcg
     assert r["benchmark_post_tax_10y_cagr_pct"] == 12.44
-    assert r["est_excess_post_tax_vs_bm_pct"] == 5.06
+    assert r["est_excess_post_tax_vs_bm_pct"] == round(expected_ltcg - 12.44, 2)
+    assert r["est_excess_post_tax_vs_bm_pct"] == 5.42
     assert "LAGGED_BENCHMARK" not in r["cautions"]
     assert r["verdict"] == "ROBUST_CANDIDATE"
 

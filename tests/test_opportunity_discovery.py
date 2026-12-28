@@ -82,6 +82,9 @@ def test_delivery_and_consensus_parsers_with_real_bhartiartl_text():
     assert d_res["latest_delivery_pct"] == 58.1
     assert d_res["week_avg_delivery_pct"] == 67.5
     assert d_res["avg_5d_delivery_pct"] == 66.6
+    assert d_res["delivery_chg_pp"] == -9.4
+    assert d_res["rising"] is False
+    assert d_res["up_day"] is False
     assert "Falling delivery" in d_res["summary"]
 
     c_txt = (

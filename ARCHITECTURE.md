@@ -2,7 +2,7 @@
 
 > [!NOTE]
 > **Implementation Status (2026-12-23)**:
-> - **Implemented & Tested (`362 passed, 2 warnings` offline `pytest`, workspace + clean clone, 2026-12-28)**: Full v1–v3 daily pipeline (`market_pulse` + Upstox NIFTY DMA -> `commander` -> `screener` -> `researcher` + Upstox OHLCV + BSE/NSE filings -> `analyst` -> conditional cross-model `critic` + `verifier.py` -> HITL `executor`), `tl_tools/core/`, `tl_tools/approved/`, `screener_builder.py` (catalog-validated), `tool_promoter.py`, `journal_review.py`, and offline `platform_scout.py` + `run_scout.ps1`.
+> - **Implemented & Tested (`488 passed, 2 warnings` offline `pytest`, workspace + clean clone, 2026-12-28)**: Full v1–v3 daily pipeline (`market_pulse` + Upstox NIFTY DMA -> `commander` -> `screener` -> `researcher` + Upstox OHLCV + BSE/NSE filings -> `analyst` -> conditional cross-model `critic` + `verifier.py` -> HITL `executor`), `tl_tools/core/`, `tl_tools/approved/`, `screener_builder.py` (catalog-validated), `tool_promoter.py`, `journal_review.py`, and offline `platform_scout.py` + `run_scout.ps1`.
 > - **Manual UI Setup Pending**: Creating the 4 target watchlists in Trendlyne and saving custom screener URLs (`Page Size: 50`) into `config.SCREENERS`.
 
 ## v2 Target Flow: Bounded Planner–Tool Orchestrator
@@ -128,7 +128,7 @@ Isolating selectors and thresholds in one file means UI changes on Trendlyne req
 - **`FILTERS` / `FILTER_BOUNDS` / `REQUIRED_FILTERS`**: Hard `pandas` cutoffs mapped to verified CSV columns (`FILTER_COLUMNS`), with hardcoded min/max bounds and non-nullable required disqualifiers so LLMs cannot weaken safety caps.
 - **`SELECTORS`**: Verified Trendlyne locators (`EXPORT_DROPDOWN`, `EXPORT_THIS_TABLE_OPT`, `EXPORT_BTN`, `SEARCH_INPUT`, `WATCHLIST_BTN`, `WATCHLIST_MODAL_ITEM`, `WATCHLIST_SAVE_BTN`).
 - **`LIMITS`**: `max_filtered_rows=10`, `max_deep_snapshots=5`, `max_snapshot_chars=2500`, `delay_min_sec=2.0`, `delay_max_sec=3.0`, `min_conviction_for_action=7`, `min_conviction_for_radar=5`, `min_opportunities_before_retry=2`, `llm_timeout_sec=30`, `llm_max_retries=2`, `llm_backoff_base_sec=1.0`.
-- **`MODELS`**: `commander="gemini-3.1-flash-lite"`, `analyst="openai/gpt-oss-120b"`, `analyst_fallback="gemini-3.1-flash-lite"`.
+- **`MODELS`**: `commander="gemini-3.1-flash-lite"`, `analyst="gemini-3.1-flash-lite"`, `analyst_fallback="openai/gpt-oss-120b"`, `critic="gemini-3.1-flash-lite"`, `critic_fallback="openai/gpt-oss-120b"`.
 
 ### `tools.py` (v1) → `tl_tools/` (v2 Planned)
 Every browser function attaches to `http://127.0.0.1:9222` (`config.CDP_URL`) via `chromium.connect_over_cdp`, opens a temporary tab (reused across the `researcher` pass), executes with polite 2–3s delays, and closes cleanly:
@@ -151,7 +151,7 @@ Every browser function attaches to `http://127.0.0.1:9222` (`config.CDP_URL`) vi
 ### `graph.py` (Multi-Agent State Machine)
 - **State**: `ResearchState` persisted via `SqliteSaver` (`data/checkpoints.db`).
 - **Commander (v1) → Orchestrator (v2)**: `gemini-3.1-flash-lite` picks screener + bounded filter overrides (v1), evolving to a market-aware `ResearchPlan` over the 1-line tool registry with `max_replans` budget (v2).
-- **Analyst / Critic**: `openai/gpt-oss-120b` wrapped with `.with_fallbacks([gemini-3.1-flash-lite])`; concise capped Pydantic outputs, explicit `NO_ACTION` support, hallucination guard verification, and Pass 1+2 winner merging.
+- **Analyst / Critic**: `gemini-3.1-flash-lite` primary wrapped with `.with_fallbacks([openai/gpt-oss-120b])`; concise capped Pydantic outputs, explicit `NO_ACTION` support, hallucination guard verification, and Pass 1+2 winner merging.
 - **Future MCP Exposure**: Keeping `tl_tools/approved/` + `registry.py` standalone allows wrapping the exact same approved read-only tools as a local MCP server later with zero tool rewrites.
 
 ---
@@ -196,7 +196,7 @@ Every browser function attaches to `http://127.0.0.1:9222` (`config.CDP_URL`) vi
   - `tool_promoter.py`: Strict `TIER_A_ALLOWED_IMPORTS` allowlist and `TIER_A_BLOCKED_CALLS`.
   - `tools.py`: Priority-ordered `_cap_snapshot_dict()` compaction protects `red_flag_filings`, `financials_yoy`, `news_reaction`, and `upstox_tech`.
   - `tl_tools/core/rules.py`: Split `tape_1d` and `structural_trend` inside `compute_market_regime()`, added `Date Alignment Note`, deduplicated Gift Nifty headline in `market_pulse.py`.
-  - `pytest.ini`: Includes `tl_tools/approved` (`362 passed, 2 warnings` offline `pytest`, workspace + clean clone).
+  - `pytest.ini`: Includes `tl_tools/approved` (`488 passed, 2 warnings` offline `pytest`, workspace + clean clone).
 - **Dashboard Honesty & Full Feature Parity (`5a1fe3c` → `ceeb26e`)**: `ui_server.py` + `ui/app.js` now sort CSVs by `st_mtime`, propagate real `errors: []`, remove silent `"NEUTRAL"`/`"OK"` defaults, expose **Market Today** & **Portfolio & Auth** (real `data/portfolio.json` editor, Upstox live check/masked updater, Reports Archive, allowlisted Windows Task Scheduler, `cache.db` Maintenance), full Bench actions, `scan_quality` scorecard, and `confirm=true` staging-only Builders (`Tool Smith`, `Screener Builder`, `Page Profiler`). Live watchlist writes stay HITL-gated.
 
 ## 2026-12-28 Architecture Delta (`9a4e19e` → `683ebf3`)
@@ -221,4 +221,4 @@ Every browser function attaches to `http://127.0.0.1:9222` (`config.CDP_URL`) vi
   - `nse_announcements.py`: Top-1 material official BSE/NSE PDF excerpt (`pdfplumber`, allowlisted HTTPS exchange hosts, `3 MB`, `8s`, `3` pages, `1,200` chars).
 - **Network Reliability (`tl_tools/core/net.py`)**: `prefer_ipv4_if_enabled()` called in `main()` of `ui_server.py`, `graph.py`, and `bench_tracker.py` (opt-out `TL_ALLOW_IPV6=1`) eliminates `25–40×` Windows dead IPv6 connect hangs.
 - **One-Click Dashboard Orchestration (`ui_server.py`, `ui/`)**: `12` tabs (added **Guide & Checklist**), global **`Run Full Analysis`** button (`POST /api/pipeline/run-full`: pre-flight → feeds+pulse → CSV export+scan → report+journal → bench sync → auto-refresh Story Replay, strictly dry-run/report-only), zero-token **Executive Brief** card (`0 Buy / Radar / Alert / Skip`), `Ablation (PB vs Cmd)` + **Feature Attribution & Shadow Lab** in **Journal & Edge**, **Trendlyne Semantic Atlas, PIT Memory & Sync Diff** in **Curiosity & Tools**, `delivery`/`consensus`/`insider_sast` in **Run Lab** Sandbox, and `Cache-Control: no-store` + `?v=20261228`.
-- **Trendlyne-Native Dual-Track Spine (Phases 1–4)**: Single CDP/cache/journal spine with **Track A** (stable daily desk) + **Track B** (side-effect-suppressed shadow lab via `shadow_runner.py` → `data/shadow_runs.jsonl`), `tl_tools/core/atlas.py` (`41` features + `1,373`-param ontology wired into prompts & `verifier.py`), bi-temporal `data/pit_snapshots.db` (`tl_tools/core/pit.py`), read-only `tl_tools/core/sync_diff.py` (`GET /api/atlas`, `POST /api/sync/diff`), `tl_tools/core/divergence.py` (6 archetypes + PIT velocities), `tl_tools/approved/swot_checklist.py`, `tl_tools/approved/discover_bank.py`, HITL-gated `tl_tools/approved/stock_notes.py`, and honest `tl_tools/core/attribution.py` (`GET /api/attribution`). Current baseline: **`362 passed, 2 warnings`** (offline `pytest`, workspace + clean clone).
+- **Trendlyne-Native Dual-Track Spine (Phases 1–4)**: Single CDP/cache/journal spine with **Track A** (stable daily desk) + **Track B** (side-effect-suppressed shadow lab via `shadow_runner.py` → `data/shadow_runs.jsonl`), `tl_tools/core/atlas.py` (`41` features + `1,373`-param ontology wired into prompts & `verifier.py`), bi-temporal `data/pit_snapshots.db` (`tl_tools/core/pit.py`), read-only `tl_tools/core/sync_diff.py` (`GET /api/atlas`, `POST /api/sync/diff`), `tl_tools/core/divergence.py` (6 archetypes + PIT velocities), `tl_tools/approved/swot_checklist.py`, `tl_tools/approved/discover_bank.py`, HITL-gated `tl_tools/approved/stock_notes.py`, and honest `tl_tools/core/attribution.py` (`GET /api/attribution`). Current baseline: **`488 passed, 2 warnings`** (offline `pytest`, workspace + clean clone).

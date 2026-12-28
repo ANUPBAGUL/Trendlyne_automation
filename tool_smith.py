@@ -151,7 +151,7 @@ def _build_llm_chain():
 
         models.append(
             ChatGroq(
-                model=config.MODELS["analyst"],
+                model=config.MODELS["analyst_fallback"],
                 temperature=0.0,
                 groq_api_key=groq_key,
                 timeout=float(config.LIMITS.get("llm_timeout_sec", 30)),
@@ -415,7 +415,12 @@ def verify_tool_on_real_csvs(
     if spec is None or spec.loader is None:
         return {"status": "load_error", "csvs": []}
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    old_bytecode = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = old_bytecode
 
     results = []
     for csv_path in csvs:

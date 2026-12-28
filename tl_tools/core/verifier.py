@@ -269,6 +269,8 @@ def verify_evaluation(
     contradictions = list(dict.fromkeys(contradictions))
 
     # 4. Hard deterministic action caps (override LLM recommendation unconditionally)
+    from tl_tools.core.scoring import compute_quant_score
+
     red_flags = evidence_bundle.get("red_flags") or []
     flag_codes = {f.get("code") for f in red_flags}
     has_critical_flag = any(f.get("severity") == "critical" for f in red_flags)
@@ -320,6 +322,32 @@ def verify_evaluation(
         # (including direct TRACK_WAIT_FOR_ENTRY / critic wait) when surveillance is unknown.
         if capped_target != "PASS":
             capped_target = "VERIFY_GAP" if is_v3_label else "ALERT_ONLY"
+
+    quant_gate = compute_quant_score(evidence_bundle, regime=market_regime)
+    if quant_gate.get("surveillance_cap") or "ASM_GSM_SURVEILLANCE" in flag_codes:
+        gate_reasons.append("surveillance_cap")
+        score = min(score, 4)
+        updated["conviction_score"] = score
+        # Never weaken an already stronger cap (PASS / SKIP / VERIFY_GAP).
+        if capped_target in (None, "TRACK_WAIT_FOR_ENTRY", "ALERT_ONLY"):
+            capped_target = "SKIP" if score < 4 else "ALERT_ONLY"
+    if quant_gate.get("broken_trend_cap"):
+        gate_reasons.append("broken_trend_cap")
+        score = min(score, 5)
+        updated["conviction_score"] = score
+        if capped_target not in ("PASS", "SKIP", "VERIFY_GAP"):
+            capped_target = "ALERT_ONLY"
+    ut_gate = snap_obj.get("upstox_tech") or {}
+    if (
+        quant_gate.get("corp_action_suspect")
+        or ut_gate.get("corp_action_suspect")
+        or "CORP_ACTION_SUSPECT" in flag_codes
+    ):
+        gate_reasons.append("corp_action_suspect")
+        score = min(score, 4)
+        updated["conviction_score"] = score
+        capped_target = "VERIFY_GAP" if is_v3_label else "ALERT_ONLY"
+
     if has_critical_flag and capped_target is None:
         gate_reasons.append("critical_red_flag")
         capped_target = "VERIFY_GAP" if is_v3_label else "ALERT_ONLY"
@@ -346,11 +374,11 @@ def verify_evaluation(
 
     action_downgraded = False
     if orig_action in _ACTIONABLE_LABELS:
-        if score < min_conviction_for_action:
-            updated["recommended_action"] = "TRACK_WAIT_FOR_ENTRY" if is_v3_label else "ALERT_ONLY"
-            action_downgraded = True
-        elif capped_target is not None:
+        if capped_target is not None:
             updated["recommended_action"] = capped_target
+            action_downgraded = True
+        elif score < min_conviction_for_action:
+            updated["recommended_action"] = "TRACK_WAIT_FOR_ENTRY" if is_v3_label else "ALERT_ONLY"
             action_downgraded = True
     elif orig_action == "TRACK_WAIT_FOR_ENTRY" and capped_target not in (None, "TRACK_WAIT_FOR_ENTRY"):
         # A direct LLM wait label must not bypass substantive verifier gates.

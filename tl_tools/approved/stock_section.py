@@ -536,6 +536,14 @@ def parse_delivery_analysis_rows(table_rows: list[list[str]], *, max_chars: int 
 
     latest = parsed[0]
     avg_5d = round(sum(r["delivery_pct"] for r in parsed) / len(parsed), 1)
+    ref_pct = latest.get("week_avg_delivery_pct")
+    if ref_pct is None and len(parsed) > 1:
+        ref_pct = round(sum(r["delivery_pct"] for r in parsed[1:]) / len(parsed[1:]), 1)
+    if ref_pct is None:
+        ref_pct = avg_5d
+    delivery_chg_pp = round(latest["delivery_pct"] - ref_pct, 2) if ref_pct is not None else None
+    rising = bool(delivery_chg_pp is not None and delivery_chg_pp >= 2.0)
+    up_day = bool(latest.get("price_chg_pct") is not None and latest["price_chg_pct"] > 0)
     bits = [f"{latest['date']} Deliv {latest['delivery_pct']:.1f}%"]
     if latest.get("week_avg_delivery_pct") is not None:
         bits.append(f"WkAvg {latest['week_avg_delivery_pct']:.1f}%")
@@ -548,6 +556,9 @@ def parse_delivery_analysis_rows(table_rows: list[list[str]], *, max_chars: int 
         "latest_delivery_pct": latest["delivery_pct"],
         "week_avg_delivery_pct": latest.get("week_avg_delivery_pct"),
         "avg_5d_delivery_pct": avg_5d,
+        "delivery_chg_pp": delivery_chg_pp,
+        "rising": rising,
+        "up_day": up_day,
         "latest_insight": latest.get("insight", ""),
         "rows": parsed[:3],
         "summary": " | ".join(bits)[:240],

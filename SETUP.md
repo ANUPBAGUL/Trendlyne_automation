@@ -16,8 +16,8 @@ Welcome! This guide gets a **brand-new Windows 10/11 machine** from `git clone` 
 | **Python 3.11 or 3.12** | Check `"Add python.exe to PATH"` during install. |
 | **Google Chrome** | Standard install at `C:\Program Files\Google\Chrome\Application\chrome.exe`. |
 | **Trendlyne Account** | Standard web login (no MCP add-on required). |
-| **Google AI Studio Key** *(free)* | For `commander` / fallback `analyst` / `critic` (`gemini-3.1-flash-lite`). |
-| **Groq API Key** *(free)* | Primary `analyst` (`openai/gpt-oss-120b`). |
+| **Google AI Studio Key** *(free)* | For `commander` / primary `analyst` / `critic` (`gemini-3.1-flash-lite`). |
+| **Groq API Key** *(free)* | Fallback `analyst` / `critic` + Tool Smith (`openai/gpt-oss-120b`). |
 | **Upstox Access Token** *(optional, free)* | Read-only V3 daily candles (DMA/RSI/MACD/RS, India VIX, `avg_tv_cr_20d`, `atr_14_pct`, 9-sector rotation). Expires daily. |
 | **Telegram Bot** *(optional, free)* | Receives report digests & Tracking Bench transition alerts. |
 
@@ -57,7 +57,7 @@ UPSTOX_ACCESS_TOKEN=
 > ```powershell
 > python -m pytest -q
 > ```
-> Expected baseline: **`362 passed, 2 warnings`** (workspace and clean clone).
+> Expected baseline: **`488 passed, 2 warnings`** (workspace and clean clone).
 
 ---
 
@@ -148,7 +148,7 @@ python ui_server.py --port 8765
                   + Primary BSE/NSE filings + Trendlyne finalist sections
          │
          ▼
-  [analyst]       groq openai/gpt-oss-120b (fallback gemini-3.1-flash-lite)
+  [analyst]       gemini-3.1-flash-lite (fallback groq openai/gpt-oss-120b)
                   Sees ONLY snapshotted finalists + Market Context Brief + Active Bench Brief
                   (Heavy raw datasets stay 100% in Python — total prompt ~4.4k tokens)
          │

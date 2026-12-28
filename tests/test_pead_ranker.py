@@ -90,7 +90,7 @@ def test_handles_empty_and_missing_data_honestly():
     ranked = rank_pead_universe([{"ticker": "ONLYONE"}])
     assert len(ranked) == 1
     assert ranked[0]["factor_coverage_pct"] == 0.0
-    assert ranked[0]["pead_score"] == 50.0
+    assert ranked[0]["pead_score"] == 0.0
 
 
 def test_real_trendlyne_csv_aliases_populated():

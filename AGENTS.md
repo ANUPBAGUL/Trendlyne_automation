@@ -5,7 +5,7 @@
 - **Deterministic Python (`tools.py`)**: All Chrome CDP navigation, CSV downloads, `pandas` filtering, ticker autocomplete lookups, compact snapshot extraction, idempotent watchlist adds, report writing, and Telegram pushes. LLMs **never** see raw HTML, screenshots, or accessibility trees.
 - **Structured Free-Tier LLMs (`graph.py`)**:
   - **Commander**: `gemini-3.1-flash-lite` (Google AI Studio free tier)
-  - **Analyst**: `openai/gpt-oss-120b` (Groq free tier) wrapped with `.with_fallbacks([gemini_flash])`
+  - **Analyst**: `gemini-3.1-flash-lite` (Google AI Studio free tier) wrapped with `.with_fallbacks([openai/gpt-oss-120b])`
   - **Optional offline swap**: Local Ollama model (for zero-cloud mode)
 
 ---
@@ -25,7 +25,7 @@ START
 [researcher]       (deterministic Playwright CDP autocomplete + snapshot -> 3-5 stocks, <=2,500 chars each)
   │
   ▼
-[analyst]          (openai/gpt-oss-120b + gemini-3.1-flash-lite fallback -> structured scores + proposed_actions)
+[analyst]          (gemini-3.1-flash-lite primary + openai/gpt-oss-120b fallback -> structured scores + proposed_actions)
   │
   ▼
 <should_retry?>
@@ -81,7 +81,7 @@ State is persisted to `data/checkpoints.db` via LangGraph **`SqliteSaver`** so r
 - Extracts compact structured blocks only (DVM scores, technical summary, promoter/FII holding change, top 3 recent news/corporate triggers — **capped at ~2,500 chars/stock**).
 - If login expiry or CAPTCHA is detected, halts immediately and logs auth-required status (never bypasses).
 
-### 4. `analyst` (`openai/gpt-oss-120b` with `.with_fallbacks([gemini_flash])`)
+### 4. `analyst` (`gemini-3.1-flash-lite` with `.with_fallbacks([openai/gpt-oss-120b])`)
 - Reads **only** `filtered_candidates` (top 8–10 numeric rows) + `deep_snapshots` (3–5 compact dicts).
 - Wraps scraped news/corporate text inside `<untrusted_market_data>...</untrusted_market_data>` tags to defend against prompt injection.
 - Produces structured JSON per analyzed stock:
@@ -194,7 +194,7 @@ Runs in pure Python immediately after `Analyst / Critic` (**0 tokens** on clean 
     - **Phase 3 — Track B Mirrors, Divergence Engine & Shadow Runner (`tl_tools/core/divergence.py`, `tl_tools/approved/swot_checklist.py`, `tl_tools/approved/discover_bank.py`, `shadow_runner.py`)**: `compute_pit_velocities()`, 6 deterministic setup/trap archetypes (`HIDDEN_ACCUMULATION`, `PEAD_REVISION_IGNITION`, `QUALITY_RESET_WITH_FLOOR`, `DISTRIBUTED_TRAP`, `CONCALL_TONE_BREAK`, `REGIME_LEADER_ROTATION`), live-verified SWOT/Checklist (`24h` TTL) & Concalls (`7d` TTL), parameterized `/discover/?search_phrase=` Query Bank (`4h` TTL), and side-effect-suppressed `shadow_runner.py` (`data/shadow_runs.jsonl`).
     - **Phase 4 — HITL Stock Notes Mirror & Attribution (`tl_tools/approved/stock_notes.py`, `tl_tools/core/attribution.py`)**: Idempotent `[AI-DESK:<thread_id>]` thesis/stop/tripwire mirror targeting live-verified `/member/diary/modal/{id}/{ticker}/{slug}/` (`confirm=False` dry-run default), honest `GET /api/attribution` (`INSUFFICIENT_MATURED_DATA` until `>= 30` matured reviews), and **Journal & Edge → Feature Attribution, Ablation & Shadow Lab** card.
   - **Hardening Phases 0–7 (`Dec 28, 2026`)**: Tracked clean-clone test fixtures; fail-closed ASM/GSM + explicit snapshot parse statuses; Radar floor `min_conviction_for_radar=5` with verifier-downgraded picks report-only; top-2 finalist `financials` + `shareholding` enrichment inside page budget; watchlist DOM fail-closed with zero fallback clicks; idempotent journal/PIT writes; strict loopback Host/Origin checks + `confirm=true` mutations; staged tool `test_tool.py` AST audit + exact bundle allowlist (documented as guardrail, not an OS sandbox) + PDF/browser redirect guards; single-stock quant-layer parity + guarded bench audit date + freshness scope; Scout/loader/attribution corrupt-input error surfacing; explicit LLM request timeout (`llm_timeout_sec=30`, SDK retries disabled) and call/attempt/retry/timeout/latency/token accounting persisted to reports and `scan_quality`.
-  - **Current baseline**: **`362 passed, 2 warnings`** (offline `pytest`, workspace + clean clone).
+  - **Current baseline**: **`488 passed, 2 warnings`** (offline `pytest`, workspace + clean clone).
 
 ---
 
@@ -211,8 +211,8 @@ Skip cloud weight fine-tuning until 500+ verified `(evidence → verdict → for
 ## Rate-Limit & Failure Policy
 
 - **LLM timeout/accounting**: Providers are configured with `request_timeout/timeout = config.LIMITS["llm_timeout_sec"]` (`30s`) and SDK retries disabled; `invoke_with_backoff()` uses `llm_max_retries`/`llm_backoff_base_sec` and records `calls`, `attempts`, `retries`, `timeouts`, `elapsed_ms`, and provider token counts when exposed in `llm_usage` (report line + `scan_quality` columns; honest `tokens=n/a` when a provider does not report usage).
-- **Groq HTTP 429 / Timeout** → automatic fallback to `gemini-3.1-flash-lite` via `.with_fallbacks([gemini_flash])`.
-- **Gemini HTTP 429 / Timeout** → brief backoff; on persistent failure, save deterministic `pandas` shortlist report to `exports/` so no scan is wasted.
+- **Gemini HTTP 429 / Timeout** → automatic fallback to `openai/gpt-oss-120b` via `.with_fallbacks([...])`.
+- **Groq HTTP 429 / Timeout** → brief backoff/fallback; on persistent failure, save deterministic `pandas` shortlist report to `exports/` so no scan is wasted.
 - **Playwright Auth / CAPTCHA** → immediate graceful pause with clear console message + optional Telegram alert (`"Please sign into Trendlyne in the debug Chrome window."`).
 
 ---
