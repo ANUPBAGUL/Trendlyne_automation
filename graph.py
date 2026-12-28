@@ -46,6 +46,7 @@ from tl_tools.core.cache import TTLCache
 from tl_tools.core.db import open_db
 from tl_tools.core.journal import ResearchJournal
 from tl_tools.core.memory import load_examples_snippet, load_matching_playbook_rules
+from tl_tools.core.pead_ranker import rank_pead_universe
 from tl_tools.core.rules import (
     apply_regime_hysteresis,
     check_red_flags,
@@ -1434,7 +1435,8 @@ def format_markdown_report(state: ResearchState, execution_logs: list[str] | Non
                 if mid is not None and item.get("invalidation_price") is not None and item.get("target_price") is not None:
                     inv_f = float(item["invalidation_price"])
                     tgt_f = float(item["target_price"])
-                    if 0 < inv_f < mid < tgt_f:
+                    # Guard against degenerate denominators (entry hugging stop <2% inflates R:R to 15x–80x+)
+                    if 0 < inv_f < mid < tgt_f and (mid - inv_f) / mid >= 0.02:
                         tp_bits.append(f"R:R@Entry: {round((tgt_f - mid) / (mid - inv_f), 2)}")
             if item.get("size_tier_cap") and act_u not in ("SKIP", "NO_ACTION"):
                 wt_pct = item.get("suggested_weight_pct")
@@ -2435,10 +2437,35 @@ def build_graph(
                     f"+ {n_illiq_drop} illiquid (<Rs {MIN_PREFILTER_ADV_CR:.1f} Cr/d) ticker(s)"
                 )
 
-            fresh_active = [r for r in inv_pool if str(r.get("ticker", "")).upper() not in recently_seen and pool_tag_by_t.get(str(r.get("ticker", "")).upper()) == "ACTIVE_SETUP"]
-            fresh_rev = [r for r in inv_pool if str(r.get("ticker", "")).upper() not in recently_seen and pool_tag_by_t.get(str(r.get("ticker", "")).upper()) != "ACTIVE_SETUP"]
-            seen_active = [r for r in inv_pool if str(r.get("ticker", "")).upper() in recently_seen and pool_tag_by_t.get(str(r.get("ticker", "")).upper()) == "ACTIVE_SETUP"]
-            seen_rev = [r for r in inv_pool if str(r.get("ticker", "")).upper() in recently_seen and pool_tag_by_t.get(str(r.get("ticker", "")).upper()) != "ACTIVE_SETUP"]
+            # Continuous sector-neutral PEAD ranking over investable pool (0 extra Trendlyne pages)
+            pead_score_by_t: dict[str, float] = {}
+            if inv_pool:
+                me_ctx = state.get("market_events") or {}
+                mp_ctx = state.get("market_pulse") or {}
+                pead_ranked = rank_pead_universe(
+                    inv_pool,
+                    tech_by_ticker=prefetched_tech,
+                    rapid_results=me_ctx.get("rapid_results"),
+                    sector_rotation=mp_ctx.get("sector_rotation"),
+                    asm_data=asm_ctx_pre,
+                    min_adv_cr=MIN_PREFILTER_ADV_CR,
+                )
+                pead_score_by_t = {r["ticker"]: float(r["pead_score"]) for r in pead_ranked}
+                if pead_ranked:
+                    top_pead = ", ".join(f"{r['ticker']}({r['pead_score']:.0f})" for r in pead_ranked[:5])
+                    logs.append(f"[discovery] PEAD ranked {len(pead_ranked)} investable ticker(s): top={top_pead}")
+
+            def _by_pead(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                return sorted(
+                    rows,
+                    key=lambda r: pead_score_by_t.get(str(r.get("ticker", "")).strip().upper(), 0.0),
+                    reverse=True,
+                )
+
+            fresh_active = _by_pead([r for r in inv_pool if str(r.get("ticker", "")).upper() not in recently_seen and pool_tag_by_t.get(str(r.get("ticker", "")).upper()) == "ACTIVE_SETUP"])
+            fresh_rev = _by_pead([r for r in inv_pool if str(r.get("ticker", "")).upper() not in recently_seen and pool_tag_by_t.get(str(r.get("ticker", "")).upper()) != "ACTIVE_SETUP"])
+            seen_active = _by_pead([r for r in inv_pool if str(r.get("ticker", "")).upper() in recently_seen and pool_tag_by_t.get(str(r.get("ticker", "")).upper()) == "ACTIVE_SETUP"])
+            seen_rev = _by_pead([r for r in inv_pool if str(r.get("ticker", "")).upper() in recently_seen and pool_tag_by_t.get(str(r.get("ticker", "")).upper()) != "ACTIVE_SETUP"])
 
             picked: list[dict[str, Any]] = []
             picked_t: set[str] = set()
@@ -2869,6 +2896,11 @@ def build_graph(
             }
             if asm_ctx:
                 bundle["surveillance_status"] = asm_gsm_guard.surveillance_status(asm_ctx)
+            if isinstance(ind_results_ctx, dict) and ind_results_ctx.get("status") == "ok":
+                bundle["industry_results"] = {
+                    "top": list(ind_results_ctx.get("top") or [])[:5],
+                    "weak": list(ind_results_ctx.get("weak") or [])[:3],
+                }
             flags = check_red_flags(bundle)
             bundle["red_flags"] = flags
             cls_info = classify_quality_and_timing(bundle, flags)

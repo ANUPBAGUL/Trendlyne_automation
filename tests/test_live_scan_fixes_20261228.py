@@ -172,6 +172,65 @@ class TestPullbackStopAndRREntry:
         md = graph.format_markdown_report(state)
         assert "R:R@Entry: 5.81" in md
 
+    def test_report_suppresses_degenerate_rr_at_entry_under_2pct_stop(self):
+        # CCL-like (mid=900, inv=898.63 -> 0.15% risk) and APCOTEXIND-like (mid=452.5, inv=443.73 -> 1.94% risk)
+        state = {
+            "user_goal": "test",
+            "selected_screener": "self_pe_reset_compounders",
+            "evaluations": [
+                {
+                    "ticker": "CCL",
+                    "conviction_score": 6,
+                    "recommended_action": "TRACK_WAIT_FOR_ENTRY",
+                    "one_line_verdict": "Wait.",
+                    "entry_zone": "890-910",
+                    "invalidation_price": 898.63,
+                    "target_price": 1018.0,
+                },
+                {
+                    "ticker": "APCOTEXIND",
+                    "conviction_score": 6,
+                    "recommended_action": "TRACK_WAIT_FOR_ENTRY",
+                    "one_line_verdict": "Wait.",
+                    "entry_zone": "₹445 - ₹460",
+                    "invalidation_price": 443.73,
+                    "target_price": 585.0,
+                },
+            ],
+            "filtered_candidates": [],
+            "deep_snapshots": [],
+            "proposed_actions": [],
+            "execution_logs": [],
+            "data_gaps": [],
+            "verification_summary": [],
+        }
+        md = graph.format_markdown_report(state)
+        assert "R:R@Entry:" not in md
+
+    def test_verifier_grounds_industry_results_numbers(self):
+        from tl_tools.core.verifier import verify_evaluation
+
+        bundle = {
+            "ticker": "APCOTEXIND",
+            "metrics": {"Durability Score": 90.0},
+            "snapshot": {"url": "https://trendlyne.com/equity/1/APCOTEXIND/apcotex/", "upstox_tech": {"ltp": 484.0}},
+            "red_flags": [],
+            "industry_results": {
+                "top": [{"industry": "Auto Parts & Equipment", "pos": 127, "neg": 7, "pat_yoy_pct": 40.7}],
+                "weak": [],
+            },
+        }
+        ev = {
+            "ticker": "APCOTEXIND",
+            "conviction_score": 7,
+            "recommended_action": "ALERT_ONLY",
+            "one_line_verdict": "Strong sector tailwind.",
+            "bull_points": ["Auto Parts PAT growth 40.7% [industry_results]", "Durability 90 [screener]"],
+            "bear_risks": [],
+        }
+        _, report = verify_evaluation(ev, bundle, executed_sources={"screener", "industry_results"})
+        assert report["unverified_numbers"] == []
+
 
 class TestAsmSurveillanceQuantCap:
     def test_warning_asm_hard_capped_at_4_and_alert_only(self):
