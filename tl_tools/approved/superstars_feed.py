@@ -76,9 +76,13 @@ def get_superstars_feed(*, cache: TTLCache | None = None) -> dict[str, Any]:
             return out
 
     with tools.open_trendlyne_page() as page:
-        page.goto(SUPERSTARS_URL, wait_until="domcontentloaded", timeout=30000)
-        tools._polite_pause(1.8, 2.6)
-        tools._check_auth_or_challenge(page)
+        tools.fetch_page_checked(
+            page,
+            SUPERSTARS_URL,
+            wait_selector="table",
+            timeout_ms=30000,
+            pause_range=(1.8, 2.6),
+        )
         rows = page.evaluate("""() => {
             return [...document.querySelectorAll('table tbody tr')]
                 .slice(0, 60)

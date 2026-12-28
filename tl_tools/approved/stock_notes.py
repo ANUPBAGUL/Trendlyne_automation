@@ -100,12 +100,12 @@ def push_stock_note(
 
     try:
         with tools.open_trendlyne_page() as page:
-            resp = page.goto(diary_url, wait_until="domcontentloaded", timeout=timeout_ms)
-            tools._check_auth_or_challenge(page)
-            tools._polite_pause(1.0, 1.6)
-            status_code = resp.status if resp is not None else 200
-            if status_code >= 400:
-                return {"status": "error", "ticker": ticker, "url": page.url, "note": f"HTTP {status_code}"}
+            tools.fetch_page_checked(
+                page,
+                diary_url,
+                timeout_ms=timeout_ms,
+                pause_range=(1.0, 1.6),
+            )
             existing_text = page.inner_text("body") or ""
             if note["marker"] in existing_text:
                 return {

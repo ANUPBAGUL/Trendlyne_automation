@@ -11,6 +11,10 @@ from __future__ import annotations
 
 import os
 import socket
+import time
+from typing import Any, Callable
+
+import requests
 
 
 def prefer_ipv4_if_enabled() -> bool:
@@ -24,3 +28,47 @@ def prefer_ipv4_if_enabled() -> bool:
         return True
     except Exception:
         return False
+
+
+def http_get_with_retry(
+    url: str,
+    *,
+    getter: Callable[..., Any] | None = None,
+    retries: int = 1,
+    backoff_sec: float = 0.5,
+    retry_statuses: tuple[int, ...] = (429, 500, 502, 503, 504),
+    **kwargs: Any,
+) -> Any:
+    """Issue an HTTP GET with bounded retries on transient errors or retryable statuses.
+
+    Passes caller kwargs verbatim so mock ``getter`` callables stay compatible.
+    Never logs URLs, headers, or credentials.
+    """
+    fn = getter if getter is not None else requests.get
+    max_retries = max(0, int(retries))
+    delay = max(0.0, float(backoff_sec))
+    retry_set = {int(s) for s in retry_statuses}
+
+    for attempt in range(max_retries + 1):
+        try:
+            resp = fn(url, **kwargs)
+        except (requests.RequestException, TimeoutError):
+            if attempt >= max_retries:
+                raise
+            if delay > 0:
+                time.sleep(delay * (attempt + 1))
+            continue
+
+        raw_status = getattr(resp, "status_code", None)
+        status_code: int | None = None
+        if raw_status is not None and not isinstance(raw_status, bool):
+            try:
+                status_code = int(raw_status)
+            except (TypeError, ValueError):
+                status_code = None
+
+        if status_code in retry_set and attempt < max_retries:
+            if delay > 0:
+                time.sleep(delay * (attempt + 1))
+            continue
+        return resp

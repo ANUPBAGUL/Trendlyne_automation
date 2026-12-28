@@ -24,6 +24,7 @@ import pandas as pd
 
 import config
 import tools
+from tl_tools.core.net import prefer_ipv4_if_enabled
 
 
 def run_sprint1(
@@ -97,6 +98,7 @@ def run_sprint1(
 
 
 def main() -> int:
+    prefer_ipv4_if_enabled()
     parser = argparse.ArgumentParser(description="Sprint 1 Trendlyne CSV Export Verifier")
     parser.add_argument("--screener", default="quality_growth", help="Key in config.SCREENERS")
     parser.add_argument("--url", default=None, help="Override screener URL directly")

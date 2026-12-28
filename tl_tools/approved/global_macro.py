@@ -12,6 +12,7 @@ from typing import Any, Callable
 import requests
 
 from tl_tools.core.cache import TTLCache
+from tl_tools.core.net import http_get_with_retry
 
 TTL_GLOBAL_MACRO_SEC = 60 * 60  # 1 hour
 CACHE_KEY = "global_macro:latest"
@@ -105,7 +106,14 @@ def fetch_global_macro(
     for label, sym in MACRO_SYMBOLS.items():
         url = _YAHOO_CHART_URL.format(symbol=sym)
         try:
-            resp = getter(url, headers=hdr, timeout=8)
+            resp = http_get_with_retry(
+                url,
+                getter=getter,
+                retries=1,
+                backoff_sec=0.4,
+                headers=hdr,
+                timeout=8,
+            )
             if int(getattr(resp, "status_code", 0)) != 200:
                 errors.append(f"{label}:http_{getattr(resp, 'status_code', 0)}")
                 continue

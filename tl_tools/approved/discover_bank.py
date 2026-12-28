@@ -123,12 +123,12 @@ def fetch_discover_query(
                 pass
     try:
         with tools.open_trendlyne_page() as page:
-            resp = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
-            tools._polite_pause(1.8, 2.6)
-            tools._check_auth_or_challenge(page)
-            status_code = resp.status if resp is not None else 200
-            if status_code >= 400:
-                return {"status": "error", "template": template_key, "ticker": tk_tag, "url": page.url, "snippets": [], "note": f"HTTP {status_code}"}
+            tools.fetch_page_checked(
+                page,
+                url,
+                timeout_ms=timeout_ms,
+                pause_range=(1.8, 2.6),
+            )
             cards = page.evaluate("""() => {
                 return Array.from(document.querySelectorAll('article, .post, .card, [class*="feed"], [class*="result"]'))
                     .map(el => (el.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 220))

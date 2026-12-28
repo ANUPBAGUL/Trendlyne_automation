@@ -30,6 +30,7 @@ from typing import Any
 
 import config
 import tools
+from tl_tools.core.net import prefer_ipv4_if_enabled
 
 FREQ_VALUES: dict[str, tuple[str, float]] = {
     "12M": ("2", 1.0),
@@ -358,8 +359,12 @@ def fetch_all_live(*, exports_dir: Path | None = None) -> dict[str, Any]:
             sid = _screener_id_from_url(url)
             if not sid:
                 continue
-            page.goto(f"https://trendlyne.com/fundamentals/back-tests/{sid}/", wait_until="domcontentloaded", timeout=30000)
-            page.wait_for_timeout(1500)
+            tools.fetch_page_checked(
+                page,
+                f"https://trendlyne.com/fundamentals/back-tests/{sid}/",
+                timeout_ms=30000,
+                pause_range=(1.0, 1.5),
+            )
             info = page.evaluate("""() => {
                 const alerts = Array.from(document.querySelectorAll('.alert, .error, .text-danger, .warning, [role="alert"]'))
                     .map(e => (e.innerText || '').trim().replace(/\\s+/g, ' '))
@@ -418,8 +423,12 @@ def submit_single_backtest(screener_key: str, *, freq: str = "12M", group: str =
     group_val = GROUP_VALUES[group.upper()]
 
     with tools.open_trendlyne_page() as page:
-        page.goto(f"https://trendlyne.com/fundamentals/back-tests/{sid}/", wait_until="domcontentloaded", timeout=30000)
-        page.wait_for_timeout(2000)
+        tools.fetch_page_checked(
+            page,
+            f"https://trendlyne.com/fundamentals/back-tests/{sid}/",
+            timeout_ms=30000,
+            pause_range=(1.5, 2.0),
+        )
         alerts = page.evaluate("""() => Array.from(document.querySelectorAll('.alert, .error, .text-danger, [role="alert"]'))
             .map(e => (e.innerText || '').trim().replace(/\\s+/g, ' '))
             .filter(x => x && /remove these fields|don't support/i.test(x))""")
@@ -449,6 +458,11 @@ def submit_single_backtest(screener_key: str, *, freq: str = "12M", group: str =
 
 
 def main(argv: list[str] | None = None) -> int:
+    prefer_ipv4_if_enabled()
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
     parser = argparse.ArgumentParser(description="Trendlyne Backtest Lab (0 LLM tokens, read-only)")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--analyze-local", action="store_true", help="Analyze exports/backtest_*.csv offline")

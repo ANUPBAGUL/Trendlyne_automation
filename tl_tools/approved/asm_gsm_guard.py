@@ -40,6 +40,20 @@ def extract_surveillance_map(rows: list[dict[str, Any]]) -> dict[str, dict[str, 
     return out
 
 
+def surveillance_status(asm_payload: dict[str, Any] | None) -> str:
+    """Return fail-closed availability status for an ASM/GSM payload."""
+    if not isinstance(asm_payload, dict) or not asm_payload:
+        return "unavailable"
+    status = str(asm_payload.get("status") or "").strip().lower()
+    if not status:
+        return "unavailable"
+    if status == "ok" and not isinstance(asm_payload.get("by_ticker"), dict):
+        return "unavailable"
+    if status == "ok" and not asm_payload.get("by_ticker"):
+        return "empty"
+    return status
+
+
 def check_ticker_surveillance(
     ticker: str,
     asm_payload: dict[str, Any] | None,
@@ -116,6 +130,8 @@ def get_asm_gsm_list(
         "by_ticker": by_ticker,
         "cache_hit": False,
     }
+    if not by_ticker:
+        payload["reason"] = "table returned 0 rows"
     if by_ticker:
         store.set(CACHE_KEY, payload, ttl_sec=ttl_sec)
     return payload

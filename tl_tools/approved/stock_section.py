@@ -86,10 +86,32 @@ def _clean_lines(body_text: str) -> list[str]:
     return [re.sub(r"\s+", " ", ln).strip() for ln in (body_text or "").splitlines() if ln.strip()]
 
 
+_HOLDING_CHANGE_RE = re.compile(
+    r"(?P<who>Promoters?|FII(?:/Fpi)?s?|FPIs?|Mutual\s+Funds?|MFs?|DIIs?)\s+have\s+"
+    r"(?P<dir>increased|decreased)\s+holdings\s+from\s+"
+    r"(?P<from>\d+(?:\.\d+)?)\s*%\s+to\s+(?P<to>\d+(?:\.\d+)?)\s*%",
+    re.I,
+)
+
+
+def _holder_group(who: str) -> str:
+    low = who.lower()
+    if "promoter" in low:
+        return "promoter"
+    if "fii" in low or "fpi" in low:
+        return "fii"
+    if "mutual" in low or low in ("mf", "mfs"):
+        return "mf"
+    if "dii" in low:
+        return "dii"
+    return low
+
+
 def parse_shareholding_text(body_text: str, *, max_chars: int = 1200) -> dict[str, Any]:
-    """Extract compact promoter/FII/MF/institutional summary & QoQ change statements."""
+    """Extract compact promoter/FII/MF/institutional summary, QoQ change statements and deltas."""
     lines = _clean_lines(body_text)
     snapshot_pcts: dict[str, float] = {}
+    qoq_change_pct: dict[str, float] = {}
     changes: list[str] = []
     for ln in lines:
         low = ln.lower()
@@ -97,20 +119,30 @@ def parse_shareholding_text(body_text: str, *, max_chars: int = 1200) -> dict[st
             m = re.match(rf"^{key}\s*:\s*(\d+(?:\.\d+)?)\s*%?$", low)
             if m and label not in snapshot_pcts:
                 snapshot_pcts[label] = float(m.group(1))
+        m_chg = _HOLDING_CHANGE_RE.search(ln)
+        if m_chg:
+            grp = _holder_group(m_chg.group("who"))
+            delta = round(float(m_chg.group("to")) - float(m_chg.group("from")), 2)
+            # Explicit direction phrase is authoritative even if rounded delta is 0.0.
+            if m_chg.group("dir").lower() == "decreased" and delta > 0:
+                delta = -delta
+            elif m_chg.group("dir").lower() == "increased" and delta < 0:
+                delta = -delta
+            qoq_change_pct.setdefault(grp, delta)
         if (
-            "shareholding pattern -" not in low
+            len(changes) < 6
+            and "shareholding pattern -" not in low
             and ("have increased holdings" in low or "have decreased holdings" in low or "investors decreased" in low or "investors increased" in low or "pledge" in low)
             and 25 <= len(ln) <= 160
             and ln not in changes
         ):
             changes.append(ln)
-        if len(changes) >= 6:
-            break
 
     out = {
         "section": "shareholding",
         "status": "ok" if (snapshot_pcts or changes) else "empty",
         "latest_pct": snapshot_pcts,
+        "qoq_change_pct": qoq_change_pct,
         "changes": changes,
         "summary": " | ".join(changes[:4]) if changes else str(snapshot_pcts),
     }
@@ -118,6 +150,50 @@ def parse_shareholding_text(body_text: str, *, max_chars: int = 1200) -> dict[st
         out["changes"] = out["changes"][:3]
         out["summary"] = " | ".join(out["changes"])[:350]
     out["char_count"] = len(json.dumps(out, ensure_ascii=False))
+    return out
+
+
+def shareholding_to_metrics(sec_data: dict[str, Any] | None) -> dict[str, float]:
+    """Flatten parsed shareholding percentage levels and QoQ deltas for risk rules/Critic."""
+    data = sec_data if isinstance(sec_data, dict) else {}
+    out: dict[str, float] = {}
+    latest = data.get("latest_pct") if isinstance(data.get("latest_pct"), dict) else {}
+    for src, dst in (
+        ("promoter", "promoter_pct"),
+        ("fii", "fii_pct"),
+        ("mf", "mf_pct"),
+        ("dii", "dii_pct"),
+        ("public", "public_pct"),
+    ):
+        raw = latest.get(src)
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            out[dst] = float(raw)
+        except (TypeError, ValueError):
+            continue
+    qoq = data.get("qoq_change_pct") if isinstance(data.get("qoq_change_pct"), dict) else {}
+    for src, dst in (
+        ("promoter", "promoter_qoq_change"),
+        ("fii", "fii_qoq_change"),
+        ("mf", "mf_qoq_change"),
+        ("dii", "dii_qoq_change"),
+    ):
+        raw = qoq.get(src)
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            out[dst] = float(raw)
+        except (TypeError, ValueError):
+            continue
+    for key in ("promoter_pledge_pct", "promoter_pledge_qoq_change"):
+        raw = data.get(key)
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            out[key] = float(raw)
+        except (TypeError, ValueError):
+            continue
     return out
 
 
@@ -161,6 +237,34 @@ def parse_financials_text(body_text: str, *, max_chars: int = 1200) -> dict[str,
         out["summary"] = " | ".join(out["highlights"])[:350]
     out["char_count"] = len(json.dumps(out, ensure_ascii=False))
     return out
+
+
+def financials_to_metrics(sec_data: dict[str, Any] | None) -> dict[str, float]:
+    """Return numeric YoY financial metrics, backfilling old cache payloads from highlights."""
+    if not isinstance(sec_data, dict):
+        return {}
+    raw_metrics = sec_data.get("metrics")
+    if isinstance(raw_metrics, dict) and raw_metrics:
+        return {str(k): float(v) for k, v in raw_metrics.items() if isinstance(v, (int, float))}
+    lines = [str(x) for x in (sec_data.get("highlights") or []) if str(x).strip()]
+    if not lines and sec_data.get("summary"):
+        lines = [s.strip() for s in str(sec_data["summary"]).split("|") if s.strip()]
+    metrics: dict[str, float] = {}
+    for ln in lines:
+        low = ln.lower()
+        m_pct = re.search(r"growth\s+of\s+([+-]?\d+(?:\.\d+)?)\s*%\s*yoy", low)
+        if not m_pct:
+            continue
+        val = float(m_pct.group(1))
+        if "quarterly revenue" in low and "revenue_yoy_pct" not in metrics:
+            metrics["revenue_yoy_pct"] = val
+        elif "quarterly net profit" in low and "pat_yoy_pct" not in metrics:
+            metrics["pat_yoy_pct"] = val
+        elif "annual revenue" in low and "annual_revenue_yoy_pct" not in metrics:
+            metrics["annual_revenue_yoy_pct"] = val
+        elif "annual net profit" in low and "annual_pat_yoy_pct" not in metrics:
+            metrics["annual_pat_yoy_pct"] = val
+    return metrics
 
 
 def parse_bulk_deals_rows(table_rows: list[list[str]], *, max_items: int = 5, max_chars: int = 1200) -> dict[str, Any]:
@@ -515,6 +619,7 @@ def parse_insider_sast_rows(
     *,
     max_items: int = 6,
     signal_max_age_days: int = 180,
+    today: Any = None,
 ) -> dict[str, Any]:
     """Parse Trendlyne Insider Trading & SAST disclosures (verified live on BHARTIARTL 2026-12-28).
 
@@ -522,7 +627,12 @@ def parse_insider_sast_rows(
     """
     from datetime import date, datetime
 
-    today_d = date.today()
+    if isinstance(today, datetime):
+        today_d = today.date()
+    elif isinstance(today, date):
+        today_d = today
+    else:
+        today_d = date.today()
     items: list[dict[str, Any]] = []
     promoter_buys = 0
     promoter_sells = 0
@@ -541,13 +651,14 @@ def parse_insider_sast_rows(
         reg = str(row[10] or "").strip() if len(row) > 10 else ""
         mode = str(row[12] or "").strip() if len(row) > 12 else ""
 
-        is_recent = True
+        is_recent = False
         for fmt in ("%d %b %Y", "%d-%b-%Y", "%Y-%m-%d"):
             try:
                 rep_d = datetime.strptime(reported[:11].strip(), fmt).date()
-                is_recent = (today_d - rep_d).days <= signal_max_age_days
+                age_days = (today_d - rep_d).days
+                is_recent = 0 <= age_days <= signal_max_age_days
                 break
-            except ValueError:
+            except (ValueError, TypeError):
                 continue
 
         is_prom = "promoter" in category.lower()
@@ -608,9 +719,12 @@ def fetch_stock_section(
             return out
 
     with tools.open_trendlyne_page() as page:
-        page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
-        tools._polite_pause(1.8, 2.6)
-        tools._check_auth_or_challenge(page)
+        tools.fetch_page_checked(
+            page,
+            target_url,
+            timeout_ms=30000,
+            pause_range=(1.8, 2.6),
+        )
 
         if section == "shareholding":
             data = parse_shareholding_text(page.inner_text("body") or "")

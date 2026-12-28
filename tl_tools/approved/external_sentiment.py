@@ -14,6 +14,7 @@ from typing import Any, Callable
 import requests
 
 from tl_tools.core.cache import TTLCache
+from tl_tools.core.net import http_get_with_retry
 
 TICKERTAPE_MMI_URL = "https://api.tickertape.in/mmi/now"
 CNN_FEAR_GREED_URL = "https://production.dataviz.cnn.io/index/fearandgreed/graphdata"
@@ -120,7 +121,14 @@ def _fetch_json_cached(
 
     getter = http_get or requests.get
     try:
-        resp = getter(url, headers={**_DEFAULT_HEADERS, **(headers or {})}, timeout=12)
+        resp = http_get_with_retry(
+            url,
+            getter=getter,
+            retries=1,
+            backoff_sec=0.4,
+            headers={**_DEFAULT_HEADERS, **(headers or {})},
+            timeout=12,
+        )
         code = int(getattr(resp, "status_code", 0))
         if code != 200:
             return {"status": f"http_{code}", "cache_hit": False}

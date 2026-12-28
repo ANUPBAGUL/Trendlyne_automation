@@ -462,9 +462,13 @@ def fetch_market_insights(
         return hit
 
     with tools.open_trendlyne_page() as page:
-        page.goto(MARKET_INSIGHTS_URL, wait_until="domcontentloaded", timeout=30000)
-        tools._polite_pause(1.5, 2.2)
-        tools._check_auth_or_challenge(page)
+        tools.fetch_page_checked(
+            page,
+            MARKET_INSIGHTS_URL,
+            wait_selector="table",
+            timeout_ms=30000,
+            pause_range=(1.5, 2.2),
+        )
         rows = page.evaluate("""() => {
             return [...document.querySelectorAll('table tr')].slice(1, 80).map(tr => {
                 const tds = tr.querySelectorAll('td');
@@ -494,9 +498,13 @@ def fetch_rapid_results(*, cache: TTLCache | None = None) -> dict[str, Any]:
         return hit
 
     with tools.open_trendlyne_page() as page:
-        page.goto(RAPID_RESULTS_URL, wait_until="domcontentloaded", timeout=30000)
-        tools._polite_pause(1.5, 2.2)
-        tools._check_auth_or_challenge(page)
+        tools.fetch_page_checked(
+            page,
+            RAPID_RESULTS_URL,
+            wait_selector="table",
+            timeout_ms=30000,
+            pause_range=(1.5, 2.2),
+        )
         blocks = page.evaluate("""() => {
             return [...document.querySelectorAll('table')].slice(0, 20).map(t => {
                 let p = t.parentElement;
@@ -534,9 +542,13 @@ def _fetch_card_feed(
         return hit
 
     with tools.open_trendlyne_page() as page:
-        page.goto(url, wait_until="domcontentloaded", timeout=30000)
-        tools._polite_pause(1.5, 2.2)
-        tools._check_auth_or_challenge(page)
+        tools.fetch_page_checked(
+            page,
+            url,
+            wait_selector="article.cardOuter, .cardOuter",
+            timeout_ms=30000,
+            pause_range=(1.5, 2.2),
+        )
         cards = page.evaluate("""() => {
             return [...document.querySelectorAll('article.cardOuter, .cardOuter')].slice(0, 20).map(a => {
                 const eq = a.querySelector("a[href*='/equity/']");

@@ -12,6 +12,7 @@ Never mutates Trendlyne watchlists, never calls LLMs, and never bypasses logins/
 from __future__ import annotations
 
 import argparse
+import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -19,6 +20,7 @@ from typing import Any, Callable
 import config
 from tl_tools.approved import market_events, upstox_data
 from tl_tools.core.cache import TTLCache
+from tl_tools.core.net import prefer_ipv4_if_enabled
 from tl_tools.core.rules import compute_news_reaction_flag
 
 BUCKETS = (
@@ -236,6 +238,11 @@ def run_event_radar(*, max_stocks: int = 25, save_report: bool = True) -> tuple[
 
 
 def main() -> None:
+    prefer_ipv4_if_enabled()
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
     parser = argparse.ArgumentParser(description="Zero-token Event-First Fresh Catalyst Radar (read-only)")
     parser.add_argument("--max-stocks", type=int, default=25, help="Max deduplicated event tickers to inspect")
     parser.add_argument("--no-save", action="store_true", help="Print summary without saving Markdown report")

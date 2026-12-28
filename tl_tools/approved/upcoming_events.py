@@ -14,9 +14,11 @@ from typing import Any
 import requests
 
 from tl_tools.core.cache import TTLCache
+from tl_tools.core.net import http_get_with_retry
 
-NSE_CALENDAR_PAGE = "https://www.nseindia.com/companies-listing/corporate-filings-event-calendar"
-NSE_CALENDAR_API = "https://www.nseindia.com/api/event-calendar"
+# NSE moved its public site to nseindia.in (the .com host 301-redirects there).
+NSE_CALENDAR_PAGE = "https://www.nseindia.in/companies-listing/corporate-filings-event-calendar"
+NSE_CALENDAR_API = "https://www.nseindia.in/api/event-calendar"
 CACHE_KEY = "nse:upcoming_event_calendar"
 TTL_CALENDAR_SEC = 6 * 60 * 60  # 6 hours
 
@@ -133,8 +135,22 @@ def fetch_upcoming_event_calendar(
         "Referer": NSE_CALENDAR_PAGE,
     }
     try:
-        sess.get(NSE_CALENDAR_PAGE, headers=headers, timeout=timeout)
-        resp = sess.get(NSE_CALENDAR_API, headers=headers, timeout=timeout)
+        http_get_with_retry(
+            NSE_CALENDAR_PAGE,
+            getter=sess.get,
+            retries=1,
+            backoff_sec=0.5,
+            headers=headers,
+            timeout=timeout,
+        )
+        resp = http_get_with_retry(
+            NSE_CALENDAR_API,
+            getter=sess.get,
+            retries=1,
+            backoff_sec=0.5,
+            headers=headers,
+            timeout=timeout,
+        )
         status_code = int(getattr(resp, "status_code", 0) or 0)
         if status_code != 200:
             return {

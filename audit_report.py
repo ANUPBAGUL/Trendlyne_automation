@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,7 @@ import tools
 from tl_tools.approved import stock_section, upstox_data
 from tl_tools.core.cache import TTLCache
 from tl_tools.core.journal import ResearchJournal
+from tl_tools.core.net import prefer_ipv4_if_enabled
 
 _ACTIONABLE_TABLE_RE = re.compile(
     r"^\|\s*\*\*([A-Z0-9._-]+)\*\*[^|]*\|[^|]*\|[^|]*\|[^|]*\|\s*`([A-Z_]+)`\s*\|",
@@ -264,6 +266,11 @@ def run_audit(
 
 
 def main() -> int:
+    prefer_ipv4_if_enabled()
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
     parser = argparse.ArgumentParser(description="Cross-source forensic auditor (CSV vs Trendlyne pages vs Upstox)")
     parser.add_argument("--report", default=None, help="Path to report_*.md (default: latest)")
     parser.add_argument("--tickers", nargs="+", default=None, help="Explicit ticker list to audit")

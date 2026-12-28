@@ -23,9 +23,19 @@ from tl_tools.core.cache import TTLCache
 TTL_ANNOUNCEMENTS_SEC = 6 * 3600
 BSE_ANN_URL = "https://api.bseindia.com/BseIndiaAPI/api/AnnSubCategoryGetData/w"
 BSE_PDF_LIVE_BASE = "https://www.bseindia.com/xml-data/corpfiling/AttachLive/"
-NSE_HOME_URL = "https://www.nseindia.com"
-NSE_ANN_URL = "https://www.nseindia.com/api/corporate-announcements"
-_ALLOWED_PDF_HOSTS = {"www.bseindia.com", "bseindia.com", "nsearchives.nseindia.com", "www.nseindia.com", "archives.nseindia.com"}
+# NSE moved its public site to nseindia.in (the .com host 301-redirects there).
+NSE_HOME_URL = "https://www.nseindia.in"
+NSE_ANN_URL = "https://www.nseindia.in/api/corporate-announcements"
+_NSE_OFFICIAL_HOSTS = {"www.nseindia.in", "nseindia.in", "www.nseindia.com", "nseindia.com"}
+_ALLOWED_PDF_HOSTS = {
+    "www.bseindia.com",
+    "bseindia.com",
+    "nsearchives.nseindia.com",
+    "www.nseindia.in",
+    "nseindia.in",
+    "www.nseindia.com",
+    "archives.nseindia.com",
+}
 _PDF_MAX_BYTES = 3 * 1024 * 1024  # 3 MB hard cap
 _PDF_MAX_PAGES = 3
 _PDF_MAX_EXCERPT_CHARS = 1200
@@ -247,8 +257,17 @@ def _fetch_bse_raw(bse_code: str, lookback_days: int = 45, timeout: int = 10) ->
         "strType": "C",
     }
     try:
-        resp = requests.get(BSE_ANN_URL, params=params, headers=_BSE_HEADERS, timeout=timeout)
+        resp = requests.get(
+            BSE_ANN_URL,
+            params=params,
+            headers=_BSE_HEADERS,
+            timeout=timeout,
+            allow_redirects=False,
+        )
         if resp.status_code != 200 or "json" not in resp.headers.get("content-type", "").lower():
+            return None
+        final_url = str(getattr(resp, "url", "") or "")
+        if final_url and (urlparse(final_url).hostname or "").lower() not in ("api.bseindia.com", "www.bseindia.com", "bseindia.com"):
             return None
         data = resp.json()
         return data.get("Table") if isinstance(data, dict) else None
@@ -270,14 +289,18 @@ def _fetch_nse_raw(
         if sess is None:
             sess = requests.Session()
             sess.headers.update(_NSE_HEADERS)
-            sess.get(NSE_HOME_URL, timeout=8)
+            sess.get(NSE_HOME_URL, timeout=8, allow_redirects=False)
         resp = sess.get(
             NSE_ANN_URL,
             params={"index": "equities", "symbol": sym},
             headers=_NSE_HEADERS,
             timeout=timeout,
+            allow_redirects=False,
         )
         if resp.status_code != 200 or "json" not in resp.headers.get("content-type", "").lower():
+            return None
+        final_url = str(getattr(resp, "url", "") or "")
+        if final_url and (urlparse(final_url).hostname or "").lower() not in _NSE_OFFICIAL_HOSTS:
             return None
         data = resp.json()
         return data if isinstance(data, list) else None
@@ -301,14 +324,28 @@ def extract_pdf_excerpt(
     """
     if not pdf_url or not pdf_url.lower().startswith("https://"):
         return ""
-    host = (urlparse(pdf_url).hostname or "").lower()
-    if host not in _ALLOWED_PDF_HOSTS:
+    try:
+        parsed_pdf_url = urlparse(pdf_url)
+        host = (parsed_pdf_url.hostname or "").lower()
+    except ValueError:
+        return ""
+    if parsed_pdf_url.scheme.lower() != "https" or host not in _ALLOWED_PDF_HOSTS:
         return ""
     headers = _BSE_HEADERS if "bseindia.com" in host else _NSE_HEADERS
     getter = http_get or requests.get
     try:
-        resp = getter(pdf_url, headers=headers, timeout=timeout, stream=True)
+        resp = getter(pdf_url, headers=headers, timeout=timeout, stream=True, allow_redirects=False)
         if int(getattr(resp, "status_code", 0) or 0) != 200:
+            return ""
+        final_url = str(getattr(resp, "url", "") or "").strip()
+        if not final_url:
+            return ""
+        try:
+            final_parsed = urlparse(final_url)
+            final_host = (final_parsed.hostname or "").lower()
+        except ValueError:
+            return ""
+        if final_parsed.scheme.lower() != "https" or final_host not in _ALLOWED_PDF_HOSTS:
             return ""
         chunks: list[bytes] = []
         total = 0
@@ -366,7 +403,11 @@ def fetch_stock_announcements(
     if not clean_ticker:
         return {"source": "none", "status": "unavailable", "filings": [], "concall_highlights": [], "red_flag_filings": []}
 
-    c_key = f"announcements:{clean_ticker}:{lookback_days}d"
+    # Cache key includes BSE code because a BSE lookup can succeed with filings
+    # while an NSE-only lookup for the same ticker would be unavailable.
+    bse_clean = re.sub(r"\D+", "", str(bse_code or ""))
+    cache_scope = bse_clean or "nse"
+    c_key = f"announcements:{clean_ticker}:bse={cache_scope}:{lookback_days}d"
     if cache is not None:
         cached = cache.get(c_key)
         if isinstance(cached, dict):
@@ -375,8 +416,8 @@ def fetch_stock_announcements(
             return out
 
     result: dict[str, Any] | None = None
-    if bse_code:
-        bse_rows = _fetch_bse_raw(bse_code, lookback_days=lookback_days)
+    if bse_clean:
+        bse_rows = _fetch_bse_raw(bse_clean, lookback_days=lookback_days)
         if bse_rows is not None:
             result = parse_and_rank_filings(bse_rows, source="BSE", max_items=max_items, max_chars=max_chars)
 
@@ -398,14 +439,18 @@ def fetch_stock_announcements(
         return result
 
     if fetch_top_pdf and result.get("filings"):
+        pdf_attempts = 0
         for f_item in result["filings"]:
             if f_item.get("category") in _MATERIAL_PDF_CATEGORIES and f_item.get("pdf_url"):
+                pdf_attempts += 1
                 excerpt = extract_pdf_excerpt(f_item["pdf_url"], source=str(result.get("source") or "BSE"))
                 if excerpt:
                     result["top_pdf_excerpt"] = excerpt
                     result["top_pdf_category"] = f_item["category"]
                     result["top_pdf_date"] = f_item["date"]
-                break
+                    break
+                if pdf_attempts >= 3:
+                    break
 
     result["ticker"] = clean_ticker
     result["cache_hit"] = False

@@ -31,6 +31,7 @@ from dotenv import load_dotenv
 
 import config
 from tl_tools.approved import upstox_data
+from tl_tools.core.net import prefer_ipv4_if_enabled
 
 UPSTOX_DEV_APPS_URL = "https://account.upstox.com/developer/apps"
 UPSTOX_AUTH_DIALOG_URL = "https://api.upstox.com/v2/login/authorization/dialog"
@@ -215,7 +216,16 @@ def run_oauth_interactive(*, env_path: Path | None = None, http_post: Callable[.
         print(f"[FAILED] Token exchange returned HTTP {getattr(resp, 'status_code', 0)}.")
         return 2
 
-    token = str((resp.json() or {}).get("access_token") or "").strip()
+    try:
+        payload = resp.json()
+    except Exception as exc:
+        print(f"[FAILED] Token exchange returned non-JSON response ({type(exc).__name__}).")
+        return 2
+    if not isinstance(payload, dict):
+        print("[FAILED] Token exchange returned unexpected JSON payload.")
+        return 2
+
+    token = str(payload.get("access_token") or "").strip()
     if not token:
         print("[FAILED] Response did not include access_token.")
         return 2
@@ -229,6 +239,7 @@ def run_oauth_interactive(*, env_path: Path | None = None, http_post: Callable[.
 
 
 def main(argv: list[str] | None = None) -> int:
+    prefer_ipv4_if_enabled()
     parser = argparse.ArgumentParser(description="Safe read-only Upstox token checker & updater")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--check", action="store_true", help="Verify current UPSTOX_ACCESS_TOKEN read-only")

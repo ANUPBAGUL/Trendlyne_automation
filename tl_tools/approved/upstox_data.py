@@ -12,6 +12,7 @@ from __future__ import annotations
 import gzip
 import json
 import logging
+import math
 import os
 import re
 from datetime import date, datetime, timedelta, timezone
@@ -22,6 +23,7 @@ from urllib.parse import quote
 import requests
 
 from tl_tools.core.cache import TTLCache
+from tl_tools.core.net import http_get_with_retry
 
 UPSTOX_TOKEN_ENV = "UPSTOX_ACCESS_TOKEN"
 UPSTOX_BASE_URL = "https://api.upstox.com/v3/historical-candle"
@@ -170,7 +172,13 @@ def load_nse_instrument_map(
 
     getter = http_get or requests.get
     try:
-        resp = getter(UPSTOX_NSE_INSTRUMENTS_URL, timeout=20)
+        resp = http_get_with_retry(
+            UPSTOX_NSE_INSTRUMENTS_URL,
+            getter=getter,
+            retries=1,
+            backoff_sec=0.5,
+            timeout=20,
+        )
         if int(getattr(resp, "status_code", 0)) != 200:
             return {}
         raw_items = json.loads(gzip.decompress(resp.content))
@@ -233,7 +241,7 @@ def fetch_daily_candles(
 ) -> tuple[list[dict[str, Any]], str]:
     """Fetch read-only daily candles from Upstox V3 API.
 
-    Returns (candles, status) where status is 'ok' | 'cache_hit' | 'no_token' | 'auth_expired' | 'error'.
+    Returns (candles, status) where status is 'ok' | 'cache_hit' | 'no_token' | 'auth_expired' | 'error:<Type>'.
     """
     if not instrument_key:
         return [], "missing_key"
@@ -257,7 +265,14 @@ def fetch_daily_candles(
     getter = http_get or requests.get
 
     try:
-        resp = getter(url, headers=headers, timeout=15)
+        resp = http_get_with_retry(
+            url,
+            getter=getter,
+            retries=1,
+            backoff_sec=0.5,
+            headers=headers,
+            timeout=15,
+        )
         status_code = int(getattr(resp, "status_code", 0))
         if status_code == 401:
             return [], "auth_expired"
@@ -271,9 +286,9 @@ def fetch_daily_candles(
         if candles and cache is not None:
             cache.set(cache_key, candles, ttl_sec=TTL_DAILY_CANDLES_SEC)
         return candles, "ok" if candles else "empty"
-    except Exception:
-        # Never leak authorization headers or token details
-        return [], "error"
+    except Exception as exc:
+        # Never leak authorization headers or token details; type-only diagnostic.
+        return [], f"error:{type(exc).__name__}"
 
 
 def _ema_series(values: list[float], period: int) -> list[float]:
@@ -494,64 +509,100 @@ def _parse_radar_rule(entry: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+def _safe_float(val: Any) -> float | None:
+    """Coerce numeric rule/tech values safely; reject bool, blank strings and non-finite values."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, str) and not val.strip():
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _legacy_volume_requirement(low: str) -> float | None:
+    """Extract an explicit volume multiple like '1.2x volume' without misreading PE/valuation text."""
+    for m in re.finditer(r"(\d+(?:\.\d+)?)\s*x\b", low):
+        before = low[max(0, m.start() - 32):m.start()]
+        after = low[m.end():m.end() + 32]
+        window = f"{before} {after}"
+        if re.search(
+            r"\b(?:pe|p/e|p/b|pb|book|eps|sales|revenue|profit|earnings|valuation|cagr|growth|dividend)\b",
+            window,
+        ):
+            continue
+        if re.search(r"\bvol(?:ume)?\b", before) or re.search(r"\bvol(?:ume)?\b", after):
+            val = _safe_float(m.group(1))
+            if val is not None and val > 0:
+                return val
+    return None
+
+
 def _eval_structured_radar_rule(rule: dict[str, Any], tech: dict[str, Any]) -> list[str]:
     kind = str(rule.get("kind") or "").strip().lower()
     if not kind or kind == "manual_fundamental":
         return []
-    ltp = tech.get("ltp")
-    vol_r = tech.get("vol_ratio_20d")
-    min_vr = rule.get("min_vol_ratio")
-    vol_ok = True
-    if min_vr is not None:
-        vol_ok = vol_r is not None and float(vol_r) >= float(min_vr)
+    ltp = _safe_float(tech.get("ltp"))
+    vol_r = _safe_float(tech.get("vol_ratio_20d"))
+    raw_min = rule.get("min_vol_ratio")
+    min_vr = _safe_float(raw_min)
+    if raw_min not in (None, "") and min_vr is None:
+        return []
+    vol_active = min_vr is not None and min_vr > 0.0
+    vol_ok = True if not vol_active else (vol_r is not None and vol_r >= min_vr)
+    suffix = f" (vol {vol_r:.2f}x)" if vol_active and vol_r is not None else ""
 
     if kind == "price_above":
-        val = rule.get("value")
-        if val is not None and ltp is not None and float(ltp) >= float(val) and vol_ok:
-            suffix = f" (vol {float(vol_r):.2f}x)" if min_vr is not None and vol_r is not None else ""
-            return [f"LTP {float(ltp):.2f} >= {float(val):.2f}{suffix}"]
+        val = _safe_float(rule.get("value"))
+        if val is not None and ltp is not None and ltp >= val and vol_ok:
+            return [f"LTP {ltp:.2f} >= {val:.2f}{suffix}"]
         return []
     if kind == "price_below":
-        val = rule.get("value")
-        if val is not None and ltp is not None and float(ltp) <= float(val):
-            return [f"LTP {float(ltp):.2f} <= {float(val):.2f}"]
+        val = _safe_float(rule.get("value"))
+        if val is not None and ltp is not None and ltp <= val and vol_ok:
+            return [f"LTP {ltp:.2f} <= {val:.2f}"]
         return []
     if kind == "dma_reclaim":
-        dma_n = int(rule.get("dma") or 50)
+        try:
+            dma_n = int(rule.get("dma") or 50)
+        except (TypeError, ValueError):
+            dma_n = 50
+        if dma_n not in (20, 50, 200):
+            dma_n = 50
         dma_key = "dma_20" if dma_n == 20 else ("dma_200" if dma_n == 200 else "dma_50")
-        dma_val = tech.get(dma_key)
-        if dma_val is not None and ltp is not None and float(ltp) > float(dma_val) and vol_ok:
-            suffix = f" (vol {float(vol_r):.2f}x)" if min_vr is not None and vol_r is not None else ""
-            return [f"LTP {float(ltp):.2f} reclaimed {dma_n} DMA {float(dma_val):.2f}{suffix}"]
+        dma_val = _safe_float(tech.get(dma_key))
+        if dma_val is not None and ltp is not None and ltp > dma_val and vol_ok:
+            return [f"LTP {ltp:.2f} reclaimed {dma_n} DMA {dma_val:.2f}{suffix}"]
         return []
     if kind == "rsi_above":
-        val = rule.get("value")
-        rsi = tech.get("rsi_14")
-        if val is not None and rsi is not None and float(rsi) >= float(val):
-            return [f"RSI {float(rsi):.1f} >= {float(val):.1f}"]
+        val = _safe_float(rule.get("value"))
+        rsi = _safe_float(tech.get("rsi_14"))
+        if val is not None and rsi is not None and rsi >= val and vol_ok:
+            return [f"RSI {rsi:.1f} >= {val:.1f}{suffix}"]
         return []
     if kind == "rsi_below":
-        val = rule.get("value")
-        rsi = tech.get("rsi_14")
-        if val is not None and rsi is not None and float(rsi) <= float(val):
-            return [f"RSI {float(rsi):.1f} <= {float(val):.1f}"]
+        val = _safe_float(rule.get("value"))
+        rsi = _safe_float(tech.get("rsi_14"))
+        if val is not None and rsi is not None and rsi <= val and vol_ok:
+            return [f"RSI {rsi:.1f} <= {val:.1f}{suffix}"]
         return []
     if kind == "macd_positive":
-        macd = tech.get("macd")
-        sig = tech.get("macd_signal")
-        if macd is not None and (float(macd) > 0.0 or (sig is not None and float(macd) > float(sig))) and vol_ok:
-            suffix = f" (vol {float(vol_r):.2f}x)" if min_vr is not None and vol_r is not None else ""
-            return [f"MACD positive ({float(macd):.2f}){suffix}"]
+        macd = _safe_float(tech.get("macd"))
+        sig = _safe_float(tech.get("macd_signal"))
+        if macd is not None and (macd > 0.0 or (sig is not None and macd > sig)) and vol_ok:
+            return [f"MACD positive ({macd:.2f}){suffix}"]
         return []
     if kind == "vol_ratio_above":
-        val = rule.get("value")
-        if val is not None and vol_r is not None and float(vol_r) >= float(val):
-            return [f"Volume {float(vol_r):.2f}x >= {float(val):.2f}x"]
+        val = _safe_float(rule.get("value"))
+        if val is not None and vol_r is not None and vol_r >= val and vol_ok:
+            return [f"Volume {vol_r:.2f}x >= {val:.2f}x"]
         return []
     if kind == "rs_1m_positive":
-        rs1 = tech.get("rs_vs_nifty_1m") if tech.get("rs_vs_nifty_1m") is not None else tech.get("rs_1m_pct")
-        if rs1 is not None and float(rs1) >= 0.0:
-            return [f"RS1M vs NIFTY {float(rs1):+.1f}% >= 0%"]
+        rs1 = _safe_float(tech.get("rs_vs_nifty_1m") if tech.get("rs_vs_nifty_1m") is not None else tech.get("rs_1m_pct"))
+        if rs1 is not None and rs1 >= 0.0 and vol_ok:
+            return [f"RS1M vs NIFTY {rs1:+.1f}% >= 0%"]
         return []
     return []
 
@@ -559,6 +610,8 @@ def _eval_structured_radar_rule(rule: dict[str, Any], tech: dict[str, Any]) -> l
 def check_radar_price_triggers(
     radar_entries: list[dict[str, Any]],
     technicals_by_ticker: dict[str, dict[str, Any]],
+    *,
+    errors_out: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Deterministically detect which AI_Research_Radar revisit triggers fired today.
 
@@ -568,52 +621,66 @@ def check_radar_price_triggers(
     fired: list[dict[str, Any]] = []
     for entry in radar_entries:
         ticker = str(entry.get("ticker", "")).strip().upper()
-        trigger = str(entry.get("revisit_trigger", "")).strip()
-        tech = technicals_by_ticker.get(ticker)
-        if not ticker or not trigger or not tech or tech.get("status") != "ok":
-            continue
+        try:
+            trigger = str(entry.get("revisit_trigger", "")).strip()
+            tech = technicals_by_ticker.get(ticker)
+            if not ticker or not trigger or not tech or tech.get("status") != "ok":
+                continue
 
-        rule = _parse_radar_rule(entry)
-        if rule is not None:
-            reasons = _eval_structured_radar_rule(rule, tech)
+            rule = _parse_radar_rule(entry)
+            if rule is not None:
+                reasons = _eval_structured_radar_rule(rule, tech)
+                if reasons:
+                    fired.append({"ticker": ticker, "trigger": trigger, "reasons": reasons})
+                continue
+
+            # Legacy prose fallback: normalize Unicode hyphens/dashes (e.g. '50\u2011day MA')
+            low = re.sub(r"[\u2010-\u2015\u2212]", "-", trigger.lower())
+            ltp = _safe_float(tech.get("ltp"))
+            rsi_14 = _safe_float(tech.get("rsi_14"))
+            dma_50 = _safe_float(tech.get("dma_50"))
+            dma_200 = _safe_float(tech.get("dma_200"))
+            vol_r = _safe_float(tech.get("vol_ratio_20d"))
+            reasons: list[str] = []
+            min_vol_req = _legacy_volume_requirement(low)
+            vol_ok = True if min_vol_req is None else (vol_r is not None and vol_r >= min_vol_req)
+
+            if re.search(r"\b50\s*-?\s*(?:day\s*)?(?:dma|ma|sma|ema)\b", low) and dma_50 is not None and ltp is not None:
+                if any(k in low for k in ("above", "reclaim", "cross", "close over")) and ltp > dma_50 and vol_ok:
+                    reasons.append(f"LTP {ltp:.2f} reclaimed 50 DMA {dma_50:.2f}")
+            if re.search(r"\b200\s*-?\s*(?:day\s*)?(?:dma|ma|sma|ema)\b", low) and dma_200 is not None and ltp is not None:
+                if any(k in low for k in ("above", "reclaim", "cross")) and ltp > dma_200 and vol_ok:
+                    reasons.append(f"LTP {ltp:.2f} above 200 DMA {dma_200:.2f}")
+            if "rsi" in low and rsi_14 is not None:
+                m_above = re.search(r"rsi\s*(?:turns?\s*)?(?:above|over|>|>=)\s*(\d{1,2}(?:\.\d+)?)", low)
+                if m_above and rsi_14 >= float(m_above.group(1)) and vol_ok:
+                    reasons.append(f"RSI {rsi_14:.1f} >= {m_above.group(1)}")
+                m_below = re.search(r"rsi\s*(?:(?:falls?|drops?)\s+)?(?:below|under|<|<=)\s*(\d{1,2}(?:\.\d+)?)", low)
+                if m_below and rsi_14 <= float(m_below.group(1)) and vol_ok:
+                    reasons.append(f"RSI {rsi_14:.1f} <= {m_below.group(1)}")
+            if ltp is not None and vol_ok:
+                # Skip non-price triggers (DMA/MA labels, volume multiples, percentages, fundamental ratios)
+                has_non_price_unit = bool(
+                    re.search(r"\b(?:dma|sma|ema|ma|rsi|volume|vol|pe|roe|roce|macd|pat|rev|eps)\b", low)
+                    or re.search(r"\b\d+\s*-\s*day\b", low)
+                )
+                m_above = re.search(r"(?:above|over|>|>=)\s*₹?\s*(\d[\d,]*(?:\.\d+)?)(?!\s*(?:x|%))", low)
+                m_below = re.search(r"(?:below|under|<|<=)\s*₹?\s*(\d[\d,]*(?:\.\d+)?)(?!\s*(?:x|%))", low)
+                if m_above and not has_non_price_unit:
+                    lvl = _safe_float(m_above.group(1).replace(",", ""))
+                    if lvl is not None and ltp >= lvl:
+                        reasons.append(f"LTP {ltp:.2f} >= {lvl:.2f}")
+                if m_below and not has_non_price_unit:
+                    lvl = _safe_float(m_below.group(1).replace(",", ""))
+                    if lvl is not None and ltp <= lvl:
+                        reasons.append(f"LTP {ltp:.2f} <= {lvl:.2f}")
+
             if reasons:
                 fired.append({"ticker": ticker, "trigger": trigger, "reasons": reasons})
+        except Exception as exc:
+            if errors_out is not None:
+                errors_out.append(f"{ticker or '<unknown>'}: {type(exc).__name__}")
             continue
-
-        # Legacy prose fallback: normalize Unicode hyphens/dashes (e.g. '50\u2011day MA')
-        low = re.sub(r"[\u2010-\u2015\u2212]", "-", trigger.lower())
-        ltp = tech.get("ltp")
-        reasons = []
-
-        if re.search(r"\b50\s*-?\s*(?:day\s*)?(?:dma|ma|sma|ema)\b", low) and tech.get("dma_50") is not None and ltp is not None:
-            if any(k in low for k in ("above", "reclaim", "cross", "close over")) and ltp > tech["dma_50"]:
-                reasons.append(f"LTP {ltp:.2f} reclaimed 50 DMA {tech['dma_50']:.2f}")
-        if re.search(r"\b200\s*-?\s*(?:day\s*)?(?:dma|ma|sma|ema)\b", low) and tech.get("dma_200") is not None and ltp is not None:
-            if any(k in low for k in ("above", "reclaim", "cross")) and ltp > tech["dma_200"]:
-                reasons.append(f"LTP {ltp:.2f} above 200 DMA {tech['dma_200']:.2f}")
-        if "rsi" in low and tech.get("rsi_14") is not None:
-            m = re.search(r"rsi\s*(?:above|over|>|>=)\s*(\d{1,2}(?:\.\d+)?)", low)
-            if m and tech["rsi_14"] >= float(m.group(1)):
-                reasons.append(f"RSI {tech['rsi_14']:.1f} >= {m.group(1)}")
-        if ltp is not None:
-            # Skip non-price triggers (DMA/MA labels, volume multiples, percentages, fundamental ratios)
-            has_non_price_unit = bool(
-                re.search(r"\b(?:dma|sma|ema|ma|rsi|volume|vol|pe|roe|roce|macd|pat|rev|eps)\b", low)
-                or re.search(r"\b\d+\s*-\s*day\b", low)
-            )
-            m_above = re.search(r"(?:above|over|>|>=)\s*₹?\s*(\d[\d,]*(?:\.\d+)?)(?!\s*(?:x|%))", low)
-            m_below = re.search(r"(?:below|under|<|<=)\s*₹?\s*(\d[\d,]*(?:\.\d+)?)(?!\s*(?:x|%))", low)
-            if m_above and not has_non_price_unit:
-                lvl = float(m_above.group(1).replace(",", ""))
-                if ltp >= lvl:
-                    reasons.append(f"LTP {ltp:.2f} >= {lvl:.2f}")
-            if m_below and not has_non_price_unit:
-                lvl = float(m_below.group(1).replace(",", ""))
-                if ltp <= lvl:
-                    reasons.append(f"LTP {ltp:.2f} <= {lvl:.2f}")
-
-        if reasons:
-            fired.append({"ticker": ticker, "trigger": trigger, "reasons": reasons})
     return fired
 
 

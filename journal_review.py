@@ -20,6 +20,7 @@ from typing import Any, Callable
 import config
 from tl_tools.approved.upstox_data import NIFTY50_KEY, fetch_daily_candles, resolve_instrument_key
 from tl_tools.core.journal import ResearchJournal
+from tl_tools.core.net import prefer_ipv4_if_enabled
 
 DEFAULT_HORIZONS = (30, 90, 180, 365)
 DEFAULT_REVIEWS_JSON = config.DATA_DIR / "journal_reviews.json"
@@ -160,6 +161,11 @@ def save_reviews_summary(rows: list[dict[str, Any]], out_path: Path | None = Non
 
 
 def main() -> int:
+    prefer_ipv4_if_enabled()
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
     parser = argparse.ArgumentParser(description="Multi-horizon Research Journal reviewer (0 LLM tokens)")
     parser.add_argument("--horizons", nargs="+", type=int, default=list(DEFAULT_HORIZONS))
     args = parser.parse_args()

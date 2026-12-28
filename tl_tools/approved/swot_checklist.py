@@ -139,12 +139,12 @@ def fetch_swot_checklist(
                 pass
     try:
         with tools.open_trendlyne_page() as page:
-            resp = page.goto(urls["overview"], wait_until="domcontentloaded", timeout=timeout_ms)
-            tools._check_auth_or_challenge(page)
-            tools._polite_pause(1.0, 1.8)
-            status_code = resp.status if resp is not None else 200
-            if status_code >= 400:
-                return {"status": "error", "ticker": tk, "url": page.url, "note": f"HTTP {status_code}"}
+            tools.fetch_page_checked(
+                page,
+                urls["overview"],
+                timeout_ms=timeout_ms,
+                pause_range=(1.0, 1.8),
+            )
             body_text = page.inner_text("body")
             links = page.evaluate(
                 """() => Array.from(document.querySelectorAll('a[href*="swot-buy-or-sell"]'))
@@ -194,12 +194,12 @@ def fetch_concall_list(
                 pass
     try:
         with tools.open_trendlyne_page() as page:
-            resp = page.goto(urls["concalls"], wait_until="domcontentloaded", timeout=timeout_ms)
-            tools._check_auth_or_challenge(page)
-            tools._polite_pause(1.0, 1.8)
-            status_code = resp.status if resp is not None else 200
-            if status_code >= 400:
-                return {"status": "error", "ticker": tk, "url": page.url, "items": [], "note": f"HTTP {status_code}"}
+            tools.fetch_page_checked(
+                page,
+                urls["concalls"],
+                timeout_ms=timeout_ms,
+                pause_range=(1.0, 1.8),
+            )
             links = page.evaluate(
                 """() => Array.from(document.querySelectorAll('main a[href], table a[href], .card a[href]'))
                     .map(a => ({txt: (a.innerText || '').trim(), href: a.getAttribute('href') || ''}))

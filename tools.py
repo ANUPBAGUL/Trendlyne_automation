@@ -38,6 +38,64 @@ ALREADY_WATCHLISTED_TOKENS = (
     "remove from watchlist",
     "following",
 )
+SCREENER_EXPORT_RETRIES = 1
+SCREENER_RETRY_BACKOFF_SEC = 1.0
+
+
+def _is_transient_browser_timeout(exc: BaseException) -> bool:
+    """Return True for bounded retry-eligible navigation/download timeouts only."""
+    if isinstance(exc, AuthRequiredError):
+        return False
+    name = type(exc).__name__.lower()
+    msg = str(exc).lower()
+    return isinstance(exc, TimeoutError) or "timeout" in name or "timed out" in msg
+
+
+def _is_transient_nav_error(exc: BaseException) -> bool:
+    """Return True for transient navigation errors eligible for a 1-shot retry."""
+    if isinstance(exc, AuthRequiredError):
+        return False
+    if _is_transient_browser_timeout(exc):
+        return True
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in (
+            "net::",
+            "err_connection",
+            "err_network",
+            "err_name_not_resolved",
+            "err_timed_out",
+            "econnreset",
+            "connection reset",
+            "connection closed",
+            "connection aborted",
+        )
+    )
+
+
+_PASSWORD_INPUT_RE = re.compile(
+    r"<input\b[^>]*\btype\s*=\s*(['\"]?)password\1[^>]*>",
+    re.I | re.S,
+)
+_VALUE_ATTR_RE = re.compile(
+    r"(\bvalue\s*=\s*)(['\"])(.*?)\2|(\bvalue\s*=\s*)([^\s>\"']+)",
+    re.I | re.S,
+)
+
+
+def _mask_password_values(html: str) -> str:
+    """Redact value attributes inside <input type='password'> tags."""
+
+    def _scrub_tag(match: re.Match[str]) -> str:
+        return _VALUE_ATTR_RE.sub(
+            lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]{m.group(2)}"
+            if m.group(1)
+            else f'{m.group(4)}"[REDACTED]"',
+            match.group(0),
+        )
+
+    return _PASSWORD_INPUT_RE.sub(_scrub_tag, html)
 
 
 class AuthRequiredError(RuntimeError):
@@ -150,12 +208,26 @@ def fetch_page_checked(
     timeout_ms: int | None = None,
     pause_range: tuple[float, float] | None = None,
 ) -> Any:
-    """Navigate with HTTP status guard, optional selector wait, polite pause, and fail-closed auth check."""
+    """Navigate with 1-shot transient retry, HTTP status guard, selector wait, polite pause, and auth check."""
     eff_timeout = int(timeout_ms or config.LIMITS.get("page_timeout_ms", 30000))
-    resp = page.goto(url, wait_until="domcontentloaded", timeout=eff_timeout)
+    resp = None
+    for attempt in range(2):
+        try:
+            resp = page.goto(url, wait_until="domcontentloaded", timeout=eff_timeout)
+            break
+        except AuthRequiredError:
+            raise
+        except Exception as exc:
+            if attempt == 0 and _is_transient_nav_error(exc):
+                _polite_pause(0.4, 0.8)
+                continue
+            _save_debug_screenshot(page, "nav_error")
+            _save_debug_html_snippet(page, "nav_error")
+            raise
     status = resp.status if resp is not None else 200
     if status >= 400:
         _save_debug_screenshot(page, f"http_{status}")
+        _save_debug_html_snippet(page, f"http_{status}")
         raise RuntimeError(f"HTTP {status} fetching {url}")
     if wait_selector:
         try:
@@ -174,6 +246,22 @@ def _save_debug_screenshot(page: Page, prefix: str) -> Path | None:
     try:
         path = config.SCREENSHOTS_DIR / f"{prefix}_{datetime.now():%Y%m%d_%H%M%S}.png"
         page.screenshot(path=str(path))
+        return path
+    except Exception:
+        return None
+
+
+def _save_debug_html_snippet(page: Page, prefix: str, max_chars: int = 100000) -> Path | None:
+    """Save a capped, password-masked HTML snapshot alongside failure PNGs."""
+    try:
+        raw_html = page.content()
+        if not isinstance(raw_html, str):
+            return None
+        cap = max(0, int(max_chars))
+        sanitized = _mask_password_values(raw_html)[:cap]
+        config.SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+        path = config.SCREENSHOTS_DIR / f"{prefix}_{datetime.now():%Y%m%d_%H%M%S}.html"
+        path.write_text(sanitized, encoding="utf-8", errors="replace")
         return path
     except Exception:
         return None
@@ -439,15 +527,36 @@ def export_and_filter_screener_with_meta(
             "Update config.SCREENERS with your real Trendlyne screener URL."
         )
 
-    with open_trendlyne_page() as page:
-        page.goto(screener_url, wait_until="domcontentloaded", timeout=int(config.LIMITS["page_timeout_ms"]))
-        _polite_pause()
-        _check_auth_or_challenge(page)
+    out_path: Path | None = None
+    last_exc: BaseException | None = None
+    for attempt in range(SCREENER_EXPORT_RETRIES + 1):
+        try:
+            with open_trendlyne_page() as page:
+                page.goto(screener_url, wait_until="domcontentloaded", timeout=int(config.LIMITS["page_timeout_ms"]))
+                _polite_pause()
+                _check_auth_or_challenge(page)
 
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        out_path = config.EXPORTS_DIR / f"{screener_key}_{timestamp}.csv"
-        sel_used = trigger_screener_csv_download(page, out_path)
-        print(f"[tools] Exported screener '{screener_key}' via '{sel_used}' -> {out_path.name}")
+                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                out_path = config.EXPORTS_DIR / f"{screener_key}_{timestamp}.csv"
+                sel_used = trigger_screener_csv_download(page, out_path)
+                print(f"[tools] Exported screener '{screener_key}' via '{sel_used}' -> {out_path.name}")
+            break
+        except AuthRequiredError:
+            raise
+        except Exception as exc:
+            last_exc = exc
+            if attempt < SCREENER_EXPORT_RETRIES and _is_transient_browser_timeout(exc):
+                print(
+                    f"[tools] Screener '{screener_key}' transient timeout "
+                    f"({type(exc).__name__}); retrying once..."
+                )
+                time.sleep(SCREENER_RETRY_BACKOFF_SEC)
+                continue
+            raise
+    if out_path is None or not out_path.is_file():
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError(f"Screener '{screener_key}' export produced no CSV file.")
 
     rows, meta = filter_screener_csv_with_meta(out_path, filters=filters, max_rows=max_rows)
     if meta.get("raw_row_count") == 10:
@@ -605,6 +714,7 @@ def _cap_snapshot_dict(snapshot: dict[str, Any], max_chars: int) -> dict[str, An
     snapshot = dict(snapshot)
     # Reserve space for "char_count": <digits>
     snapshot["char_count"] = max_chars
+    snapshot.setdefault("snapshot_status", "ok")
 
     def _cur_len() -> int:
         return len(json.dumps(snapshot, ensure_ascii=False))
@@ -721,11 +831,17 @@ def extract_snapshot_from_text(ticker: str, url: str, body_text: str) -> dict[st
         "technicals_summary": " | ".join(dict.fromkeys(tech_pairs)) or "Not detected on page text",
         "ownership_summary": " | ".join(ownership_lines) or "Not detected on page text",
         "recent_triggers": trigger_lines,
+        # Explicit parse status lets the zero-token guard distinguish "empty DOM"
+        # from a legacy/synthetic snapshot that never carried structured fields.
+        "snapshot_status": "ok" if (dvm_rich or dvm_lines or tech_pairs or ownership_lines or trigger_lines) else "empty",
     }
     if sector:
         snapshot["sector"] = sector
     if industry:
         snapshot["industry"] = industry
+    m_bse = re.search(r"\bBSE\s*[:\-]\s*(\d{6})\b", body_text or "", re.I)
+    if m_bse:
+        snapshot["bse_code"] = m_bse.group(1)
     return _cap_snapshot_dict(snapshot, max_chars=max_chars)
 
 
@@ -941,31 +1057,93 @@ def add_to_trendlyne_watchlist(
             for c_sel in (".dropdown-menu.wldd", "[role='dialog']", ".modal.show", ".modal-dialog")
         )
 
+        def _abort_unverified(code: str, detail: str) -> str:
+            # Safety: always try Escape first, then best-effort screenshot, with zero clicks.
+            try:
+                page.keyboard.press("Escape")
+            except Exception:
+                pass
+            shot = None
+            try:
+                shot = _save_debug_screenshot(page, f"wl_{code.lower()}_{clean_ticker}")
+            except Exception:
+                shot = None
+            return f"{code}: {detail} no click performed. Screenshot: {shot}"
+
         if modal_item is not None:
             # Trendlyne .dropdown-menu.wldd rows use data-myaction="/relationships/remove/..." when already added
             try:
-                item_html = modal_item.evaluate("el => el.outerHTML") or ""
-            except Exception:
-                item_html = ""
+                item_html = str(modal_item.evaluate("el => el.outerHTML") or "")
+            except Exception as exc:
+                return _abort_unverified(
+                    "FAILED_UNVERIFIED_MODAL_STATE",
+                    f"could not inspect watchlist row for {clean_ticker} ({type(exc).__name__});",
+                )
+            if not item_html.strip():
+                return _abort_unverified(
+                    "FAILED_UNVERIFIED_MODAL_STATE",
+                    f"watchlist row HTML was empty for {clean_ticker};",
+                )
             if "/relationships/remove/" in item_html or "unwatch from this" in item_html.lower():
                 page.keyboard.press("Escape")
                 return f"ALREADY_PRESENT: {clean_ticker} already in '{target_wl}'"
 
             checkbox = modal_item.locator("input[type='checkbox']").first
             try:
-                if checkbox.count() > 0 and checkbox.is_checked():
+                checkbox_count = checkbox.count()
+            except Exception as exc:
+                return _abort_unverified(
+                    "FAILED_UNVERIFIED_CHECKBOX_STATE",
+                    f"could not inspect checkbox for {clean_ticker} ({type(exc).__name__});",
+                )
+            if checkbox_count > 0:
+                try:
+                    already_checked = bool(checkbox.is_checked())
+                except Exception as exc:
+                    return _abort_unverified(
+                        "FAILED_UNVERIFIED_CHECKBOX_STATE",
+                        f"could not read checkbox state for {clean_ticker} ({type(exc).__name__});",
+                    )
+                if already_checked:
                     page.keyboard.press("Escape")
                     return f"ALREADY_PRESENT: {clean_ticker} already checked in '{target_wl}'"
-            except Exception:
-                pass
             add_target = modal_item.locator("[data-myaction*='/relationships/add/']").first
             try:
-                if add_target.count() > 0 and add_target.is_visible():
+                add_count = int(add_target.count())
+            except Exception as exc:
+                return _abort_unverified(
+                    "FAILED_UNVERIFIED_MODAL_STATE",
+                    f"could not inspect add target for {clean_ticker} ({type(exc).__name__});",
+                )
+            if add_count > 0:
+                try:
+                    add_visible = bool(add_target.is_visible())
+                except Exception as exc:
+                    return _abort_unverified(
+                        "FAILED_UNVERIFIED_MODAL_STATE",
+                        f"could not check add target visibility for {clean_ticker} ({type(exc).__name__});",
+                    )
+                if not add_visible:
+                    return _abort_unverified(
+                        "FAILED_UNVERIFIED_MODAL_STATE",
+                        f"watchlist add target was not visible for {clean_ticker};",
+                    )
+                try:
                     add_target.click()
-                else:
+                except Exception as exc:
+                    return _abort_unverified(
+                        "FAILED_UNVERIFIED_MODAL_STATE",
+                        f"add target click failed for {clean_ticker} ({type(exc).__name__});",
+                    )
+            else:
+                # Only fall back to row click after positive unadded verification (no remove marker/checked box/add target).
+                try:
                     modal_item.click()
-            except Exception:
-                modal_item.click()
+                except Exception as exc:
+                    return _abort_unverified(
+                        "FAILED_UNVERIFIED_MODAL_STATE",
+                        f"row click failed for {clean_ticker} ({type(exc).__name__});",
+                    )
             _polite_pause(1.0, 1.8)
 
             _, save_btn = _first_visible(page, config.SELECTORS["WATCHLIST_SAVE_BTN"])
