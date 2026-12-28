@@ -43,6 +43,8 @@ SCREENERS: dict[str, str] = {
     "rel_momentum_leaders": "https://trendlyne.com/fundamentals/stock-screener/904264/ai-rel-momentum-leaders/",
     "self_pe_reset_compounders": "https://trendlyne.com/fundamentals/stock-screener/904265/ai-self-pe-reset-compounders/",
     "ocf_compounders_5y": "https://trendlyne.com/fundamentals/stock-screener/904266/ai-ocf-compounders-5y/",
+    "rising_delivery": "https://trendlyne.com/fundamentals/stock-screener/82566/rising-delivery-percentage-compared-to-previous-day-and-month-strong-volumes/",
+    "pre_results_growth": "https://trendlyne.com/fundamentals/stock-screener/479184/potential-outperformers-upcoming-results-from-high-revenue-and-net-profit-growth/",
 }
 
 # Compact screener descriptions so the Orchestrator picks accurately by market regime & mood
@@ -110,6 +112,20 @@ SCREENER_PROFILES: dict[str, dict[str, object]] = {
         "preset": "swing",
         "summary": "1M RS > +3% vs both industry & sector, rising momentum score",
     },
+    "rising_delivery": {
+        "track": "swing",
+        "regime_fit": ("RISK_ON", "NEUTRAL"),
+        "breakout_risk": False,
+        "preset": "momentum",
+        "summary": "Rising delivery % vs previous day and 1M avg with strong volumes",
+    },
+    "pre_results_growth": {
+        "track": "swing",
+        "regime_fit": ("RISK_ON", "NEUTRAL"),
+        "breakout_risk": True,
+        "preset": "momentum",
+        "summary": "Upcoming results from prior high Rev & PAT YoY growth (binary gap risk)",
+    },
 }
 
 # Target watchlist names (split actionable setups from wait-for-entry radar)
@@ -174,6 +190,18 @@ SCREENER_FILTERS: dict[str, dict[str, float | int | None]] = {
         "min_dvm_durability": 50,
         "min_valuation_score": 40,
         "max_pe": 40.0,
+        "min_market_cap": 100.0,
+    },
+    "rising_delivery": {
+        "min_dvm_durability": None,
+        "min_valuation_score": None,
+        "max_pe": None,
+        "min_market_cap": 100.0,
+    },
+    "pre_results_growth": {
+        "min_dvm_durability": None,
+        "min_valuation_score": None,
+        "max_pe": None,
         "min_market_cap": 100.0,
     },
 }

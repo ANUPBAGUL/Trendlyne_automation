@@ -2050,6 +2050,10 @@ def api_get_market(ticker: str = Query(default="")):
                 upcoming_sample.append({"ticker": tk, "date": dt_str or ev0.get("date"), "purpose": ev0.get("purpose"), "days_away": days_away})
         upcoming_sample.sort(key=lambda x: int(x.get("days_away") if x.get("days_away") is not None else 999))
 
+    poi, poi_meta = _read_cache_entry_with_meta("trendlyne_alpha:participants_oi")
+    ir, ir_meta = _read_cache_entry_with_meta("trendlyne_alpha:industry_results")
+    ba, ba_meta = _read_cache_entry_with_meta("trendlyne_alpha:broker_actions")
+
     return _safe_json({
         "regime": regime,
         "regime_playbook": regime_playbook,
@@ -2058,6 +2062,9 @@ def api_get_market(ticker: str = Query(default="")):
         "global_macro": macro,
         "tickertape_mmi": mmi,
         "cnn_fear_greed": cnn,
+        "participants_oi": poi,
+        "industry_results": ir,
+        "broker_actions": ba,
         "asm_gsm_count": asm_count,
         "upcoming_events_count": len(ue_tickers) if isinstance(ue_tickers, dict) else 0,
         "upcoming_sample": upcoming_sample[:12],
@@ -2073,6 +2080,9 @@ def api_get_market(ticker: str = Query(default="")):
             "upcoming_events": ue_meta,
             "insights": ins_meta,
             "rapid_results": rap_meta,
+            "participants_oi": poi_meta,
+            "industry_results": ir_meta,
+            "broker_actions": ba_meta,
         },
         "errors": errors,
     })
@@ -2110,8 +2120,20 @@ def api_refresh_market(req: MarketRefreshRequest):
             errors.append("market_pulse: browser mutex busy")
         else:
             try:
+                from tl_tools.approved import trendlyne_alpha
+
                 mp = market_pulse.get_market_pulse(cache=cache, force_refresh=True)
                 results["market_pulse"] = str(mp.get("status") or "ok")
+                for a_name, a_fn in (
+                    ("participants_oi", trendlyne_alpha.fetch_participants_oi),
+                    ("industry_results", trendlyne_alpha.fetch_industry_results),
+                    ("broker_actions", trendlyne_alpha.fetch_broker_actions),
+                ):
+                    try:
+                        ad = a_fn(cache=cache, force_refresh=True)
+                        results[a_name] = str(ad.get("status") or "unavailable")
+                    except Exception as exc:
+                        errors.append(f"{a_name}: {exc}")
             except Exception as exc:
                 errors.append(f"market_pulse: {exc}")
             finally:

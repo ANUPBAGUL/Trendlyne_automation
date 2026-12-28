@@ -2154,6 +2154,43 @@ async function renderMarketView() {
     ]));
   }
 
+  // Alpha Signals card: F&O Participants OI · Industry Earnings Breadth · Broker Upgrades/Downgrades
+  const poi = data.participants_oi;
+  const ir = data.industry_results;
+  const ba = data.broker_actions;
+  const alphaKids = [
+    el("div", { class: "between" }, [
+      el("span", { style: "font-weight:700;font-size:13.5px;", text: "Alpha Signals (Smart Money OI · Industry Earnings · Broker Calls)" }),
+      poi?.tag ? el("span", { class: `badge ${poi.tag === "SMART_MONEY_SHORT_CAUTION" ? "amber" : poi.tag === "RISK_ON_POSITIONED" ? "green" : "sky"}`, text: poi.tag }) : null,
+    ]),
+  ];
+  if (poi?.status === "ok" && poi.summary) {
+    alphaKids.push(el("div", { class: "mono muted", style: "font-size:12px;", text: `F&O OI: ${poi.summary}` }));
+  }
+  if (ir?.status === "ok" && ir.summary) {
+    alphaKids.push(el("div", { class: "mono muted", style: "font-size:12px;", text: `Earnings Breadth: ${ir.summary}` }));
+  }
+  if (ba?.status === "ok") {
+    const ups = (ba.upgrades || []).slice(0, 5);
+    const dns = (ba.downgrades || []).slice(0, 3);
+    if (ups.length) {
+      alphaKids.push(el("div", { class: "badges-row", style: "margin-top:4px;flex-wrap:wrap;" }, [
+        el("span", { class: "muted", style: "font-size:11.5px;align-self:center;", text: "Broker Upgrades:" }),
+        ...ups.map((u) => el("span", { class: "badge green", text: `${u.stock}${u.upside_pct != null ? ` (+${u.upside_pct}%)` : ""} · ${u.broker}` })),
+      ]));
+    }
+    if (dns.length) {
+      alphaKids.push(el("div", { class: "badges-row", style: "margin-top:2px;flex-wrap:wrap;" }, [
+        el("span", { class: "muted", style: "font-size:11.5px;align-self:center;", text: "Downgrades:" }),
+        ...dns.map((d) => el("span", { class: "badge rose", text: `${d.stock} · ${d.broker}` })),
+      ]));
+    }
+  }
+  if (!poi && !ir && !ba) {
+    alphaKids.push(el("div", { class: "muted", style: "font-size:12px;", text: "Not cached yet — click 'Refresh All (+Trendlyne CDP)' above to load F&O OI, Industry Earnings, and Broker Calls." }));
+  }
+  host.appendChild(el("div", { class: "card stack", style: "margin-top:14px;gap:6px;" }, alphaKids));
+
   // ASM/GSM + Upcoming NSE Events lookup
   const chkInp = el("input", { type: "text", placeholder: "Check ticker in ASM/GSM & NSE events", style: "min-width:240px;" });
   const chkOut = el("div", { class: "muted", style: "font-size:12px;", text: "Uses cached 24h ASM/GSM list & 6h NSE event calendar." });

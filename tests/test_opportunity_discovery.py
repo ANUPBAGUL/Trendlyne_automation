@@ -125,7 +125,7 @@ def test_pdf_excerpt_blocks_disallowed_hosts_http_and_non_pdf():
 def test_choose_stock_sections_uses_delivery_and_consensus():
     import graph
 
-    assert graph.choose_stock_sections("quality_growth", {"swing_signal": "FALLING_KNIFE"}) == ("delivery", "deals")
+    assert graph.choose_stock_sections("quality_growth", {"swing_signal": "FALLING_KNIFE"}) == ("delivery", "insider_sast")
     assert graph.choose_stock_sections("self_pe_reset_compounders", {}) == ("consensus", "delivery")
     assert graph.choose_stock_sections("momentum_breakout", {"vol_ratio_20d": 1.8}) == ("delivery", "consensus")
     assert graph.choose_stock_sections("smart_money", {}) == ("monthly_mf", "delivery")

@@ -660,6 +660,14 @@ def format_market_context_brief(
     if nh or nl:
         lines.append(f"52W Extremes: High={','.join(nh[:5])} | Low={','.join(nl[:5])}")
 
+    poi = p.get("participants_oi") or {}
+    if poi.get("status") == "ok" and poi.get("summary"):
+        lines.append(f"F&O OI (Smart Money): {poi['summary']}")
+
+    ir = p.get("industry_results") or {}
+    if ir.get("status") == "ok" and ir.get("summary"):
+        lines.append(f"Industry Earnings Breadth: {ir['summary']}")
+
     return "\n".join(lines)
 
 

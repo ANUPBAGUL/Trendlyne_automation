@@ -365,7 +365,7 @@ def test_choose_stock_sections_picks_signal_driven_pair():
     assert graph.choose_stock_sections("momentum_breakout", {"vol_ratio_20d": 2.1}) == ("delivery", "consensus")
     assert graph.choose_stock_sections("momentum_breakout", {"vol_ratio_20d": 0.9}) == ("delivery", "buy_sell_zone")
     assert graph.choose_stock_sections("backup_value", {"swing_signal": "WAIT"}) == ("consensus", "delivery")
-    assert graph.choose_stock_sections("quality_growth", {"swing_signal": "FALLING_KNIFE"}) == ("delivery", "deals")
+    assert graph.choose_stock_sections("quality_growth", {"swing_signal": "FALLING_KNIFE"}) == ("delivery", "insider_sast")
     assert graph.choose_stock_sections("quality_growth", {"swing_signal": "CONSOLIDATION"}) == ("consensus", "delivery")
 
 

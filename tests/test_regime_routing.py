@@ -13,7 +13,7 @@ def test_config_profiles_cover_every_configured_screener():
     menu = graph.render_screener_profiles_menu(list(config.SCREENERS.keys()))
     assert "PURE BFSI" in menu
     assert "[BREAKOUT]" in menu
-    assert len(menu) < 1200
+    assert len(menu) < 1500
 
 
 def test_default_screener_adapts_to_regime_mmi_and_goal():

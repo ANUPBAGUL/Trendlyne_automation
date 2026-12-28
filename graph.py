@@ -37,6 +37,7 @@ from tl_tools.approved import market_events
 from tl_tools.approved import market_pulse as mp_tool
 from tl_tools.approved import nse_announcements
 from tl_tools.approved import stock_section
+from tl_tools.approved import trendlyne_alpha
 from tl_tools.approved import upstox_data
 from tl_tools.core.cache import TTLCache
 from tl_tools.core.journal import ResearchJournal
@@ -595,7 +596,7 @@ def choose_stock_sections(screener_key: str, snap: dict[str, Any]) -> tuple[str,
     high_vol = isinstance(vol_ratio, (int, float)) and float(vol_ratio) >= 1.5
 
     if swing_sig == "FALLING_KNIFE":
-        return ("delivery", "deals")
+        return ("delivery", "insider_sast")
     if screener_key == "smart_money":
         return ("monthly_mf", "delivery")
     if screener_key in ("momentum_breakout", "rel_momentum_leaders"):
@@ -1094,6 +1095,35 @@ def build_graph(
                     mi_n = (events_bundle.get("market_insights") or {}).get("item_count", 0)
                     rr_n = (events_bundle.get("rapid_results") or {}).get("item_count", 0)
                     logs.append(f"[market_events] Loaded insights={mi_n}, rapid_results={rr_n}")
+
+                # Opportunistically load cached Trendlyne platform alpha (F&O Participants OI, Industry Results, Broker Actions)
+                for a_key, a_fn, a_target in (
+                    ("participants_oi", trendlyne_alpha.fetch_participants_oi, "pulse"),
+                    ("industry_results", trendlyne_alpha.fetch_industry_results, "pulse"),
+                    ("broker_actions", trendlyne_alpha.fetch_broker_actions, "events"),
+                ):
+                    try:
+                        a_cached = c_store_ev.get(f"trendlyne_alpha:{a_key}")
+                        if isinstance(a_cached, dict) and a_cached.get("status") == "ok":
+                            a_data = {**a_cached, "cache_hit": True}
+                        elif pages_used + 6 <= max_pages:
+                            a_data = a_fn(cache=c_store_ev)
+                            if not a_data.get("cache_hit") and a_data.get("status") in ("ok", "empty"):
+                                pages_used += (2 if a_key == "broker_actions" else 1)
+                        else:
+                            a_data = None
+                        if a_data and a_data.get("status") == "ok":
+                            if a_target == "pulse":
+                                pulse[a_key] = a_data
+                            else:
+                                events_bundle[a_key] = a_data
+                            if a_key not in sources:
+                                sources.append(a_key)
+                            logs.append(f"[alpha] {a_key}: {a_data.get('summary', 'ok')} (cache_hit={a_data.get('cache_hit', False)})")
+                    except tools.AuthRequiredError:
+                        raise
+                    except Exception as exc:
+                        logs.append(f"[alpha] {a_key} skipped ({type(exc).__name__})")
 
             return {
                 "market_pulse": pulse,
@@ -1832,6 +1862,15 @@ def build_graph(
                     snapshots[idx] = tools._cap_snapshot_dict(
                         snap, max_chars=int(config.LIMITS["max_snapshot_chars"])
                     )
+                broker_hits = trendlyne_alpha.match_broker_actions(t, s_name, events_bundle.get("broker_actions"))
+                if broker_hits:
+                    has_down = any(h.get("kind") == "downgrade" for h in broker_hits)
+                    snap["broker_action_alert"] = (
+                        "BROKER_DOWNGRADE_ALERT" if has_down else "BROKER_UPGRADE"
+                    ) + ": " + "; ".join(f"{h['broker']} {h['rating_type']} Tgt {h['target']} ({h['kind']})" for h in broker_hits[:2])
+                    snapshots[idx] = tools._cap_snapshot_dict(
+                        snap, max_chars=int(config.LIMITS["max_snapshot_chars"])
+                    )
             if reaction_hits:
                 if "market_events" not in sources:
                     sources.append("market_events")
@@ -1885,6 +1924,10 @@ def build_graph(
                                 snap["consensus_summary"] = summary_txt[:240]
                                 if sec_data.get("metrics"):
                                     snap["consensus_metrics"] = dict(sec_data["metrics"])
+                            elif sec == "insider_sast":
+                                snap["insider_sast_summary"] = summary_txt[:240]
+                                if sec_data.get("signal") and sec_data.get("signal") != "NEUTRAL":
+                                    snap["insider_signal"] = sec_data["signal"]
                             snapshots[idx] = tools._cap_snapshot_dict(
                                 snap, max_chars=int(config.LIMITS["max_snapshot_chars"])
                             )

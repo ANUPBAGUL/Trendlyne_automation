@@ -33,6 +33,7 @@ SectionName = Literal[
     "corporate_actions",
     "delivery",
     "consensus",
+    "insider_sast",
 ]
 
 TTL_BY_SECTION: dict[str, int] = {
@@ -45,6 +46,7 @@ TTL_BY_SECTION: dict[str, int] = {
     "corporate_actions": 7 * 24 * 3600,
     "delivery": 24 * 3600,
     "consensus": 24 * 3600,
+    "insider_sast": 24 * 3600,
 }
 
 _EQUITY_URL_RE = re.compile(r"/equity/(\d+)/([^/]+)/([^/?#]+)", re.I)
@@ -75,6 +77,8 @@ def derive_section_url(equity_url: str, section: SectionName) -> tuple[str, str]
         return ticker, f"{base}/equity/delivery-analysis/{stock_id}/{ticker}/{slug}/"
     if section == "consensus":
         return ticker, f"{base}/equity/consensus-estimates/{stock_id}/{ticker}/{slug}/"
+    if section == "insider_sast":
+        return ticker, f"{base}/equity/insider-trading-sast/all/{ticker}/{stock_id}/{slug}/"
     raise ValueError(f"Unsupported section: {section!r}")
 
 
@@ -506,6 +510,87 @@ def parse_consensus_estimates_text(body_text: str, *, max_chars: int = 900) -> d
     return out
 
 
+def parse_insider_sast_rows(
+    table_rows: list[list[str]],
+    *,
+    max_items: int = 6,
+    signal_max_age_days: int = 180,
+) -> dict[str, Any]:
+    """Parse Trendlyne Insider Trading & SAST disclosures (verified live on BHARTIARTL 2026-12-28).
+
+    Columns: [CLIENT, CATEGORY, ACTION, REPORTED, QTY, POST_HOLD, TRADED%, AVG_PX, VALUE, PERIOD, REG, SEC_TYPE, MODE]
+    """
+    from datetime import date, datetime
+
+    today_d = date.today()
+    items: list[dict[str, Any]] = []
+    promoter_buys = 0
+    promoter_sells = 0
+    for row in table_rows or []:
+        if len(row) < 10:
+            continue
+        client = str(row[0] or "").strip()
+        if not client or client.upper() == "CLIENT NAME":
+            continue
+        category = str(row[1] or "").strip()
+        action = str(row[2] or "").strip()
+        reported = str(row[3] or "").strip()
+        traded_pct = str(row[6] or "").strip() if len(row) > 6 else ""
+        avg_px = str(row[7] or "").strip() if len(row) > 7 else ""
+        val_raw = str(row[8] or "").strip() if len(row) > 8 else ""
+        reg = str(row[10] or "").strip() if len(row) > 10 else ""
+        mode = str(row[12] or "").strip() if len(row) > 12 else ""
+
+        is_recent = True
+        for fmt in ("%d %b %Y", "%d-%b-%Y", "%Y-%m-%d"):
+            try:
+                rep_d = datetime.strptime(reported[:11].strip(), fmt).date()
+                is_recent = (today_d - rep_d).days <= signal_max_age_days
+                break
+            except ValueError:
+                continue
+
+        is_prom = "promoter" in category.lower()
+        is_mkt = "market" in mode.lower()
+        is_buy = any(w in action.lower() for w in ("acquis", "buy", "purchase"))
+        is_sell = any(w in action.lower() for w in ("dispos", "sell", "sale"))
+        if is_recent and is_prom and is_mkt and is_buy:
+            promoter_buys += 1
+        elif is_recent and is_prom and is_sell:
+            promoter_sells += 1
+
+        items.append({
+            "client": client[:45],
+            "category": category[:24],
+            "action": action[:20],
+            "reported": reported,
+            "traded_pct": traded_pct,
+            "avg_px": avg_px,
+            "value": val_raw,
+            "reg": reg[:24],
+            "mode": mode[:24],
+        })
+        if len(items) >= max_items:
+            break
+
+    if not items:
+        return {"section": "insider_sast", "status": "empty", "items": [], "signal": "NONE", "summary": "No recent insider/SAST disclosures"}
+
+    signal = "PROMOTER_OPEN_MKT_BUY" if promoter_buys > 0 else ("PROMOTER_DISPOSAL" if promoter_sells > 0 else "NEUTRAL")
+    summary_bits = [f"{it['reported']} {it['category']} {it['action']} ({it['mode'] or it['reg']})" for it in items[:3]]
+    out: dict[str, Any] = {
+        "section": "insider_sast",
+        "status": "ok",
+        "signal": signal,
+        "promoter_open_mkt_buys": promoter_buys,
+        "promoter_disposals": promoter_sells,
+        "items": items,
+        "summary": (f"[{signal}] " if signal != "NEUTRAL" else "") + " | ".join(summary_bits)[:220],
+    }
+    out["char_count"] = len(json.dumps(out, ensure_ascii=False))
+    return out
+
+
 def fetch_stock_section(
     equity_url: str,
     section: SectionName,
@@ -563,6 +648,13 @@ def fetch_stock_section(
             data = parse_delivery_analysis_rows(rows or [])
         elif section == "consensus":
             data = parse_consensus_estimates_text(page.inner_text("body") or "")
+        elif section == "insider_sast":
+            rows = page.evaluate("""() => {
+                return [...document.querySelectorAll('table tbody tr')]
+                    .slice(0, 20)
+                    .map(tr => [...tr.querySelectorAll('td')].map(td => (td.innerText || '').trim().replace(/\\s+/g, ' ')));
+            }""")
+            data = parse_insider_sast_rows(rows or [])
         else:
             data = parse_buy_sell_zone_text(page.inner_text("body") or "")
 
