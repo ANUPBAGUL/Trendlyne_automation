@@ -328,15 +328,18 @@ def verify_evaluation(
         gate_reasons.append("surveillance_cap")
         score = min(score, 4)
         updated["conviction_score"] = score
-        # Never weaken an already stronger cap (PASS / SKIP / VERIFY_GAP).
+        # Never weaken an already stronger cap (PASS / SKIP / VERIFY_GAP / NO_ACTION).
         if capped_target in (None, "TRACK_WAIT_FOR_ENTRY", "ALERT_ONLY"):
-            capped_target = "SKIP" if score < 4 else "ALERT_ONLY"
+            if score < 4:
+                capped_target = "NO_ACTION" if is_v3_label else "SKIP"
+            else:
+                capped_target = "TRACK_WAIT_FOR_ENTRY" if is_v3_label else "ALERT_ONLY"
     if quant_gate.get("broken_trend_cap"):
         gate_reasons.append("broken_trend_cap")
         score = min(score, 5)
         updated["conviction_score"] = score
-        if capped_target not in ("PASS", "SKIP", "VERIFY_GAP"):
-            capped_target = "ALERT_ONLY"
+        if capped_target not in ("PASS", "SKIP", "VERIFY_GAP", "NO_ACTION"):
+            capped_target = "TRACK_WAIT_FOR_ENTRY" if is_v3_label else "ALERT_ONLY"
     ut_gate = snap_obj.get("upstox_tech") or {}
     if (
         quant_gate.get("corp_action_suspect")

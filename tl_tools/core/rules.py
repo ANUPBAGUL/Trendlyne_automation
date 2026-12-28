@@ -710,13 +710,13 @@ def format_market_context_brief(
 
 
 _SECTOR_ALIAS_TO_INDEX: dict[str, tuple[str, ...]] = {
-    "IT": ("software", "it consulting", "it software", "it services", "information technology"),
+    "IT": ("software", "it consulting", "it software", "it services", "information technology", "tech"),
     "PHARMA": ("pharma", "pharmaceutical", "biotech", "healthcare", "hospital"),
     "AUTO": ("auto", "automobile", "tyre", "2/3 wheeler", "commercial vehicle"),
     "METAL": ("metal", "mining", "steel", "iron", "aluminium", "copper", "zinc", "ferro"),
     "FMCG": ("fmcg", "packaged food", "personal product", "household", "beverage", "tobacco"),
     "PSU_BANK": ("psu bank", "public sector bank"),
-    "PVT_BANK": ("private bank", "private sector bank"),
+    "PVT_BANK": ("private bank", "private sector bank", "banking", "banks"),
     "ENERGY": ("oil", "gas", "energy", "power", "refiner", "petro"),
     "REALTY": ("realty", "real estate", "property"),
 }
@@ -844,11 +844,15 @@ def _match_sector_code(sec_txt: str, sec_code: str) -> bool:
     code = sec_code.strip().upper()
     if not sec_txt or not code:
         return False
+    low = sec_txt.lower()
+    if code == "PVT_BANK" and ("public sector" in low or re.search(r"\bpsu\b", low)):
+        return False
     aliases = _SECTOR_ALIAS_TO_INDEX.get(code, ())
-    if aliases and any(a in sec_txt for a in aliases):
-        return True
-    phrase = re.escape(code.replace("_", " "))
-    return bool(re.search(rf"\b{phrase}\b", sec_txt, re.I))
+    for alias in aliases:
+        if re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", low):
+            return True
+    phrase = re.escape(code.replace("_", " ").lower())
+    return bool(re.search(rf"(?<![a-z0-9]){phrase}(?![a-z0-9])", low))
 
 
 def match_industry_entry(sec_txt: str, entries: list[dict[str, Any]] | None) -> dict[str, Any] | None:
@@ -870,12 +874,16 @@ def match_industry_entry(sec_txt: str, entries: list[dict[str, Any]] | None) -> 
         ind = re.sub(r"\s+", " ", str(item.get("industry") or "").lower().strip())
         if not ind:
             continue
-        if ind in txt or (len(txt) >= 4 and txt in ind):
-            return item
         ind_tokens = {
             t for t in re.findall(r"[a-z0-9]+", ind)
             if len(t) >= 4 and t not in _INDUSTRY_GENERIC_TOKENS
         }
+        if ind == txt:
+            return item
+        # Generic single-word industries (Banks, Finance, Power, ...) must not act as
+        # substrings; require at least one distinctive token for phrase matching.
+        if ind_tokens and (ind in txt or (len(txt) >= 4 and txt in ind)):
+            return item
         if not ind_tokens or not txt_tokens:
             continue
         overlap = ind_tokens & txt_tokens
@@ -909,6 +917,12 @@ def match_insider_stock(
                 return True
             st_clean = _normalize_company_match(raw_st)
             if name_clean and len(name_clean) >= 4 and st_clean == name_clean:
+                return True
+            # Group-insider parser truncates company names to 45 chars (possibly mid-word);
+            # compare compact alphanumeric strings so strict truncation prefixes still match.
+            raw_compact = re.sub(r"[^a-z0-9]+", "", raw_st.lower())
+            full_compact = re.sub(r"[^a-z0-9]+", "", str(stock_name or "").lower())
+            if len(raw_st) >= 45 and len(raw_compact) >= 6 and full_compact.startswith(raw_compact):
                 return True
         return False
 

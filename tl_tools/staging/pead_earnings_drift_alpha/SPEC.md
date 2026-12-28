@@ -19,7 +19,7 @@ Create URL: https://trendlyne.com/fundamentals/screener/create-screener/1/
 
 ## Required CSV Columns
 
-`Stock`, `NSE code`, `BSE code`, `ISIN`, `Sector`, `Market Capitalization`, `Net Profit Qtr Growth YoY %`, `Trendlyne Momentum Score`, `Day volume multiple of week`, `Current Price`
+`Stock`, `NSE code`, `BSE code`, `ISIN`, `Sector`, `Market Capitalization`, `Net Profit Qtr Growth YoY %`, `Operating Profit Qtr Margin% YoY Change`, `Trendlyne Momentum Score`, `Day volume multiple of week`, `Current Price`
 
 ## Recommended Numeric Filters
 

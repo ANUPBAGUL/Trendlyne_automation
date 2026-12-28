@@ -268,7 +268,7 @@ Get-ScheduledTask -TaskName "TrendlynePlatformScout" | Get-ScheduledTaskInfo
 ```powershell
 python -m pytest -q
 ```
-Expected baseline: **`488 passed, 2 warnings`** (covers `tests/` and `tl_tools/approved/`, workspace + clean clone). Follow [TESTING_STRATEGY.md](TESTING_STRATEGY.md) for any coding changes.
+Expected baseline: **`490 passed, 2 warnings`** (covers `tests/` and `tl_tools/approved/`, workspace + clean clone). Follow [TESTING_STRATEGY.md](TESTING_STRATEGY.md) for any coding changes.
 
 ### One-Click Full Analysis (`http://127.0.0.1:8765`)
 Click **`Run Full Analysis`** at the top of the left sidebar (visible on every tab) after **`16:00 IST`** on trading days. It runs strictly in safe **`dry_run=True` + `report_only=True`** mode (zero Trendlyne watchlist writes):

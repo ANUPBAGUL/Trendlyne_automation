@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import contextlib
 import importlib.util
+import json
 from pathlib import Path
 
 import pytest
@@ -233,6 +234,45 @@ def test_browser_connectors_reject_redirect_to_disallowed_host(monkeypatch):
     assert res_late["status"] == "blocked_redirect"
 
 
+def test_staged_connector_bundle_spec_validation_and_generated_test(tmp_path):
+    staging = tmp_path / "staging"
+    d = staging / "conn_test"
+    d.mkdir(parents=True)
+    spec = {
+        "name": "conn_test",
+        "url": "https://trendlyne.com/equity/calendar/all/all/",
+        "mode": "table",
+        "table_index": 0,
+        "column_map": None,
+        "json_path": "",
+        "fields": [],
+        "ttl_hours": 4.0,
+        "max_items": 12,
+        "max_chars": 2200,
+    }
+    (d / "connector_spec.json").write_text(json.dumps(spec), encoding="utf-8")
+    (d / "tool.py").write_text(
+        "def run(rows=None, top_n=5):\n"
+        "    return {'status': 'ok', 'top': []}\n",
+        encoding="utf-8",
+    )
+    (d / "test_tool.py").write_text(
+        "from pathlib import Path\n"
+        "from tl_tools.core import read_only_fetch\n"
+        "def test_spec():\n"
+        "    s = read_only_fetch.validate_connector_spec_file(Path(__file__).resolve().parent / 'connector_spec.json', expected_name='conn_test')\n"
+        "    assert s['mode'] in ('table', 'cards', 'json')\n",
+        encoding="utf-8",
+    )
+    (d / "SPEC.md").write_text("# conn_test\nMenu: - conn_test(rows, top_n) [1pg]: x\n", encoding="utf-8")
+    ok = tool_promoter.validate_staged_tool("conn_test", staging_dir=staging, run_pytest=True)
+    assert ok["passed"] is True, ok["errors"]
+    (d / "connector_spec.json").write_text(json.dumps(dict(spec, mode="script")), encoding="utf-8")
+    bad = tool_promoter.validate_staged_tool("conn_test", staging_dir=staging, run_pytest=True)
+    assert bad["passed"] is False
+    assert any("connector_spec.json" in e for e in bad["errors"])
+
+
 def test_pead_staged_tool_filters_missing_and_nan_metrics():
     import sys
 
@@ -246,8 +286,18 @@ def test_pead_staged_tool_filters_missing_and_nan_metrics():
     finally:
         sys.dont_write_bytecode = old_bytecode
 
+    base = {
+        "Market Capitalization": 1500,
+        "Day volume multiple of week": 2.0,
+        "Net Profit Qtr Growth YoY %": 25.0,
+        "Operating Profit Qtr Margin% YoY Change": 1.0,
+        "Trendlyne Momentum Score": 70.0,
+    }
     assert mod._passes_default_filters({}) is False
-    assert mod._passes_default_filters({"Market Capitalization": "nan", "Day volume multiple of week": "nan"}) is False
-    assert mod._passes_default_filters({"Market Capitalization": float("inf"), "Day volume multiple of week": 2.0}) is False
-    assert mod._passes_default_filters({"Market Capitalization": 1500, "Day volume multiple of week": 2.0}) is True
-    assert mod._passes_default_filters({"Market Capitalization": 500, "Day volume multiple of week": 2.0}) is False
+    assert mod._passes_default_filters({**base, "Market Capitalization": "nan"}) is False
+    assert mod._passes_default_filters({**base, "Day volume multiple of week": "nan"}) is False
+    assert mod._passes_default_filters({**base, "Market Capitalization": float("inf")}) is False
+    assert mod._passes_default_filters(base) is True
+    assert mod._passes_default_filters({**base, "Market Capitalization": 500}) is False
+    assert mod._passes_default_filters({**base, "Net Profit Qtr Growth YoY %": 10.0}) is False
+    assert mod._passes_default_filters({**base, "Trendlyne Momentum Score": 50.0}) is False

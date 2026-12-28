@@ -119,12 +119,6 @@ def run(rows: list[dict[str, Any]] | None = None, top_n: int = 5) -> dict[str, A
 
 
 def _render_connector_test_py(name: str, spec: dict[str, Any] | None = None) -> str:
-    spec = spec or {}
-    url = str(spec.get("url") or "")
-    mode = str(spec.get("mode") or "")
-    ttl = float(spec.get("ttl_hours", 0))
-    max_items = int(spec.get("max_items", 0))
-    max_chars = int(spec.get("max_chars", 0))
     return f'''"""Offline contract test for declarative connector: {name}."""
 
 from __future__ import annotations
@@ -135,12 +129,10 @@ from tl_tools.core import read_only_fetch
 
 
 def test_connector_spec_is_allowlisted_and_safe():
-    assert (Path(__file__).resolve().parent / "connector_spec.json").is_file()
-    assert {mode!r} in ("table", "cards", "json")
-    read_only_fetch.validate_allowed_url({url!r})
-    assert {ttl!r} >= 0.5
-    assert {max_items!r} <= read_only_fetch.MAX_ITEMS_CAP
-    assert {max_chars!r} <= read_only_fetch.MAX_CHARS_CAP
+    spec_path = Path(__file__).resolve().parent / "connector_spec.json"
+    spec = read_only_fetch.validate_connector_spec_file(spec_path, expected_name={name!r})
+    assert spec["name"] == {name!r}
+    assert spec["mode"] in ("table", "cards", "json")
 '''
 
 
@@ -180,6 +172,7 @@ def write_connector_bundle(
         "max_items": min(max(1, int(spec.get("max_items", 15))), read_only_fetch.MAX_ITEMS_CAP),
         "max_chars": min(max(400, int(spec.get("max_chars", 2200))), read_only_fetch.MAX_CHARS_CAP),
     }
+    clean_spec = read_only_fetch.validate_connector_spec(clean_spec, expected_name=safe_name)
 
     base = staging_dir or STAGING_DIR
     out_dir = base / safe_name

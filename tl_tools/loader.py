@@ -122,6 +122,8 @@ def discover_approved_plugins(approved_dir: Path | None = None) -> list[dict[str
         default_filters = getattr(mod, "DEFAULT_FILTERS", {})
         sig_cols = getattr(mod, "SIGNATURE_COLUMNS", ())
         signature_columns = tuple(str(c) for c in sig_cols) if isinstance(sig_cols, (list, tuple)) else ()
+        req_cols = getattr(mod, "REQUIRED_COLUMNS", ())
+        required_columns = tuple(str(c) for c in req_cols) if isinstance(req_cols, (list, tuple)) else ()
         menu_line = _extract_menu_line(child / "SPEC.md") or (
             f"- {child.name}(rows, top_n) [0pg]: Approved {track} plugin (preset={preset})"
         )
@@ -135,6 +137,7 @@ def discover_approved_plugins(approved_dir: Path | None = None) -> list[dict[str
                 "rank_preset": preset,
                 "default_filters": dict(default_filters) if isinstance(default_filters, dict) else {},
                 "signature_columns": signature_columns,
+                "required_columns": required_columns,
                 "menu_line": menu_line,
                 "kind": "screener_plugin" if hasattr(mod, "RANK_PRESET") else "custom_plugin",
                 "errors": [],
@@ -282,21 +285,28 @@ def run_matching_approved_plugins(
             )
             continue
         sig_cols = meta.get("signature_columns") or ()
+        req_cols = meta.get("required_columns") or ()
+        missing_required = [
+            col
+            for col in req_cols
+            if not any(r.get(col) not in (None, "", "-", "--") for r in rows)
+        ]
+        has_sig = True
         if sig_cols:
             has_sig = any(
                 any(r.get(col) not in (None, "", "-", "--") for col in sig_cols)
                 for r in rows
             )
-            if not has_sig:
-                used.append(
-                    {
-                        "tool": meta["name"],
-                        "status": "missing_columns",
-                        "missing_columns": list(sig_cols),
-                        "top_tickers": [],
-                    }
-                )
-                continue
+        if not has_sig or missing_required:
+            used.append(
+                {
+                    "tool": meta["name"],
+                    "status": "missing_columns",
+                    "missing_columns": missing_required or list(sig_cols),
+                    "top_tickers": [],
+                }
+            )
+            continue
         # Missing-column plugins report their skips but do not consume the execution cap.
         if executed >= max_exec:
             continue

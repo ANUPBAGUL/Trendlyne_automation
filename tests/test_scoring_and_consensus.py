@@ -128,6 +128,18 @@ def test_loader_skips_approved_plugins_missing_signature_columns(tmp_path: Path)
     assert by_tool["ocf_compounders_5y"] == "missing_columns"
     assert by_tool["self_pe_reset_compounders"] == "missing_columns"
 
+    # Partial signature coverage must NOT run new approved plugins and create fake consensus.
+    rows_partial = [dict(rows_generic[0], **{"Operating Profit Qtr Margin% YoY Change": 1.2})]
+    out3 = loader.run_matching_approved_plugins(
+        rows_partial,
+        track="long_term",
+        top_n=5,
+        cache=TTLCache(db_path=tmp_path / "c3.db"),
+    )
+    by_tool3 = {u["tool"]: u for u in out3["used"]}
+    assert by_tool3["cashflow_margin_expanders"]["status"] == "missing_columns"
+    assert out3["consensus_by_ticker"] == {}
+
 
 def test_quant_score_matches_double_spaced_trendlyne_columns_and_zero_values():
     bundle = {

@@ -147,7 +147,10 @@ def build_signal_card(
     rev_yoy = rev_yoy if rev_yoy is not None else _to_float(fin.get("revenue_yoy_pct"))
     pat_yoy = _pick(m, "Net Profit YoY Growth %", "Net Profit Annual YoY Growth %", "PAT YoY Gr FY%", "PAT YoY Gr Qtr%")
     pat_yoy = pat_yoy if pat_yoy is not None else _to_float(fin.get("pat_yoy_pct"))
-    rs1m = _to_float(snap.get("rs_vs_nifty_1m") if snap.get("rs_vs_nifty_1m") is not None else ut.get("rs_1m_pct"))
+    rs_raw = snap.get("rs_vs_nifty_1m")
+    if rs_raw is None:
+        rs_raw = ut.get("rs_vs_nifty_1m") if ut.get("rs_vs_nifty_1m") is not None else ut.get("rs_1m_pct")
+    rs1m = _to_float(rs_raw)
     rsi, avg_tv = _to_float(ut.get("rsi_14")), _to_float(ut.get("avg_tv_cr_20d"))
 
     # Industry results tailwind/headwind

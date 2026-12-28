@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -453,7 +454,6 @@ def _base_cap_bundle():
             "rsi_14": 58.0,
             "vol_ratio_20d": 1.2,
             "atr_14_pct": 3.0,
-            "rs_1m_pct": 5.0,
             "rs_vs_nifty_1m": 5.0,
         },
     }
@@ -487,6 +487,48 @@ def _strong_eval(action="ADD_TO_WATCHLIST", score=8):
     }
 
 
+def test_connector_spec_validation_blocks_staged_url_mode_or_cap_tampering(tmp_path):
+    staging = tmp_path / "staging"
+    d = staging / "evil_connector"
+    d.mkdir(parents=True)
+    (d / "tool.py").write_text("def run(rows, top_n=5):\n    return {'top': []}\n", encoding="utf-8")
+    (d / "test_tool.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    (d / "SPEC.md").write_text("# evil_connector\nMenu: - evil_connector(rows, top_n) [1pg]: x\n", encoding="utf-8")
+    base_spec = {
+        "name": "evil_connector",
+        "url": "https://trendlyne.com/equity/calendar/all/all/",
+        "mode": "table",
+        "table_index": 0,
+        "column_map": None,
+        "json_path": "",
+        "fields": [],
+        "ttl_hours": 4.0,
+        "max_items": 12,
+        "max_chars": 2200,
+    }
+    (d / "connector_spec.json").write_text(json.dumps(base_spec), encoding="utf-8")
+    ok = tool_promoter.validate_staged_tool("evil_connector", staging_dir=staging, run_pytest=False)
+    assert ok["passed"] is True, ok["errors"]
+
+    for patch in (
+        {"url": "http://trendlyne.com/equity/calendar/all/all/"},
+        {"url": "https://evil.example.com/steal"},
+        {"mode": "script"},
+        {"max_items": 999},
+        {"ttl_hours": 0.1},
+    ):
+        bad_spec = dict(base_spec, **patch)
+        (d / "connector_spec.json").write_text(json.dumps(bad_spec), encoding="utf-8")
+        bad = tool_promoter.validate_staged_tool("evil_connector", staging_dir=staging, run_pytest=False)
+        assert bad["passed"] is False, patch
+        assert any("connector_spec.json" in e for e in bad["errors"]), bad["errors"]
+
+    (d / "connector_spec.json").write_text(
+        json.dumps(dict(base_spec, url="https://trendlyne.com/equity/calendar/all/all/")),
+        encoding="utf-8",
+    )
+
+
 def test_quant_and_surveillance_caps_are_hard_verifier_and_proposal_gates():
     # Stage-I ASM is a warning flag, but must still hard-cap score/action and block proposals.
     bundle = _base_cap_bundle()
@@ -494,25 +536,41 @@ def test_quant_and_surveillance_caps_are_hard_verifier_and_proposal_gates():
         {"code": "ASM_GSM_SURVEILLANCE", "severity": "warning", "detail": "Long Term Stage I"}
     ]
     updated, res = verifier.verify_evaluation(
-        _strong_eval(), bundle, {"screener", "snapshot", "rules", "red_flag", "red_flags"}, min_conviction_for_action=7
+        _strong_eval("PRIORITY_WATCHLIST"),
+        bundle,
+        {"screener", "snapshot", "rules", "red_flag", "red_flags"},
+        min_conviction_for_action=7,
     )
     assert "surveillance_cap" in res["gate_reasons"]
     assert res["action_downgraded"] is True
-    assert res["final_action"] == "ALERT_ONLY"
+    assert res["final_action"] == "TRACK_WAIT_FOR_ENTRY"
     assert updated["conviction_score"] <= 4
     assert graph._build_proposed_actions([updated], 7) == []
 
     # Broken trend cap (DMA200 < 0 and RS1M < -5) must cap score/action.
     broken = _base_cap_bundle()
-    broken["snapshot"]["rs_vs_nifty_1m"] = -8.5
     broken["snapshot"]["upstox_tech"].update({"pct_vs_dma200": -12.0, "rs_vs_nifty_1m": -8.5})
     updated_b, res_b = verifier.verify_evaluation(
         _strong_eval("PRIORITY_WATCHLIST"), broken, {"screener", "snapshot", "rules"}, min_conviction_for_action=7
     )
     assert "broken_trend_cap" in res_b["gate_reasons"]
-    assert res_b["final_action"] == "ALERT_ONLY"
+    assert res_b["final_action"] == "TRACK_WAIT_FOR_ENTRY"
     assert updated_b["conviction_score"] <= 5
     assert graph._build_proposed_actions([updated_b], 7) == []
+
+    # A stricter earlier cap (missing snapshot -> VERIFY_GAP) must not be weakened by surveillance.
+    missing_snap = _base_cap_bundle()
+    missing_snap["snapshot"] = {}
+    missing_snap["red_flags"] = [{"code": "ASM_GSM_SURVEILLANCE", "severity": "warning", "detail": "Stage I"}]
+    updated_m, res_m = verifier.verify_evaluation(
+        _strong_eval("PRIORITY_WATCHLIST"),
+        missing_snap,
+        {"screener", "snapshot", "rules", "red_flag", "red_flags"},
+        min_conviction_for_action=7,
+    )
+    assert res_m["final_action"] == "VERIFY_GAP"
+    assert "missing_verified_snapshot" in res_m["gate_reasons"]
+    assert "surveillance_cap" in res_m["gate_reasons"]
 
     # Unadjusted split/corp-action suspect must hard-block to VERIFY_GAP and never propose.
     split = _base_cap_bundle()
@@ -533,6 +591,18 @@ def test_quant_and_surveillance_caps_are_hard_verifier_and_proposal_gates():
         [{"ticker": "SPLIT", "conviction_score": 8, "recommended_action": "PRIORITY_WATCHLIST", "corp_action_suspect": True}],
         7,
     ) == []
+    # A flag-only CORP_ACTION_SUSPECT (without ut.corp_action_suspect) must still suppress the plan.
+    flag_only = _base_cap_bundle()
+    flag_only["red_flags"] = [{"code": "CORP_ACTION_SUSPECT", "severity": "critical", "detail": "split"}]
+    plan_flag_only = scoring.compute_trade_plan(flag_only, track="long_term")
+    assert plan_flag_only["corp_action_suspect"] is True
+    assert plan_flag_only["target_price"] is None and plan_flag_only["invalidation_price"] is None
+    repaired_flag_only = scoring.apply_quant_layer(
+        {"ticker": "SPLIT", "invalidation_price": 90.0, "target_price": 130.0, "recommended_action": "NO_ACTION"},
+        flag_only,
+    )
+    assert repaired_flag_only["corp_action_suspect"] is True
+    assert repaired_flag_only["target_price"] is None
 
 
 def test_graph_analyst_bundle_carries_consensus_and_delivery_into_quant_plan():
@@ -563,7 +633,7 @@ def test_graph_analyst_bundle_carries_consensus_and_delivery_into_quant_plan():
             "rsi_14": 58.0,
             "vol_ratio_20d": 1.2,
             "atr_14_pct": 3.0,
-            "rs_1m_pct": 4.0,
+            "rs_vs_nifty_1m": 4.0,
             "high_52w": 130.0,
         },
         "consensus_metrics": {"target_price": 125.0, "upside_pct": 25.0, "rating": "STRONG BUY"},
@@ -624,7 +694,7 @@ def test_delivery_and_consensus_sections_wire_into_plan_scoring_and_signal_card(
             "rsi_14": 58.0,
             "vol_ratio_20d": 1.2,
             "atr_14_pct": 3.0,
-            "rs_1m_pct": 4.0,
+            "rs_vs_nifty_1m": 4.0,
             "high_52w": 130.0,
         },
     }

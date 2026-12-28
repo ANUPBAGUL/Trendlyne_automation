@@ -193,7 +193,10 @@ def compute_quant_score(
     )
     if pat_yoy is None:
         pat_yoy = _to_float(fin.get("pat_yoy_pct"))
-    rs1m = _to_float(snap.get("rs_vs_nifty_1m") if snap.get("rs_vs_nifty_1m") is not None else ut.get("rs_1m_pct"))
+    rs_raw = snap.get("rs_vs_nifty_1m")
+    if rs_raw is None:
+        rs_raw = ut.get("rs_vs_nifty_1m") if ut.get("rs_vs_nifty_1m") is not None else ut.get("rs_1m_pct")
+    rs1m = _to_float(rs_raw)
     pct50 = _to_float(ut.get("pct_vs_dma50"))
     pct200 = _to_float(ut.get("pct_vs_dma200"))
     rsi = _to_float(ut.get("rsi_14"))
@@ -402,7 +405,7 @@ def compute_trade_plan(
     flag_codes = {str(f.get("code") or "") for f in flags}
 
     ltp = _to_float(ut.get("ltp") if ut.get("ltp") is not None else snap.get("ltp"))
-    if ut.get("corp_action_suspect"):
+    if ut.get("corp_action_suspect") or "CORP_ACTION_SUSPECT" in flag_codes:
         return {
             "entry_zone": "Suspended (possible unadjusted split/bonus)",
             "invalidation_price": None,

@@ -25,7 +25,7 @@ def _base_bundle(**overrides):
         "rsi_14": 58.0,
         "vol_ratio_20d": 1.2,
         "atr_14_pct": 3.0,
-        "rs_1m_pct": 4.5,
+        "rs_vs_nifty_1m": 4.5,
         "avg_tv_cr_20d": 12.0,
         "high_52w": 125.0,
     }
@@ -214,14 +214,23 @@ class TestRulesAlphaGuards:
             "Public Sector Banks",
             [{"industry": "Private Sector Banks", "pat_yoy_pct": 30.0}],
         ) is None
+        assert match_industry_entry("Public Sector Banks", [{"industry": "Banks", "pat_yoy_pct": 30.0}]) is None
+        assert match_industry_entry("Banks", [{"industry": "Banks", "pat_yoy_pct": 30.0}])["pat_yoy_pct"] == 30.0
         assert match_industry_entry(
             "Pharmaceuticals",
             [{"industry": "Pharmaceuticals", "pat_yoy_pct": 20.0}],
         )["pat_yoy_pct"] == 20.0
-        # Sector aliases: "biotech" is not IT; PSU bank is not private bank.
+        # Sector aliases: "biotech" is not IT; PSU bank is not private bank; generic labels still map.
         assert _match_sector_code("biotech", "IT") is False
+        assert _match_sector_code("tech", "IT") is True
         assert _match_sector_code("public sector bank", "PVT_BANK") is False
         assert _match_sector_code("private sector bank", "PVT_BANK") is True
+        assert _match_sector_code("banking", "PVT_BANK") is True
+        # Truncated 45-char group-insider names must still match by strict prefix (even mid-word).
+        long_name = "Alpha Beta Gamma Delta Epsilon Zeta Theta Kappa Lambda Holdings Ltd"
+        assert len(long_name) > 45
+        gi_trunc = {"promoter_market_buys": [{"stock": long_name[:45]}]}
+        assert match_insider_stock("LONGCO", long_name, gi_trunc) == (True, False)
 
     def test_rank_candidates_industry_and_insider_bonuses_and_default_unchanged(self):
         rows = [

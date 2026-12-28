@@ -276,6 +276,8 @@ def research_single_stock(
         elif s_candles:
             upstox_tech = upstox_data.compute_technicals_from_candles(s_candles, n_candles)
             snapshot["upstox_tech"] = upstox_tech
+            if upstox_tech.get("rs_vs_nifty_1m") is not None:
+                snapshot["rs_vs_nifty_1m"] = upstox_tech["rs_vs_nifty_1m"]
             sources.append("upstox")
         else:
             warnings.append(f"Upstox candles unavailable ({s_st}).")

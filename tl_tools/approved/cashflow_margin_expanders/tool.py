@@ -24,6 +24,7 @@ SIGNATURE_COLUMNS: tuple[str, ...] = (
     "Total Debt to Total Equity Annual",
     "Cash from Operating Activity Annual",
 )
+REQUIRED_COLUMNS: tuple[str, ...] = SIGNATURE_COLUMNS
 
 
 def _to_num(val: Any) -> float | None:
@@ -52,25 +53,22 @@ def _get(row: dict[str, Any], *aliases: str) -> float | None:
 
 def _passes(row: dict[str, Any]) -> bool:
     dur = _get(row, "Durability Score", "Trendlyne Durability Score")
-    if dur is not None and dur < DEFAULT_FILTERS["min_dvm_durability"]:
-        return False
     mcap = _get(row, "Market Cap", "Market Capitalization")
-    if mcap is not None and mcap < DEFAULT_FILTERS["min_market_cap"]:
-        return False
     ocf_3y = _get(row, "Operating Cash Flow 3Yr Growth %")
-    if ocf_3y is not None and ocf_3y <= 10.0:
-        return False
     opm_chg = _get(row, "Operating Profit Qtr Margin% YoY Change", "Operating Profit Qtr Margin % YoY Change")
-    if opm_chg is not None and opm_chg <= 0.5:
-        return False
     rev_q = _get(row, "Revenue Growth Qtr YoY %", "Revenue Qtr Growth YoY %", "Rev YoY Gr Qtr%")
-    if rev_q is not None and rev_q <= 5.0:
-        return False
     de = _get(row, "Total Debt to Total Equity Annual", "Debt/Equity", "Debt to Equity")
-    if de is not None and de >= 0.8:
-        return False
     ocf = _get(row, "Cash from Operating Activity Annual", "CFO Annual")
-    if ocf is not None and ocf <= 0.0:
+    # Require every SPEC filter metric to be present (no partial-data false positives).
+    if any(v is None for v in (dur, mcap, ocf_3y, opm_chg, rev_q, de, ocf)):
+        return False
+    if dur < DEFAULT_FILTERS["min_dvm_durability"]:
+        return False
+    if mcap < DEFAULT_FILTERS["min_market_cap"]:
+        return False
+    if ocf_3y <= 10.0 or opm_chg <= 0.5 or rev_q <= 5.0:
+        return False
+    if de >= 0.8 or ocf <= 0.0:
         return False
     return True
 

@@ -61,6 +61,9 @@ def _isolate_default_runtime_and_fixture_paths(monkeypatch, tmp_path):
         "GOOGLE_API_KEY",
         "GROQ_API_KEY",
         "UPSTOX_ACCESS_TOKEN",
+        "UPSTOX_API_KEY",
+        "UPSTOX_API_SECRET",
+        "UPSTOX_REDIRECT_URI",
         "TELEGRAM_BOT_TOKEN",
         "TELEGRAM_CHAT_ID",
     ):

@@ -3165,6 +3165,8 @@ def build_graph(
                         },
                         "metrics": compact_metrics,
                         "financials": fin,
+                        "consensus": b.get("consensus") or {},
+                        "delivery": b.get("delivery") or {},
                         "shareholding": {
                             k: sh.get(k)
                             for k in ("promoter_pct", "promoter_pledge_pct", "fii_qoq_change", "mf_qoq_change")

@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import math
 import re
+from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
 
@@ -63,6 +65,83 @@ def validate_allowed_url(url: str, allowed_hosts: frozenset[str] = ALLOWED_HOSTS
     if host not in allowed_hosts:
         raise ValueError(f"Host {host!r} is not in ALLOWED_HOSTS: {sorted(allowed_hosts)}")
     return raw
+
+
+def validate_connector_spec(
+    spec: dict[str, Any],
+    *,
+    expected_name: str | None = None,
+) -> dict[str, Any]:
+    """Validate a declarative connector spec before staging/promotion/execution."""
+    if not isinstance(spec, dict):
+        raise ValueError("connector spec must be a JSON object")
+    name = str(spec.get("name") or "").strip()
+    if not name:
+        raise ValueError("connector spec missing name")
+    if expected_name is not None and name != expected_name:
+        raise ValueError(f"connector spec name {name!r} != expected {expected_name!r}")
+    mode = str(spec.get("mode") or "").strip().lower()
+    if mode not in ("table", "cards", "json"):
+        raise ValueError(f"Unsupported connector mode: {mode!r}")
+    url = validate_allowed_url(str(spec.get("url") or ""))
+    try:
+        ttl_hours = float(spec.get("ttl_hours", 4))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("connector ttl_hours must be numeric") from exc
+    if not math.isfinite(ttl_hours) or ttl_hours < 0.5 or ttl_hours > 168:
+        raise ValueError("connector ttl_hours must be between 0.5 and 168")
+    try:
+        max_items = int(spec.get("max_items", 15))
+        max_chars = int(spec.get("max_chars", 2200))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("connector max_items/max_chars must be integers") from exc
+    if not (1 <= max_items <= MAX_ITEMS_CAP):
+        raise ValueError(f"connector max_items must be 1..{MAX_ITEMS_CAP}")
+    if not (400 <= max_chars <= MAX_CHARS_CAP):
+        raise ValueError(f"connector max_chars must be 400..{MAX_CHARS_CAP}")
+    out: dict[str, Any] = {
+        "name": name,
+        "url": url,
+        "mode": mode,
+        "ttl_hours": ttl_hours,
+        "max_items": max_items,
+        "max_chars": max_chars,
+    }
+    if mode == "json":
+        out["json_path"] = str(spec.get("json_path") or "")
+        fields = spec.get("fields") or []
+        if not isinstance(fields, list) or not all(isinstance(x, str) for x in fields):
+            raise ValueError("connector fields must be a list of strings")
+        out["fields"] = list(fields)
+    else:
+        try:
+            table_index = int(spec.get("table_index", 0))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("connector table_index must be an integer") from exc
+        if table_index < 0:
+            raise ValueError("connector table_index must be >= 0")
+        out["table_index"] = table_index
+        column_map = spec.get("column_map")
+        if column_map is not None and not isinstance(column_map, dict):
+            raise ValueError("connector column_map must be object or null")
+        out["column_map"] = column_map
+    return out
+
+
+def validate_connector_spec_file(
+    path: Path | str,
+    *,
+    expected_name: str | None = None,
+) -> dict[str, Any]:
+    """Read and validate a local connector_spec.json file."""
+    fp = Path(path)
+    if not fp.is_file():
+        raise ValueError(f"connector_spec.json not found: {fp}")
+    try:
+        raw = json.loads(fp.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"connector_spec.json is not valid JSON: {type(exc).__name__}") from exc
+    return validate_connector_spec(raw, expected_name=expected_name)
 
 
 def _clean(val: Any, max_len: int = 120) -> str:

@@ -23,6 +23,7 @@ SIGNATURE_COLUMNS: tuple[str, ...] = (
     "Interest Coverage Ratio Annual",
     "Net Profit Annual YoY Growth %",
 )
+REQUIRED_COLUMNS: tuple[str, ...] = SIGNATURE_COLUMNS
 
 
 def _to_num(val: Any) -> float | None:
@@ -51,20 +52,16 @@ def _get(row: dict[str, Any], *aliases: str) -> float | None:
 
 def _passes(row: dict[str, Any]) -> bool:
     dur = _get(row, "Durability Score", "Trendlyne Durability Score")
-    if dur is not None and dur < DEFAULT_FILTERS["min_dvm_durability"]:
-        return False
     mcap = _get(row, "Market Cap", "Market Capitalization")
-    if mcap is not None and mcap < DEFAULT_FILTERS["min_market_cap"]:
-        return False
     de_cur = _get(row, "Long Term Debt To Equity Annual")
     de_prev = _get(row, "Long Term Debt To Equity Annual 1Yr Ago")
-    if de_cur is not None and de_prev is not None and de_cur >= de_prev:
-        return False
     icr = _get(row, "Interest Coverage Ratio Annual", "Interest Coverage Ratio")
-    if icr is not None and icr <= 3.0:
-        return False
     pat_g = _get(row, "Net Profit Annual YoY Growth %", "PAT YoY Gr  FY%", "Net Profit YoY Growth %")
-    if pat_g is not None and pat_g <= 10.0:
+    if any(v is None for v in (dur, mcap, de_cur, de_prev, icr, pat_g)):
+        return False
+    if dur < DEFAULT_FILTERS["min_dvm_durability"] or mcap < DEFAULT_FILTERS["min_market_cap"]:
+        return False
+    if de_cur >= de_prev or icr <= 3.0 or pat_g <= 10.0:
         return False
     return True
 

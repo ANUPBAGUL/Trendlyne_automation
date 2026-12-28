@@ -101,6 +101,7 @@ _TEST_BLOCKED_NAMES = {
 }
 _ALLOWED_READ_ONLY_FETCH_ATTRS = {
     "validate_allowed_url",
+    "validate_connector_spec_file",
     "MAX_ITEMS_CAP",
     "MAX_CHARS_CAP",
     "ALLOWED_HOSTS",
@@ -326,6 +327,14 @@ def validate_staged_tool(
     is_tier_a = risk_tier == "TIER_A_PURE_FILTER"
     errors.extend(f"[AST] {v}" for v in ast_audit_file(tool_dir / "tool.py", strict_tier_a=is_tier_a))
     errors.extend(f"[AST test_tool.py] {v}" for v in ast_audit_test_file(tool_dir / "test_tool.py"))
+    spec_path = tool_dir / "connector_spec.json"
+    if spec_path.is_file():
+        try:
+            from tl_tools.core import read_only_fetch
+
+            read_only_fetch.validate_connector_spec_file(spec_path, expected_name=tool_name)
+        except Exception as exc:
+            errors.append(f"[SPEC] connector_spec.json: {type(exc).__name__}: {exc}")
 
     # 2. Syntax compile check into a temp dir (never write __pycache__ into staging)
     if not errors:

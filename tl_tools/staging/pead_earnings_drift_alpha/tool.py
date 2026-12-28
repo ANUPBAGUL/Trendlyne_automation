@@ -9,10 +9,22 @@ from tl_tools.core.rules import check_red_flags, classify_quality_and_timing, ra
 
 DEFAULT_FILTERS: dict[str, float | int] = {
     "min_market_cap": 1000,
-    "min_volume_shock": 1.5
+    "min_volume_shock": 1.5,
+    "min_pat_qtr_growth": 20.0,
+    "min_opm_change": 0.0,
+    "min_momentum_score": 60.0,
 }
 RANK_PRESET = "momentum"
 TRACK = "swing"
+SIGNATURE_COLUMNS: tuple[str, ...] = (
+    "Net Profit Qtr Growth YoY %",
+    "PAT YoY Gr  Qtr%",
+    "Day volume multiple of week",
+    "Operating Profit Qtr Margin% YoY Change",
+    "Trendlyne Momentum Score",
+    "Momentum Score",
+)
+REQUIRED_COLUMNS: tuple[str, ...] = ("Day volume multiple of week",)
 
 
 def _to_num(val: Any) -> float | None:
@@ -34,8 +46,11 @@ def _passes_default_filters(row: dict[str, Any]) -> bool:
         "min_valuation_score": ("Valuation Score", "Trendlyne Valuation Score"),
         "max_pe": ("PE TTM", "PE TTM Price to Earnings"),
         "min_market_cap": ("Market Cap", "Market Capitalization"),
-        "min_roe": ("ROE Annual %",),
+        "min_roe": ("ROE Annual %", "ROE Ann  %"),
         "min_volume_shock": ("Day volume multiple of week",),
+        "min_pat_qtr_growth": ("Net Profit Qtr Growth YoY %", "PAT YoY Gr  Qtr%", "PAT YoY Gr Qtr%"),
+        "min_opm_change": ("Operating Profit Qtr Margin% YoY Change", "Operating Profit Qtr Margin % YoY Change"),
+        "min_momentum_score": ("Trendlyne Momentum Score", "Momentum Score"),
     }
     for key, cutoff in DEFAULT_FILTERS.items():
         cols = col_map.get(key, ())
