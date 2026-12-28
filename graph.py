@@ -662,6 +662,8 @@ def _build_proposed_actions(evals: list[dict[str, Any]], min_score: int) -> list
                     "thesis": e.get("one_line_verdict", ""),
                     "risks": e.get("biggest_risk") or (e.get("bear_risks") or [""])[0],
                     "revisit_trigger": e.get("revisit_trigger", ""),
+                    "partial_exits": e.get("partial_exits") or {},
+                    "entry_discipline": e.get("entry_discipline") or {},
                 }
             )
         elif action == "TRACK_WAIT_FOR_ENTRY" and score >= radar_min_score and not verifier_downgraded:
@@ -678,6 +680,8 @@ def _build_proposed_actions(evals: list[dict[str, Any]], min_score: int) -> list
                     "thesis": e.get("one_line_verdict", ""),
                     "risks": e.get("biggest_risk") or (e.get("bear_risks") or [""])[0],
                     "revisit_trigger": e.get("revisit_trigger", ""),
+                    "partial_exits": e.get("partial_exits") or {},
+                    "entry_discipline": e.get("entry_discipline") or {},
                 }
             )
     return out
@@ -1475,6 +1479,20 @@ def format_markdown_report(state: ResearchState, execution_logs: list[str] | Non
                 tp_bits.append(f"vs Cash: {item['why_now_vs_cash']}")
             if tp_bits:
                 lines.append("- **Trade Plan**: " + " | ".join(tp_bits))
+            pe = item.get("partial_exits") if isinstance(item.get("partial_exits"), dict) else {}
+            if pe.get("tiers"):
+                tier_txt = "; ".join(
+                    f"{t.get('level')} @ {t.get('price')} (trim {t.get('trim_pct')}%, stop -> {t.get('stop_after')})"
+                    for t in pe["tiers"]
+                )
+                runner = pe.get("runner") or {}
+                lines.append(f"- **Partial Exit Plan**: {tier_txt} | runner {runner.get('remaining_pct', 0)}% -> target ({runner.get('trailing', '')})")
+            ed = item.get("entry_discipline") if isinstance(item.get("entry_discipline"), dict) else {}
+            if ed:
+                lines.append(
+                    f"- **Execution Discipline**: `{ed.get('status', '?')}` | {ed.get('order_type', 'LIMIT')} limit {ed.get('limit_price')} | "
+                    f"max {ed.get('max_participation_pct_of_adv', 5)}% ADV | {ed.get('note', '')}"
+                )
             if item.get("variant_perception"):
                 lines.append(f"- **Variant**: {item['variant_perception']}")
             if item.get("catalyst"):
