@@ -1,0 +1,18 @@
+[
+  {
+    "regime": "RISK_OFF",
+    "rule": "Tighten min_dvm_durability >= 65 and prefer NO_ACTION unless fundamentals and momentum both confirm."
+  },
+  {
+    "regime": "NEUTRAL",
+    "rule": "Focus on quality or value presets with positive YoY revenue/profit growth (QoQ only as secondary context) and clean verified equity snapshots."
+  },
+  {
+    "regime": "RISK_ON",
+    "rule": "Favor momentum or quality presets while keeping max_pe conservative and checking red flags."
+  },
+  {
+    "regime": "ALL",
+    "rule": "Never claim metrics not present in applied_filters or snapshot; mark missing data honestly."
+  }
+]

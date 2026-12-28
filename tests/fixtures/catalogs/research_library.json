@@ -1,0 +1,137 @@
+{
+  "version": "1.0",
+  "updated": "2026-12-23",
+  "purpose": "Evidence-backed equity factor frameworks adapted to Indian NSE/BSE stocks (No / Basic Plan Trendlyne params only).",
+  "frameworks": [
+    {
+      "id": "india_quality_qmj",
+      "name": "India Quality / QMJ (Low Leverage + High ROE + Earnings Stability)",
+      "track": "long_term",
+      "best_regimes": ["RISK_OFF", "NEUTRAL", "RISK_ON"],
+      "source_basis": "NSE NIFTY200 Quality 30 methodology (ROE, D/E excl. BFSI, 5Y EPS variability) & IIM Ahmedabad Quality study (Jacob, Pradeep & Varma).",
+      "why_it_works_in_india": "Protects against corporate governance / tunneling risk and cushions drawdowns during emerging-market selloffs.",
+      "failure_modes": ["Lags speculative small-cap/PSU liquidity rallies", "Overpaying at extreme P/E can cause dead money"],
+      "bfsi_note": "Exclude Debt-to-Equity for banks/NBFCs; substitute RoA, NIM, GNPA, NNPA, CAR.",
+      "candidate_params": [
+        "Trendlyne Durability Score", "ROE Annual %", "ROE Annual 3Yr Avg %", "ROE Annual 5Yr Avg %",
+        "ROCE Annual %", "Total Debt to Total Equity Annual", "Interest Coverage Ratio Annual",
+        "Net Profit 5Yr Growth %", "Promoter holding pledge percentage % Qtr"
+      ],
+      "backtest_priority": true
+    },
+    {
+      "id": "risk_adjusted_momentum",
+      "name": "Risk-Adjusted Momentum (Trend Persistence)",
+      "track": "swing",
+      "best_regimes": ["RISK_ON", "NEUTRAL"],
+      "source_basis": "NSE NIFTY200 Momentum 30 (6M & 12M returns normalized by volatility) & Jegadeesh-Titman momentum studies (3-9M horizon in India).",
+      "why_it_works_in_india": "Winners with steady upward velocity and institutional demand persist over 3-9 months.",
+      "failure_modes": ["Sharp momentum crashes during sudden macro/style reversals", "Do not chase vertical extended spikes"],
+      "bfsi_note": "Works on BFSI too, but verify asset-quality headlines before entry.",
+      "candidate_params": [
+        "Trendlyne Momentum Score", "Normalized Momentum Score", "% LTP Above 50D SMA",
+        "% LTP Above 200D SMA", "Relative returns vs Nifty500 month%",
+        "Relative returns vs Nifty500 quarter%", "Discount to 52Week High %"
+      ],
+      "backtest_priority": true
+    },
+    {
+      "id": "alpha_low_vol_blend",
+      "name": "Alpha + Low-Volatility Blend (Steady Compounders)",
+      "track": "long_term",
+      "best_regimes": ["RISK_OFF", "NEUTRAL"],
+      "source_basis": "NSE NIFTY Alpha Low Volatility 30 (50% trailing 1Y Jensen's Alpha + 50% inverse 1Y return volatility).",
+      "why_it_works_in_india": "Reduces severe drawdowns while keeping steady relative outperformance across cycles.",
+      "failure_modes": ["Underperforms sharply in high-beta turnaround rebounds"],
+      "bfsi_note": "Compatible with large private banks and insurers.",
+      "candidate_params": [
+        "Trendlyne Durability Score", "Relative returns vs Nifty50 month%",
+        "Relative returns vs Nifty500 quarter%", "ROE Annual 3Yr Avg %",
+        "Operating Cash Flow 3Yr Growth %", "Market Capitalization"
+      ],
+      "backtest_priority": true
+    },
+    {
+      "id": "composite_value_non_trap",
+      "name": "Composite Value + Anti-Trap Quality Guard",
+      "track": "long_term",
+      "best_regimes": ["NEUTRAL", "RISK_ON"],
+      "source_basis": "NSE NIFTY500 Value 50 (E/P, B/P, S/P, Dividend Yield) paired with Piotroski quality floor to filter value traps.",
+      "why_it_works_in_india": "Captures re-rating cycles when capital rotates from expensive growth into neglected cash-generating businesses.",
+      "failure_modes": ["Value traps (structurally broken earnings stay cheap for years)", "Avoid cyclicals at peak margins"],
+      "bfsi_note": "Prefer P/B + ROE + NPA check over P/E or EV/EBITDA for lenders.",
+      "candidate_params": [
+        "Trendlyne Valuation Score", "PE TTM Price to Earnings", "Price to Book Value",
+        "Price to Sales TTM", "EV Per EBITDA Annual", "Is Stock In PE Buy Zone",
+        "Is Stock In PBV Buy Zone", "Piotroski Score", "ROE Annual %"
+      ],
+      "backtest_priority": true
+    },
+    {
+      "id": "pead_earnings_drift",
+      "name": "PEAD / Post-Earnings Drift (YoY Acceleration + Price Strength)",
+      "track": "swing",
+      "best_regimes": ["RISK_ON", "NEUTRAL"],
+      "source_basis": "Post-Earnings Announcement Drift (PEAD) empirical literature adapted to Indian NSE/BSE quarterly reporting.",
+      "why_it_works_in_india": "Prices underreact initially to genuine YoY revenue, margin, and PAT surprises, drifting for weeks as institutions adjust.",
+      "failure_modes": ["One-time other income spikes masquerading as earnings beats", "Seasonal QoQ distortions"],
+      "bfsi_note": "Verify YoY NII/PPOP/slippages rather than raw revenue lines.",
+      "candidate_params": [
+        "Revenue Growth Qtr YoY %", "Net Profit Qtr Growth YoY %",
+        "Operating Profit Qtr Margin% YoY Change", "EPS Qtr YoY Growth %",
+        "Relative returns vs Nifty500 month%", "Day volume multiple of week",
+        "Broker 1M Recommendation upgrades"
+      ],
+      "backtest_priority": true
+    },
+    {
+      "id": "earnings_quality_accruals",
+      "name": "Earnings Quality & Solvency (Piotroski + Sloan + Altman)",
+      "track": "long_term",
+      "best_regimes": ["RISK_OFF", "NEUTRAL"],
+      "source_basis": "Piotroski F-Score (2000), Sloan Accruals anomaly (1996), and Altman Z-Score solvency filtering.",
+      "why_it_works_in_india": "Filters out accounting-inflated profits and stressed balance sheets before permanent capital loss occurs.",
+      "failure_modes": ["Can miss early-stage turnarounds still investing heavily in working capital"],
+      "bfsi_note": "Do NOT apply Sloan Ratio, Altman Z-Score, or CFO/PAT to banks/NBFCs.",
+      "candidate_params": [
+        "Piotroski Score", "Sloan Ratio", "Altman Zscore",
+        "Cash from Operating Activity Annual", "Operating Cash Flow 3Yr Growth %",
+        "Operating Cash Flow YoY Growth %", "Total Debt to Total Equity Annual"
+      ],
+      "backtest_priority": true
+    },
+    {
+      "id": "promoter_institutional_alignment",
+      "name": "India Ownership & Governance Alignment",
+      "track": "long_term",
+      "best_regimes": ["NEUTRAL", "RISK_ON", "RISK_OFF"],
+      "source_basis": "India-specific promoter concentration, pledge margin-call tail-risk research, and institutional accumulation tracking.",
+      "why_it_works_in_india": "Low/zero pledge + rising unpledged promoter/insider/MF stakes align insiders with minority shareholders.",
+      "failure_modes": ["High pledge ratios trigger violent margin-call cascades in drawdowns", "One-off block deals can distort single-quarter flows"],
+      "bfsi_note": "Useful across both BFSI and non-BFSI stocks.",
+      "candidate_params": [
+        "Promoter holding latest %", "Promoter holding change QoQ %",
+        "Promoter holding pledge percentage % Qtr", "Insider & SAST Buys as %Total Shares Last Month",
+        "MF holding change 1Month %", "MF holding change 3Month%", "FII holding change QoQ %"
+      ],
+      "backtest_priority": false
+    },
+    {
+      "id": "stage2_swing_breakout",
+      "name": "Stage-2 Swing Breakout (DMA Stack + Delivery + RS)",
+      "track": "swing",
+      "best_regimes": ["RISK_ON"],
+      "source_basis": "Minervini Trend Template / Weinstein Stage-2 adapted with Indian delivery% accumulation.",
+      "why_it_works_in_india": "Separates genuine institutional breakout accumulation (high delivery%) from intraday operator spikes.",
+      "failure_modes": ["High false-breakout rate when NIFTY 50 is below 50/200 DMA (RISK_OFF)"],
+      "bfsi_note": "Avoid breakout chasing right ahead of quarterly results.",
+      "candidate_params": [
+        "Trendlyne Momentum Score", "% LTP Above 50D SMA", "% LTP Above 200D SMA",
+        "% Distance 50D SMA over 200D SMA", "Day volume multiple of week",
+        "Delivery% volume end of day", "Delivery% volume Avg Month",
+        "Day RSI", "Day MACD", "Relative returns vs Nifty500 month%"
+      ],
+      "backtest_priority": true
+    }
+  ]
+}

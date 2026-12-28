@@ -1,0 +1,35 @@
+[
+  {
+    "label": "ADD_TO_WATCHLIST",
+    "evaluation": {
+      "ticker": "EX_QUAL",
+      "conviction_score": 8,
+      "bull_points": ["Durability 90, PE 14.2 [screener]", "Rev QoQ +12.4%, profit +16.8% [screener]"],
+      "bear_risks": ["RSI 62 nearing upper range [snapshot]"],
+      "recommended_action": "ADD_TO_WATCHLIST",
+      "one_line_verdict": "Quality growth at reasonable PE with clean snapshot."
+    }
+  },
+  {
+    "label": "ALERT_ONLY",
+    "evaluation": {
+      "ticker": "EX_MIX",
+      "conviction_score": 5,
+      "bull_points": ["Valuation Score 74, PE 5.1 [screener]"],
+      "bear_risks": ["Rev QoQ -18.2%, MACD -1.2 [screener]"],
+      "recommended_action": "ALERT_ONLY",
+      "one_line_verdict": "Cheap valuation offset by falling revenue and momentum."
+    }
+  },
+  {
+    "label": "NO_ACTION",
+    "evaluation": {
+      "ticker": "EX_SKIP",
+      "conviction_score": 3,
+      "bull_points": ["Durability 80 [screener]"],
+      "bear_risks": ["Profit QoQ -27.3% [screener]", "Missing verified snapshot [snapshot]"],
+      "recommended_action": "NO_ACTION",
+      "one_line_verdict": "Deteriorating earnings and incomplete data; stay sidelined."
+    }
+  }
+]
