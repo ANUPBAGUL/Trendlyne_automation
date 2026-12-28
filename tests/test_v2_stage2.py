@@ -75,9 +75,9 @@ def test_registry_and_memory_helpers_are_compact():
     # Full menu stays compact even with promoted plugins (~350 tokens max)
     assert len(menu) < 1600
 
-    examples = load_examples_snippet()
-    assert "NO_ACTION" in examples
-    assert len(examples) < 1200
+    examples = load_examples_snippet(limit=4)
+    assert "SKIP" in examples and "VERIFY_GAP" in examples
+    assert len(examples) < 1800
 
     rules_off = load_matching_playbook_rules("RISK_OFF")
     assert any("RISK_OFF" in r or "NO_ACTION" in r for r in rules_off)

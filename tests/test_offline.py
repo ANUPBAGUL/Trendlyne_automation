@@ -238,7 +238,7 @@ def test_langgraph_retry_loop_and_hitl_interrupt_with_sqlite(tmp_path: Path, mon
 
         paused = app.get_state(run_cfg)
         assert paused.next == ("executor",)
-        assert calls["screeners"] == ["quality_growth", "backup_value"]
+        assert calls["screeners"] == ["quality_growth", "rel_sector_compounders"]
         assert calls["watchlist"] == []  # zero mutations before approval!
         assert calls["alerts"] == []
         # Pass 1 winner AAA must be PRESERVED and merged with Pass 2 winners BBB & CCC

@@ -359,7 +359,7 @@ def test_choose_pass2_screener_adapts_to_goal_regime_and_primary(monkeypatch):
 
     assert graph.choose_pass2_screener("quality_growth", "Find swing breakouts", "NEUTRAL", available=avail) == "momentum_breakout"
     assert graph.choose_pass2_screener("quality_growth", "Find institutional smart money buys", "NEUTRAL", available=avail) == "smart_money"
-    assert graph.choose_pass2_screener("quality_growth", "Find quality stocks", "NEUTRAL", available=avail) == "backup_value"
+    assert graph.choose_pass2_screener("quality_growth", "Find quality stocks", "NEUTRAL", available=avail) == "smart_money"
     assert graph.choose_pass2_screener("backup_value", "Find banks", "NEUTRAL", available=avail) == "quality_growth"
     assert graph.choose_pass2_screener("smart_money", "Accumulation", "RISK_OFF", available=avail) == "quality_growth"
     assert graph.choose_pass2_screener("smart_money", "Accumulation", "RISK_ON", available=avail) == "momentum_breakout"

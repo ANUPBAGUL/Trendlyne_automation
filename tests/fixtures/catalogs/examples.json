@@ -1,35 +1,46 @@
 [
   {
-    "label": "ADD_TO_WATCHLIST",
+    "label": "TRACK_WAIT_FOR_ENTRY",
     "evaluation": {
-      "ticker": "EX_QUAL",
-      "conviction_score": 8,
-      "bull_points": ["Durability 90, PE 14.2 [screener]", "Rev QoQ +12.4%, profit +16.8% [screener]"],
-      "bear_risks": ["RSI 62 nearing upper range [snapshot]"],
-      "recommended_action": "ADD_TO_WATCHLIST",
-      "one_line_verdict": "Quality growth at reasonable PE with clean snapshot."
-    }
-  },
-  {
-    "label": "ALERT_ONLY",
-    "evaluation": {
-      "ticker": "EX_MIX",
+      "ticker": "EX_OVERVAL",
       "conviction_score": 5,
-      "bull_points": ["Valuation Score 74, PE 5.1 [screener]"],
-      "bear_risks": ["Rev QoQ -18.2%, MACD -1.2 [screener]"],
-      "recommended_action": "ALERT_ONLY",
-      "one_line_verdict": "Cheap valuation offset by falling revenue and momentum."
+      "bull_points": ["Durability 86, ROE 21.4% [screener]"],
+      "bear_risks": ["Promoter holding -1.2pp QoQ [snapshot]", "Consensus upside -8.9% at LTP [snapshot]"],
+      "recommended_action": "TRACK_WAIT_FOR_ENTRY",
+      "one_line_verdict": "High quality but promoter selling and negative upside; wait for pullback."
     }
   },
   {
-    "label": "NO_ACTION",
+    "label": "SKIP",
     "evaluation": {
-      "ticker": "EX_SKIP",
-      "conviction_score": 3,
-      "bull_points": ["Durability 80 [screener]"],
-      "bear_risks": ["Profit QoQ -27.3% [screener]", "Missing verified snapshot [snapshot]"],
-      "recommended_action": "NO_ACTION",
-      "one_line_verdict": "Deteriorating earnings and incomplete data; stay sidelined."
+      "ticker": "EX_GOV",
+      "conviction_score": 2,
+      "bull_points": ["ROE 30.0% trailing [screener]"],
+      "bear_risks": ["CFO resignation governance alert [filings]", "DISCOVER_RISK_ALERT overrides ROE [red_flag]"],
+      "recommended_action": "SKIP",
+      "one_line_verdict": "CFO resignation overrides 30% ROE; skip until governance clarity."
+    }
+  },
+  {
+    "label": "PRIORITY_WATCHLIST",
+    "evaluation": {
+      "ticker": "EX_SETUP",
+      "conviction_score": 8,
+      "bull_points": ["Accelerating industry, rising delivery 62% [snapshot]", "VCP dry-up above 50DMA [snapshot]", "Objective R:R 2.6x [snapshot]"],
+      "bear_risks": ["Needs volume expansion on breakout [snapshot]"],
+      "recommended_action": "PRIORITY_WATCHLIST",
+      "one_line_verdict": "Sector tailwind, rising delivery, tight VCP, and R:R >= 2.5 setup."
+    }
+  },
+  {
+    "label": "VERIFY_GAP",
+    "evaluation": {
+      "ticker": "EX_SPLIT",
+      "conviction_score": 4,
+      "bull_points": ["Durability 78 pre-discontinuity [screener]"],
+      "bear_risks": ["CORP_ACTION_SUSPECT unadjusted split [red_flag]", "Target suppressed until price adjusted [snapshot]"],
+      "recommended_action": "VERIFY_GAP",
+      "one_line_verdict": "Unadjusted split detected; zero target, verify corporate action first."
     }
   }
 ]
