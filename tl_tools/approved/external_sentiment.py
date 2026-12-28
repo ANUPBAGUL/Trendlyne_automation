@@ -108,9 +108,10 @@ def _fetch_json_cached(
     *,
     headers: dict[str, str] | None = None,
     cache: TTLCache | None = None,
+    force_refresh: bool = False,
     http_get: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    if cache is not None:
+    if cache is not None and not force_refresh:
         cached = cache.get(cache_key)
         if isinstance(cached, dict):
             out = dict(cached)
@@ -135,6 +136,7 @@ def _fetch_json_cached(
 def fetch_tickertape_mmi(
     *,
     cache: TTLCache | None = None,
+    force_refresh: bool = False,
     http_get: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     return _fetch_json_cached(
@@ -142,6 +144,7 @@ def fetch_tickertape_mmi(
         "ext_sentiment:tickertape_mmi",
         parse_tickertape_mmi,
         cache=cache,
+        force_refresh=force_refresh,
         http_get=http_get,
     )
 
@@ -149,6 +152,7 @@ def fetch_tickertape_mmi(
 def fetch_cnn_fear_greed(
     *,
     cache: TTLCache | None = None,
+    force_refresh: bool = False,
     http_get: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     return _fetch_json_cached(
@@ -157,6 +161,7 @@ def fetch_cnn_fear_greed(
         parse_cnn_fear_greed,
         headers={"Referer": "https://www.cnn.com/markets/fear-and-greed"},
         cache=cache,
+        force_refresh=force_refresh,
         http_get=http_get,
     )
 
@@ -164,11 +169,12 @@ def fetch_cnn_fear_greed(
 def fetch_external_sentiment(
     *,
     cache: TTLCache | None = None,
+    force_refresh: bool = False,
     http_get: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Fetch both Tickertape MMI (India) and CNN Fear & Greed (US macro) read-only."""
-    mmi = fetch_tickertape_mmi(cache=cache, http_get=http_get)
-    cnn = fetch_cnn_fear_greed(cache=cache, http_get=http_get)
+    mmi = fetch_tickertape_mmi(cache=cache, force_refresh=force_refresh, http_get=http_get)
+    cnn = fetch_cnn_fear_greed(cache=cache, force_refresh=force_refresh, http_get=http_get)
     ok_any = mmi.get("status") == "ok" or cnn.get("status") == "ok"
     return {
         "status": "ok" if ok_any else "unavailable",

@@ -83,6 +83,11 @@ def test_fetch_caches_and_degrades_gracefully(tmp_path: Path):
     assert r2["cache_hit"] is True
     assert len(calls) == 2
 
+    # force_refresh=True bypasses cache
+    r3 = external_sentiment.fetch_external_sentiment(cache=cache, force_refresh=True, http_get=fake_get)
+    assert r3["tickertape_mmi"]["cache_hit"] is False
+    assert len(calls) == 4
+
 
 def test_market_regime_uses_mmi_and_cnn():
     r_greed = compute_market_regime(

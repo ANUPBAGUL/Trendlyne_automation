@@ -283,5 +283,30 @@ def test_story_executive_brief_splits_buy_radar_skip_and_enriches_ltp(tmp_path: 
     assert ltp_by_t["BBB"] == 55.0
 
 
+def test_api_refresh_market_uses_real_signatures(tmp_path: Path, monkeypatch):
+    from tl_tools.approved import external_sentiment, global_macro, upcoming_events
+
+    monkeypatch.setattr(ui_server, "CACHE_DB", tmp_path / "cache.db")
+    monkeypatch.setattr(global_macro, "fetch_global_macro", lambda *, cache=None, force_refresh=False: {"status": "ok"})
+    monkeypatch.setattr(
+        external_sentiment,
+        "fetch_external_sentiment",
+        lambda *, cache=None, force_refresh=False: {"status": "ok", "tickertape_mmi": {"status": "ok"}, "cnn_fear_greed": {}},
+    )
+    monkeypatch.setattr(
+        upcoming_events,
+        "fetch_upcoming_event_calendar",
+        lambda *, cache=None, force_refresh=False: {"status": "ok"},
+    )
+    out = ui_server.api_refresh_market(ui_server.MarketRefreshRequest(include_pulse=False))
+    assert out["errors"] == []
+    assert out["results"] == {
+        "global_macro": "ok",
+        "tickertape_mmi": "ok",
+        "cnn_fear_greed": "unavailable",
+        "upcoming_events": "ok",
+    }
+
+
 
 

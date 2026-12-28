@@ -620,9 +620,7 @@ def _build_story_from_history(thread_id: str, tuples: list[Any], final_state: An
 
     pf_configured = False
     try:
-        from tl_tools.core.portfolio import load_portfolio_config
-
-        pf_configured = bool(load_portfolio_config().get("configured"))
+        pf_configured = bool(portfolio_mod.load_portfolio().get("configured"))
     except Exception:
         pf_configured = False
 
@@ -1877,12 +1875,14 @@ def api_refresh_market(req: MarketRefreshRequest):
         errors.append(f"global_macro: {exc}")
     try:
         sent = external_sentiment.fetch_external_sentiment(cache=cache, force_refresh=True)
-        results["tickertape_mmi"] = str((sent.get("tickertape_mmi") or {}).get("status") or "ok")
-        results["cnn_fear_greed"] = str((sent.get("cnn_fear_greed") or {}).get("status") or "ok")
+        mmi_d = sent.get("tickertape_mmi") or {}
+        cnn_d = sent.get("cnn_fear_greed") or {}
+        results["tickertape_mmi"] = str(mmi_d.get("status") or "unavailable")
+        results["cnn_fear_greed"] = str(cnn_d.get("status") or "unavailable")
     except Exception as exc:
         errors.append(f"external_sentiment: {exc}")
     try:
-        ue = upcoming_events.fetch_upcoming_events(cache=cache, force_refresh=True)
+        ue = upcoming_events.fetch_upcoming_event_calendar(cache=cache, force_refresh=True)
         results["upcoming_events"] = str(ue.get("status") or "ok")
     except Exception as exc:
         errors.append(f"upcoming_events: {exc}")
