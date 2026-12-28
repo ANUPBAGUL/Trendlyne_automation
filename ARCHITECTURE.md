@@ -198,3 +198,26 @@ Every browser function attaches to `http://127.0.0.1:9222` (`config.CDP_URL`) vi
   - `tl_tools/core/rules.py`: Split `tape_1d` and `structural_trend` inside `compute_market_regime()`, added `Date Alignment Note`, deduplicated Gift Nifty headline in `market_pulse.py`.
   - `pytest.ini`: Includes `tl_tools/approved` (`206 passed, 2 warnings` offline `pytest`).
 - **Dashboard Honesty & Full Feature Parity (`5a1fe3c` → `ceeb26e`)**: `ui_server.py` + `ui/app.js` now sort CSVs by `st_mtime`, propagate real `errors: []`, remove silent `"NEUTRAL"`/`"OK"` defaults, expose **Market Today** & **Portfolio & Auth** (real `data/portfolio.json` editor, Upstox live check/masked updater, Reports Archive, allowlisted Windows Task Scheduler, `cache.db` Maintenance), full Bench actions, `scan_quality` scorecard, and `confirm=true` staging-only Builders (`Tool Smith`, `Screener Builder`, `Page Profiler`). Live watchlist writes stay HITL-gated.
+
+## 2026-12-28 Architecture Delta (`9a4e19e` → `683ebf3`)
+
+- **Flipped Opportunity Discovery Funnel (`config.py`, `tools.py`, `tl_tools/core/rules.py`, `graph.py`)**:
+  ```text
+  2-Screener Union (+1 TL page, per-screener SCREENER_FILTERS, max_rows=50, BSE_ONLY tag)
+     │  (cross-screener overlap boosted; 100% whitespace-/alias-normalized rank_candidates)
+     ▼
+  Stage-1 Upstox OHLCV Pre-Screen (0 TL pages, up to 25 rows, cached 6h)
+     │  + 3-day freshness rotation (avoids repeating the same 5 stocks)
+     ├─ ACTIVE_SETUP (up to 3)   ──┐
+     └─ REVERSAL_WATCH (up to 2) ──┴─► Finalist Trendlyne Snapshots (max 5)
+                                         + Top-1 material BSE/NSE PDF excerpt (pdfplumber)
+                                         + 2 signal-driven tabs (delivery / consensus / insider_sast)
+                                         + Broker & Discover match alerts
+  ```
+- **5-Regime Matrix, Hysteresis & Sizing (`tl_tools/core/rules.py`, `graph.py`)**: Explicit `BULL_EXPANSION` / `BULL_PULLBACK` / `EARLY_RECOVERY` / `SIDEWAYS_CHOP` / `BEAR_DEFENSIVE` / `UNKNOWN` playbooks; 2-session `apply_regime_hysteresis()` (`meta:regime_hysteresis`, crash override `BEAR_DEFENSIVE` + `VIX >= 22`); `MMI >= 75` converted from hard breakout lockout to **`0.75x`** sizing multiplier; Pass 2 retry made opt-in (`--allow-retry` / Run Lab checkbox); Upstox NIFTY 50 bar-change holiday gate (`--skip-if-unchanged`).
+- **Trendlyne Alpha Layer (`tl_tools/approved/trendlyne_alpha.py`, `stock_section.py`, `nse_announcements.py`)**:
+  - `trendlyne_alpha.py`: 6 live-verified read-only feeds (`participants_oi`, `industry_results`, `broker_actions`, `discover_alerts`, `group_insider`, `equi_sector_breadth`) feeding `Market Context Brief` and **Market Today → Alpha Signals**.
+  - `stock_section.py`: Expanded from `7` → **`10`** finalist sections with `delivery` (`24h`), `consensus` (`24h`), and `insider_sast` (`24h`, 180-day recency guard).
+  - `nse_announcements.py`: Top-1 material official BSE/NSE PDF excerpt (`pdfplumber`, allowlisted HTTPS exchange hosts, `3 MB`, `8s`, `3` pages, `1,200` chars).
+- **Network Reliability (`tl_tools/core/net.py`)**: `prefer_ipv4_if_enabled()` called in `main()` of `ui_server.py`, `graph.py`, and `bench_tracker.py` (opt-out `TL_ALLOW_IPV6=1`) eliminates `25–40×` Windows dead IPv6 connect hangs.
+- **One-Click Dashboard Orchestration (`ui_server.py`, `ui/`)**: `12` tabs (added **Guide & Checklist**), global **`Run Full Analysis`** button (`POST /api/pipeline/run-full`: pre-flight → feeds+pulse → CSV export+scan → report+journal → bench sync → auto-refresh Story Replay, strictly dry-run/report-only), zero-token **Executive Brief** card, `Ablation (PB vs Cmd)` in **Journal & Edge**, `delivery`/`consensus`/`insider_sast` in **Run Lab** Sandbox, and `Cache-Control: no-store` + `?v=20261228`. Current baseline: **`234 passed, 2 warnings`**.

@@ -88,3 +88,15 @@ To minimize LLM tokens and prevent forced bullish picks:
   - Emits non-fatal `discipline_warnings` (`trigger_missing_volume_filter`, `trigger_already_extended`, `trigger_should_be_price`).
 - **Plugin Consensus Honesty (`tl_tools/loader.py`)**:
   - Approved screener plugins declare `SIGNATURE_COLUMNS` and are skipped with `status="missing_columns"` when those columns are absent from the exported CSV.
+
+## 2026-12-28 Regime Matrix, Discovery & Sizing Updates (`9a4e19e` → `683ebf3`)
+
+- **5-Regime Playbook Matrix (`REGIME_PLAYBOOKS`, `get_regime_playbook`)**: Maps `(structural_trend, tape_1d)` into `BULL_EXPANSION`, `BULL_PULLBACK`, `EARLY_RECOVERY`, `SIDEWAYS_CHOP`, `BEAR_DEFENSIVE`, or `UNKNOWN` with explicit `allowed_screeners`, `preferred_screener`, and `block_breakouts`.
+- **2-Session Regime Hysteresis (`apply_regime_hysteresis`)**: Requires 2 consecutive sessions to change `sub_regime` (same-session dedupe); instant crash override applies only on `BEAR_DEFENSIVE` with `india_vix >= 22.0`.
+- **Sentiment Decoupled from Strategy Blocking**: `MMI >= 75` no longer subtracts `-0.75` from regime score or hard-blocks breakouts — instead `compute_deterministic_position_plan()` applies a **`0.75x` euphoria sizing multiplier**. (`RISK_OFF` and `CNN F&G < 25` still block breakouts defensively.)
+- **Opt-In Pass 2 Retry**: `should_retry()` skips Pass 2 unless `allow_retry=True` (`--allow-retry` CLI / Run Lab checkbox), avoiding forced B-grade trades on thin setups.
+- **Per-Screener `SCREENER_FILTERS` (`config.py`)**: Prevents global `PE<=35–45` / `Val>=50–55` caps from wiping out specialized screens (`self_pe_reset_compounders`: `Val>=20, PE<=90`; `momentum_breakout` & `rel_momentum_leaders`: `D>=45, Val>=20, PE<=100`; `rising_delivery` & `pre_results_growth`: `min_market_cap: 100.0` only).
+- **100% `rank_candidates()` Alias Coverage (`tl_tools/core/rules.py`)**: Whitespace-/case-insensitive aliases resolve `ROE Ann  %`, `PAT YoY Gr  FY%`, `Rev  Growth Ann  YoY %`, etc., eliminating silent `Durability`-only collapse.
+- **Opportunity Pool Selection & Freshness Rotation (`graph.py`)**: Stage-1 Upstox pre-screen classifies up to 25 rows into `ACTIVE_SETUP` vs `REVERSAL_WATCH` (risky/oversold setups kept, not censored), picking up to `3 ACTIVE_SETUP + 2 REVERSAL_WATCH` while rotating past tickers analyzed in the last 3 days.
+- **Radar Trigger Guard (`dd93f57`)**: `macd_positive` trigger rules now strictly enforce `min_vol_ratio` in both `bench_tracker.py` and `tl_tools/approved/upstox_data.py`.
+- **Insider Recency Guard (`stock_section.py`)**: `insider_sast` restricts `PROMOTER_OPEN_MKT_BUY` / `PROMOTER_DISPOSAL` signals to disclosures reported within `180` days.

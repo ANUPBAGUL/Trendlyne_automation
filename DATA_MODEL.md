@@ -167,3 +167,16 @@ Persisted automatically to `data/checkpoints.db` keyed by `thread_id` (e.g., `sc
 - **Quant scoring fields on evaluations (`tl_tools/core/scoring.py`)**: `quant_score`, `quant_coverage_pct`, `quant_action`, `quant_components`, `track`.
 - **Local portfolio config (`data/portfolio.json`, template `portfolio.example.json`, gitignored)**: `total_capital_inr`, `cash_pct`, `current_drawdown_pct`, `risk_per_trade_pct`, `max_single_weight_pct`, `max_sector_weight_pct`, `max_positions`, `min_cash_pct`, `holdings[]` (`ticker`, `sector`, `weight_pct`, `avg_price`, `qty`, `value_inr`).
 - **Verification result field**: `discipline_warnings` list (`trigger_missing_volume_filter`, `trigger_already_extended`, `trigger_should_be_price`).
+
+## 2026-12-28 Schema Additions (`9a4e19e` → `683ebf3`)
+
+- **`scan_quality` ablation columns (`data/journal.db`, `tl_tools/core/journal.py`, safe `ALTER TABLE` migration)**: Added `sub_regime`, `playbook_preferred_screener`, and `commander_selected_screener` (raw LLM pick before guardrails) for ongoing LLM-vs-playbook ablation tracking.
+- **`ResearchState` additions (`graph.py`)**: `allow_retry` (default `False`), `playbook_preferred_screener`, `commander_selected_screener`.
+- **`market_regime` additions (`tl_tools/core/rules.py`)**: `sub_regime`, `raw_sub_regime`, `hysteresis_pending`, `india_vix`, `mmi_value`.
+- **Candidate & snapshot additions (`tools.py`, `graph.py`, `nse_announcements.py`, `stock_section.py`)**: `exchange_flag` (`"BSE_ONLY"` when `NSE Code` is blank), `source_screeners[]` (cross-screener union provenance), `opportunity_pool` (`"ACTIVE_SETUP"` | `"REVERSAL_WATCH"`), `top_pdf_excerpt`, `delivery_summary`, `consensus_summary`, `consensus_metrics`, `insider_sast_summary`, `insider_signal`, `broker_action_alert`, `discover_alert`.
+- **New `cache.db` keys**:
+  - `meta:regime_hysteresis` (persistent `{confirmed, pending, streak, last_session}`, `365d` TTL)
+  - `trendlyne_alpha:participants_oi` (`6h`), `trendlyne_alpha:industry_results` (`24h`), `trendlyne_alpha:broker_actions` (`6h`), `trendlyne_alpha:discover_alerts` (`4h`), `trendlyne_alpha:group_insider` (`6h`), `trendlyne_alpha:equi_sector_breadth` (`6h`)
+  - `stock_section:<TICKER>:{delivery,consensus,insider_sast}` (`24h` each)
+- **Story API enrichments (`/api/runs/{thread_id}/story`)**: `action_counts` (`{buy, radar, alert, skip}`), `executive_takeaway`, `router_note`, `portfolio_configured`, `scan_quality`, `bench_snapshot`, `playbook_preferred_screener`, `commander_selected_screener`, and per-evaluation `ltp`.
+- **`/api/market` additions**: `participants_oi`, `industry_results`, `broker_actions`, `discover_alerts`, `group_insider`, `equi_sector_breadth` (plus matching `cache_meta` entries).

@@ -268,12 +268,26 @@ Get-ScheduledTask -TaskName "TrendlynePlatformScout" | Get-ScheduledTaskInfo
 ```powershell
 python -m pytest -q
 ```
-Expected baseline: **`206 passed, 2 warnings`** (covers `tests/` and `tl_tools/approved/`). Follow [TESTING_STRATEGY.md](TESTING_STRATEGY.md) for any coding changes.
+Expected baseline: **`234 passed, 2 warnings`** (covers `tests/` and `tl_tools/approved/`). Follow [TESTING_STRATEGY.md](TESTING_STRATEGY.md) for any coding changes.
 
-### Dashboard Tabs Quick Reference (`http://127.0.0.1:8765`)
-- **Market Today**: Live cached regime (`tape_1d` / `structural_trend`), Global Macro, Tickertape MMI / CNN F&G, 9-sector 1M rotation, ASM/GSM & NSE Events lookup, and one-click public/CDP cache refresh.
-- **Portfolio & Auth**: Editable local `data/portfolio.json` caps, live read-only Upstox token check + masked updater, `exports/*.md` Reports Archive, allowlisted **Windows Task Scheduler** (`TrendlyneBenchTracker`, `TrendlynePlatformScout`), and **Cache Maintenance** (`Clear Expired`, prefix clear, full clear).
-- **Curiosity & Tools**: `Verify (AST+pytest)` per staged tool, `tool_smith` reuse-first search, Trendlyne catalog search, Prompt Memory viewer, and **Staging-Only Builders** (`Tool Smith`, `Screener Builder`, `Page Profiler` — never auto-promote). Live watchlist writes stay strictly inside the Story Replay HITL `y/n` gate.
+### One-Click Full Analysis (`http://127.0.0.1:8765`)
+Click **`Run Full Analysis`** at the top of the left sidebar (visible on every tab) after **`16:00 IST`** on trading days. It runs strictly in safe **`dry_run=True` + `report_only=True`** mode (zero Trendlyne watchlist writes):
+1. Pre-flight checks (`Chrome CDP`, keys, Upstox session bar)
+2. Refreshes public feeds + Trendlyne pulse + all 6 Alpha Signals
+3. Exports CSVs (**2-screener opportunity union** + Stage-1 Upstox pre-screen `ACTIVE_SETUP`/`REVERSAL_WATCH` + 3-day freshness rotation + top-1 material BSE/NSE PDF excerpt + `delivery`/`consensus`/`insider_sast`)
+4. Saves Markdown report + `journal_entries` + `scan_quality` ablation columns + syncs **Tracking Bench**
+5. Clears UI caches, updates `System Status`, and opens **Story Replay → Executive Brief**
+
+### Dashboard Tabs Quick Reference (12 Tabs)
+- **Story Replay**: Zero-token **Executive Brief** card (`Buy / Radar / Skip`, `LTP | Trigger | Stop | Size`, ablation strip, clickable **Tracking Bench** pills), full agent timeline, Verifier Guard, and HITL `y/n` gate.
+- **Market Today**: Live cached regime (`sub_regime` + `Hysteresis Pending` banner), `Strategy Playbook`, **`Alpha Signals`** card (`F&O Participants OI`, `Equi-Weighted Sector Breadth`, `Industry Earnings Breadth`, `Market Insider/SAST`, `Discover` Risks/Catalysts, `Broker Upgrades/Downgrades`), Global Macro, Tickertape MMI / CNN F&G, 9-sector 1M rotation, ASM/GSM & NSE Events lookup.
+- **Recommended Stocks**: Deduplicated latest actionable picks only (shows `LTP @ call` vs trigger; stale `SKIP`/`NO_ACTION` downgrades excluded).
+- **Run Lab**: Custom SSE scans (with unchecked **`Allow Pass 2 backup retry`** opt-in), Single-Stock Deep Research, and Read-Only Sandbox (`delivery`, `consensus`, `insider_sast` included).
+- **Portfolio & Auth**: Editable local `data/portfolio.json` caps, live read-only Upstox token check + masked updater, `exports/*.md` Reports Archive, allowlisted **Windows Task Scheduler** (`TrendlyneBenchTracker`, `TrendlynePlatformScout`), and **Cache Maintenance**.
+- **Curiosity & Tools**: `Verify (AST+pytest)` per staged tool, `tool_smith` reuse-first search, Trendlyne catalog search, Prompt Memory viewer, and **Staging-Only Builders**.
+- **Journal & Edge**: **`Scan Quality Scorecard`** (incl. `Sub-Regime` & `Ablation (PB vs Cmd)`), Open Radar triggers, Journal history, and 30/90/180d reviews vs NIFTY.
+- **Backtest Lab**: Forensic 13.8Y table + verbatim copy-pasteable Twin 1–3 queries.
+- **Guide & Checklist**: Live auto-detected setup checklist, daily/weekly routine, and tab cheat-sheet.
 
 ### Optional Real Portfolio Caps (`data/portfolio.json`)
 Copy [portfolio.example.json](portfolio.example.json) to `data/portfolio.json` (gitignored) with your real `total_capital_inr`, `cash_pct`, `current_drawdown_pct`, and `holdings` to activate deterministic drawdown, sector-concentration, cash-floor, max-position, and single-stock add-on caps across both daily scans and **Research This Stock**.
@@ -288,6 +302,6 @@ Copy [portfolio.example.json](portfolio.example.json) to `data/portfolio.json` (
 | `[AUTH_PAUSED]` / login redirect / CAPTCHA | Sign into Trendlyne manually inside the debug Chrome window (never bypass). |
 | `[upstox] status=auth_expired` | Refresh `UPSTOX_ACCESS_TOKEN` in `.env` (tokens expire daily). |
 | `Skipping filter 'max_pe'` / `'min_valuation_score'` | All 9 live screeners now export `skipped=[]`; if a *new* screener warns, add `PE TTM` and `Trendlyne Valuation Score` display columns inside Trendlyne (`verifier.py` downgrades picks when required filters skip). |
-| UI feels stale after code changes | Stop the old `ui_server.py` window/task and re-run `open_ui.bat`. |
+| UI feels stale after code changes | `ui_server.py` sends `Cache-Control: no-store` on `/` and `/static/*` (`?v=20261228`); restart `ui_server.py` if Python changed and press `Ctrl+Shift+R`. |
 | `run_scout.ps1` blocked by ExecutionPolicy | Run with `-ExecutionPolicy Bypass` (exact command shown above). |
 | Git safety check before pushing/committing | Run `git status --short`; **never** commit `.env`, `chrome_profile/`, `data/`, `exports/`, or `*.db`. |

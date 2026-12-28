@@ -246,3 +246,9 @@ Hard rules:
 First task: run `python -m pytest -q`, verify `.env` setup (do NOT print secret values),
 check `python upstox_auth.py --check`, and summarize what is configured vs still needed on my machine.
 ```
+
+## Runtime Flags & Environment Options (2026-12-28)
+- `TL_ALLOW_IPV6=1` (optional `.env`): Disable IPv4 preference in `tl_tools/core/net.py` (enabled by default in `ui_server.py`, `graph.py`, and `bench_tracker.py` to avoid `25–40×` Windows dead IPv6 connect hangs).
+- `python graph.py --skip-if-unchanged`: Auto-skip scans on NSE holidays/weekends when NIFTY 50 daily bar has not advanced (used by scheduled tasks).
+- `python graph.py --allow-retry`: Opt-in Pass 2 backup screener retry when Pass 1 yields `< 2` strong picks (default: stop cleanly with `NO_ACTION` / wait for triggers).
+- **PDF Filing Excerpts**: Uses already-installed `pdfplumber` inside `nse_announcements.py` (max 1 material filing PDF/finalist, allowlisted HTTPS exchange hosts only, `3 MB` / `8s` / `3` pages / `1,200` chars).
