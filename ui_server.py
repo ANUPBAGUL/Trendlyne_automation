@@ -2349,6 +2349,16 @@ def api_sync_diff(req: SyncDiffRequest | None = None):
     return _safe_json(res)
 
 
+@app.get("/api/attribution")
+def api_get_attribution():
+    """Read-only honest Feature, Screener, Regime & Shadow Attribution Scorecard."""
+    from tl_tools.core.attribution import compute_attribution_scorecard
+
+    res = compute_attribution_scorecard(journal_db=JOURNAL_DB)
+    res["errors"] = []
+    return _safe_json(res)
+
+
 @app.get("/api/memory")
 def api_get_memory():
     """Read-only view of playbook.json, examples.json, and saved screener_specs."""

@@ -2676,6 +2676,32 @@ async function renderJournalView() {
     ]));
   }
 
+  const attrCard = el("div", { class: "card stack", style: "margin-top:14px;" }, [
+    el("div", { class: "muted", style: "font-size:12px;", text: "Loading Feature Attribution & Shadow Summary..." }),
+  ]);
+  host.appendChild(attrCard);
+  api("/api/attribution").then((at) => {
+    clear(attrCard);
+    const mat = at.maturity || {};
+    const ab = at.ablation || {};
+    const sh = at.shadow_summary || {};
+    attrCard.appendChild(el("div", { class: "between", style: "flex-wrap:wrap;gap:8px;" }, [
+      el("div", { style: "font-weight:700;font-size:14px;", text: "Feature Attribution, Ablation & Shadow Lab (Honest Edge Gate)" }),
+      el("span", { class: `badge ${mat.status === "READY" ? "green" : "amber"}`, text: `${mat.status || "INSUFFICIENT_MATURED_DATA"} (${mat.matured_reviews_count ?? 0}/${mat.min_required_for_edge ?? 30})` }),
+    ]));
+    attrCard.appendChild(el("div", { class: "badges-row", style: "margin-top:4px;" }, [
+      el("span", { class: "badge", text: `Ablation: ${ab.agreed_count ?? 0} agreed · ${ab.diverged_count ?? 0} diverged · ${ab.unknown_count ?? 0} legacy` }),
+      el("span", { class: "badge sky", text: `Shadow Runs: ${sh.total_shadow_runs ?? 0} (${sh.tickers_evaluated ?? 0} evals · ${sh.traps_flagged ?? 0} traps · ${sh.archetypes_found ?? 0} archetypes)` }),
+      el("span", { class: "badge", text: `Journal Entries: ${mat.total_journal_entries ?? 0}` }),
+    ]));
+    if (mat.status !== "READY") {
+      attrCard.appendChild(el("div", { class: "muted", style: "font-size:12px;", text: "No fake win-rates shown: waits for 30+ matured 30/90/180d reviews vs NIFTY 50 before attributing edge by screener, regime, or archetype." }));
+    }
+  }).catch((e) => {
+    clear(attrCard);
+    attrCard.appendChild(el("div", { class: "muted", style: "font-size:12px;", text: `Attribution unavailable: ${e.message}` }));
+  });
+
   const sqRows = data.scan_quality || [];
   if (sqRows.length) {
     host.appendChild(el("h3", { style: "margin:18px 0 8px;font-size:14px;", text: `Scan Quality Scorecard (${sqRows.length} Recent)` }));

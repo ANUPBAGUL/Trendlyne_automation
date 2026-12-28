@@ -178,5 +178,14 @@ Persisted automatically to `data/checkpoints.db` keyed by `thread_id` (e.g., `sc
   - `meta:regime_hysteresis` (persistent `{confirmed, pending, streak, last_session}`, `365d` TTL)
   - `trendlyne_alpha:participants_oi` (`6h`), `trendlyne_alpha:industry_results` (`24h`), `trendlyne_alpha:broker_actions` (`6h`), `trendlyne_alpha:discover_alerts` (`4h`), `trendlyne_alpha:group_insider` (`6h`), `trendlyne_alpha:equi_sector_breadth` (`6h`)
   - `stock_section:<TICKER>:{delivery,consensus,insider_sast}` (`24h` each)
+
+## 2026-12-28 Dual-Track Blueprint Additions (Phases 1–4)
+
+- **`data/trendlyne_atlas.json` (gitignored)**: `41` Trendlyne features (`plan_tier`, `source_of_truth`, `sync_direction`, `lifecycle_state`, `url_verified`, `local_twin`) + `6` machine-readable semantic rules.
+- **`data/trendlyne_param_ontology.json` (gitignored, regenerated via `python -m tl_tools.core.atlas --build-ontology`)**: `1,373` eligible Free/Basic parameters tagged with `concept_group` (`22` groups), `polarity`, `sector_scope` (`all`/`bfsi_only`/`non_bfsi`), and `null_trap`.
+- **`data/pit_snapshots.db` (gitignored, `tl_tools/core/pit.py`)**: Append-only bi-temporal `pit_snapshots` table (`ticker`, `feature`, `valid_time`, `knowledge_time`, `content_hash`, `payload_json`, `UNIQUE(ticker, feature, valid_time, content_hash)`).
+- **`data/shadow_runs.jsonl` (gitignored, `shadow_runner.py`)**: Side-effect-suppressed Track B comparison logs (`mode`, `side_effects_suppressed`, `track_a_thread_id`, `traps_flagged`, `archetypes_found`, `results[]`).
+- **New `cache.db` keys**: `swot_checklist:<TICKER>` (`24h`), `concalls:<TICKER>` (`7d`), `discover_bank:<template>:<TICKER|ALL>` (`4h`).
+- **New API endpoints (`ui_server.py`)**: `GET /api/atlas`, `POST /api/sync/diff` (read-only), `GET /api/attribution`.
 - **Story API enrichments (`/api/runs/{thread_id}/story`)**: `action_counts` (`{buy, radar, alert, skip}`), `executive_takeaway`, `router_note`, `portfolio_configured`, `scan_quality`, `bench_snapshot`, `playbook_preferred_screener`, `commander_selected_screener`, and per-evaluation `ltp`.
 - **`/api/market` additions**: `participants_oi`, `industry_results`, `broker_actions`, `discover_alerts`, `group_insider`, `equi_sector_breadth` (plus matching `cache_meta` entries).
