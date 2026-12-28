@@ -247,6 +247,7 @@ async function renderStoryView() {
       sel.appendChild(el("option", { value: r.thread_id, text: `${r.thread_id} · ${r.regime} · ${r.eval_count} evals (${r.status})`, selected: r.thread_id === state.activeThreadId ? "selected" : null }));
     }
   }
+  if (state.activeThreadId) sel.value = state.activeThreadId;
 
   if (!state.activeThreadId) {
     clear(host);
@@ -287,12 +288,13 @@ function renderStoryContent() {
   const ac = s.action_counts || {};
   const buyN = ac.buy ?? (s.proposed_actions || []).filter((p) => p.action === "ADD_TO_WATCHLIST" || p.action === "PRIORITY_WATCHLIST").length;
   const radarN = ac.radar ?? 0;
-  const skipN = (ac.skip ?? 0) + (ac.alert ?? 0);
+  const alertN = ac.alert ?? 0;
+  const skipN = ac.skip ?? 0;
   host.appendChild(el("div", { class: "grid-4" }, [
     makeStat("Market Regime", stance, regSub),
     makeStat("Page Budget", `${s.page_loads_used} / ${s.max_page_loads}`, `${pct}% used`, pct, pct > 85 ? "warn" : "good"),
     makeStat("Evaluated", String((s.evaluations || []).length), `Attempt ${s.attempt} · ${s.selected_screener}`),
-    makeStat("Buy / Radar / Skip", `${buyN} / ${radarN} / ${skipN}`, s.dry_run ? "Dry-run · no watchlist writes" : (s.paused_at_executor ? "Awaiting y/n" : "Finished")),
+    makeStat("Buy / Radar / Alert / Skip", `${buyN} / ${radarN} / ${alertN} / ${skipN}`, s.dry_run ? "Dry-run · no watchlist writes" : (s.paused_at_executor ? "Awaiting y/n" : "Finished")),
   ]));
 
   // Zero-token Executive Brief card (deterministic summary + action table + ablation + bench strip)
@@ -300,9 +302,10 @@ function renderStoryContent() {
     el("div", { class: "between", style: "flex-wrap:wrap;gap:8px;" }, [
       el("div", { style: "font-weight:700;font-size:14px;", text: "Executive Brief (Deterministic · 0 Extra Tokens)" }),
       el("div", { class: "badges-row", style: "margin-top:0;" }, [
-        el("span", { class: `badge ${buyN > 0 ? "green" : ""}`, text: `${buyN} Buy Call${buyN === 1 ? "" : "s"}` }),
-        el("span", { class: `badge ${radarN > 0 ? "amber" : ""}`, text: `${radarN} Wait-for-Entry Radar` }),
-        el("span", { class: "badge", text: `${skipN} Skip / Verify` }),
+        el("span", { class: `badge ${buyN > 0 ? "green" : ""}`, text: `${buyN} Buy` }),
+        el("span", { class: `badge ${radarN > 0 ? "amber" : ""}`, text: `${radarN} Radar` }),
+        el("span", { class: `badge ${alertN > 0 ? "sky" : ""}`, text: `${alertN} Alert` }),
+        el("span", { class: "badge", text: `${skipN} Skip` }),
       ]),
     ]),
   ];
@@ -2903,14 +2906,15 @@ async function startFullAnalysis() {
         scanRan = Boolean(msg.scan_ran);
         errs = msg.errors || [];
         const ac = msg.action_counts || {};
-        summaryMsg = `Done · ${ac.buy ?? 0} buy / ${ac.radar ?? 0} radar / ${(ac.skip ?? 0) + (ac.alert ?? 0)} skip`;
+        summaryMsg = `Done · ${ac.buy ?? 0} buy / ${ac.radar ?? 0} radar / ${ac.alert ?? 0} alert / ${ac.skip ?? 0} skip`;
         if (msg.bench_summary) summaryMsg += ` · Bench (${msg.bench_summary})`;
         if (st) st.textContent = errs.length ? `${summaryMsg} (${errs.length} warn)` : summaryMsg;
       } else if (msg.event === "stream_end") {
         if (es) es.close();
         state.activeSource = null;
         resetBtn();
-        // Force fresh data across all pages
+        // Force fresh data across all pages (incl. Story Replay run dropdown)
+        state.runs = [];
         state.tickers = [];
         state.screenersCfg = null;
         await refreshHealth();
