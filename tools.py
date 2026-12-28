@@ -114,23 +114,60 @@ def _check_auth_or_challenge(page: Page) -> None:
         _save_debug_screenshot(page, "auth_redirect")
         raise AuthRequiredError(f"Redirected to login page: {page.url}")
 
-    try:
-        if page.locator("input[type='password']:visible").count() > 0:
-            _save_debug_screenshot(page, "auth_password_prompt")
-            raise AuthRequiredError(f"Visible password prompt detected on: {page.url}")
+    for attempt in range(2):
+        try:
+            if page.locator("input[type='password']:visible").count() > 0:
+                _save_debug_screenshot(page, "auth_password_prompt")
+                raise AuthRequiredError(f"Visible password prompt detected on: {page.url}")
 
-        body_text = (page.inner_text("body") or "").lower()[:5000]
-        for kw in AUTH_KEYWORDS:
-            if kw in body_text:
-                _save_debug_screenshot(page, "auth_challenge")
-                raise AuthRequiredError(
-                    f"Verification/challenge ('{kw}') detected on {page.url}. "
-                    "Complete manually in the Chrome debug window."
-                )
-    except AuthRequiredError:
-        raise
-    except Exception:
-        return
+            body_text = (page.inner_text("body") or "").lower()[:5000]
+            for kw in AUTH_KEYWORDS:
+                if kw in body_text:
+                    _save_debug_screenshot(page, "auth_challenge")
+                    raise AuthRequiredError(
+                        f"Verification/challenge ('{kw}') detected on {page.url}. "
+                        "Complete manually in the Chrome debug window."
+                    )
+            return
+        except AuthRequiredError:
+            raise
+        except Exception as exc:
+            if attempt == 0:
+                try:
+                    page.wait_for_load_state("domcontentloaded", timeout=5000)
+                except Exception:
+                    pass
+                continue
+            _save_debug_screenshot(page, "auth_check_error")
+            raise RuntimeError(f"Auth/CAPTCHA check failed on {page.url}: {exc}") from exc
+
+
+def fetch_page_checked(
+    page: Page,
+    url: str,
+    *,
+    wait_selector: str | None = None,
+    timeout_ms: int | None = None,
+    pause_range: tuple[float, float] | None = None,
+) -> Any:
+    """Navigate with HTTP status guard, optional selector wait, polite pause, and fail-closed auth check."""
+    eff_timeout = int(timeout_ms or config.LIMITS.get("page_timeout_ms", 30000))
+    resp = page.goto(url, wait_until="domcontentloaded", timeout=eff_timeout)
+    status = resp.status if resp is not None else 200
+    if status >= 400:
+        _save_debug_screenshot(page, f"http_{status}")
+        raise RuntimeError(f"HTTP {status} fetching {url}")
+    if wait_selector:
+        try:
+            page.wait_for_selector(wait_selector, timeout=10000)
+        except Exception:
+            print(f"[tools] warning: selector '{wait_selector}' not visible on {page.url}")
+    if pause_range is not None:
+        _polite_pause(pause_range[0], pause_range[1])
+    else:
+        _polite_pause()
+    _check_auth_or_challenge(page)
+    return resp
 
 
 def _save_debug_screenshot(page: Page, prefix: str) -> Path | None:
@@ -161,6 +198,12 @@ def _clean_numeric_series(series: pd.Series) -> pd.Series:
     Does NOT strip 'lakh'/'lakhs' silently (avoids 100x unit corruption if mixed with Cr).
     """
     s = series.astype(str).str.strip()
+    lakh_hits = int(s.str.contains(r"\blakhs?\b", case=False, regex=True, na=False).sum())
+    if lakh_hits > 0:
+        print(
+            f"[tools] WARNING: {lakh_hits} value(s) in column '{getattr(series, 'name', '?')}' "
+            "contain 'Lakh' and will coerce to NaN (refusing silent 100x Cr mixup)."
+        )
     s = s.replace(
         {
             "": pd.NA,

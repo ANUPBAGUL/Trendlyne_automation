@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import config
+from tl_tools.core.db import open_db
 
 DEFAULT_JOURNAL_DB = config.DATA_DIR / "journal.db"
 DEFAULT_REVIEWS_PATH = config.DATA_DIR / "journal_reviews.json"
@@ -73,9 +74,7 @@ def compute_attribution_scorecard(
     total_journal_entries = 0
 
     if jdb.is_file():
-        conn = sqlite3.connect(str(jdb))
-        conn.row_factory = sqlite3.Row
-        try:
+        with open_db(jdb) as conn:
             tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
             if "journal_entries" in tables:
                 rows = conn.execute("SELECT action, regime FROM journal_entries").fetchall()
@@ -108,8 +107,6 @@ def compute_attribution_scorecard(
                                     "playbook": pb,
                                     "commander": cmd,
                                 })
-        finally:
-            conn.close()
 
     # Honest excess-return aggregation by bucket ONLY when real matured reviews exist
     def _bucket_stats(key_fn) -> list[dict[str, Any]]:

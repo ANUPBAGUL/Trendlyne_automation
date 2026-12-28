@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 import config
+from tl_tools.core.db import open_db
 
 DEFAULT_PIT_DB = config.DATA_DIR / "pit_snapshots.db"
 
@@ -62,18 +63,8 @@ class PITStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._ensure_schema()
 
-    @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(str(self.db_path))
-        conn.row_factory = sqlite3.Row
-        try:
-            yield conn
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+    def _connect(self):
+        return open_db(self.db_path)
 
     def _ensure_schema(self) -> None:
         with self._connect() as conn:

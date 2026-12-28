@@ -71,14 +71,12 @@ def get_asm_gsm_list(
             return out
 
     with tools.open_trendlyne_page() as page:
-        page.goto(
+        tools.fetch_page_checked(
+            page,
             ASM_DASHBOARD_URL,
-            wait_until="domcontentloaded",
-            timeout=int(config.LIMITS["page_timeout_ms"]),
+            wait_selector="#asm_list_table",
+            timeout_ms=int(config.LIMITS["page_timeout_ms"]),
         )
-        tools._polite_pause()
-        tools._check_auth_or_challenge(page)
-        page.wait_for_timeout(1500)
         # Extract full DataTable rows if jQuery DataTables API exists, else visible DOM rows
         raw_rows = page.evaluate("""() => {
             const rows = [];

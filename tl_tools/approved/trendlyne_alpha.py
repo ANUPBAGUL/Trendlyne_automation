@@ -297,9 +297,7 @@ def fetch_participants_oi(*, cache: TTLCache | None = None, force_refresh: bool 
             return {**cached, "cache_hit": True}
 
     with tools.open_trendlyne_page() as page:
-        page.goto(PARTICIPANTS_OI_URL, wait_until="domcontentloaded", timeout=30000)
-        tools._polite_pause(1.8, 2.5)
-        tools._check_auth_or_challenge(page)
+        tools.fetch_page_checked(page, PARTICIPANTS_OI_URL, wait_selector="table", timeout_ms=30000, pause_range=(1.8, 2.5))
         body = page.inner_text("body") or ""
         if _is_paywalled(body):
             return {"source": "participants_oi", "status": "unavailable", "reason": "paywall_or_login", "cache_hit": False}
@@ -320,9 +318,7 @@ def fetch_industry_results(*, cache: TTLCache | None = None, force_refresh: bool
             return {**cached, "cache_hit": True}
 
     with tools.open_trendlyne_page() as page:
-        page.goto(INDUSTRY_RESULTS_URL, wait_until="domcontentloaded", timeout=30000)
-        tools._polite_pause(1.8, 2.5)
-        tools._check_auth_or_challenge(page)
+        tools.fetch_page_checked(page, INDUSTRY_RESULTS_URL, wait_selector="table", timeout_ms=30000, pause_range=(1.8, 2.5))
         body = page.inner_text("body") or ""
         if _is_paywalled(body):
             return {"source": "industry_results", "status": "unavailable", "reason": "paywall_or_login", "cache_hit": False}
@@ -346,9 +342,7 @@ def fetch_broker_actions(*, cache: TTLCache | None = None, force_refresh: bool =
     downgrades: list[dict[str, Any]] = []
     with tools.open_trendlyne_page() as page:
         for kind, url in (("upgrade", BROKER_UPGRADES_URL), ("downgrade", BROKER_DOWNGRADES_URL)):
-            page.goto(url, wait_until="domcontentloaded", timeout=30000)
-            tools._polite_pause(1.8, 2.5)
-            tools._check_auth_or_challenge(page)
+            tools.fetch_page_checked(page, url, wait_selector="table", timeout_ms=30000, pause_range=(1.8, 2.5))
             body = page.inner_text("body") or ""
             if _is_paywalled(body):
                 continue
@@ -570,9 +564,7 @@ def fetch_discover_alerts(*, cache: TTLCache | None = None, force_refresh: bool 
     with tools.open_trendlyne_page() as page:
         for kind, query in (("risk", _DISCOVER_RISK_QUERY), ("catalyst", _DISCOVER_CATALYST_QUERY)):
             url = f"{DISCOVER_BASE_URL}?start_date={start_d}&end_date={end_d}&search_phrase={quote(query)}&post_category=all"
-            page.goto(url, wait_until="domcontentloaded", timeout=30000)
-            tools._polite_pause(2.0, 2.8)
-            tools._check_auth_or_challenge(page)
+            tools.fetch_page_checked(page, url, timeout_ms=30000, pause_range=(2.0, 2.8))
             body = page.inner_text("body") or ""
             if _is_paywalled(body):
                 continue
@@ -611,9 +603,7 @@ def fetch_group_insider(*, cache: TTLCache | None = None, force_refresh: bool = 
             return {**cached, "cache_hit": True}
 
     with tools.open_trendlyne_page() as page:
-        page.goto(GROUP_INSIDER_URL, wait_until="domcontentloaded", timeout=30000)
-        tools._polite_pause(1.8, 2.5)
-        tools._check_auth_or_challenge(page)
+        tools.fetch_page_checked(page, GROUP_INSIDER_URL, wait_selector="table", timeout_ms=30000, pause_range=(1.8, 2.5))
         body = page.inner_text("body") or ""
         if _is_paywalled(body):
             return {"source": "group_insider", "status": "unavailable", "reason": "paywall_or_login", "cache_hit": False}
@@ -634,9 +624,7 @@ def fetch_equi_sector_breadth(*, cache: TTLCache | None = None, force_refresh: b
             return {**cached, "cache_hit": True}
 
     with tools.open_trendlyne_page() as page:
-        page.goto(EQUI_SECTOR_BREADTH_URL, wait_until="domcontentloaded", timeout=30000)
-        tools._polite_pause(1.8, 2.5)
-        tools._check_auth_or_challenge(page)
+        tools.fetch_page_checked(page, EQUI_SECTOR_BREADTH_URL, wait_selector="table", timeout_ms=30000, pause_range=(1.8, 2.5))
         body = page.inner_text("body") or ""
         if _is_paywalled(body):
             return {"source": "equi_sector_breadth", "status": "unavailable", "reason": "paywall_or_login", "cache_hit": False}

@@ -1158,6 +1158,10 @@ def main(argv: list[str] | None = None) -> int:
         print("[bench] check:", json.dumps(res, indent=2))
         if res.get("status") == "ok" and gate and gate.get("latest_bar_date"):
             upstox_data.mark_market_session_seen("bench", gate["latest_bar_date"], close=gate.get("latest_close"))
+        if res.get("status") == "auth_expired":
+            return 2
+        if res.get("errors") or (int(res.get("checked") or 0) == 0 and int(res.get("total_active") or 0) > 0):
+            return 1
     if args.list or not any([args.sync, args.check, args.buy, args.sell, args.archive]):
         rows = bt.list_positions()
         print(f"Tracking Bench ({len(rows)} active):")

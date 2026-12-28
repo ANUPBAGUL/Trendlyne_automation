@@ -260,13 +260,11 @@ def get_market_pulse(
             return out
 
     with tools.open_trendlyne_page() as page:
-        page.goto(
+        tools.fetch_page_checked(
+            page,
             MARKETS_TODAY_URL,
-            wait_until="domcontentloaded",
-            timeout=int(config.LIMITS["page_timeout_ms"]),
+            timeout_ms=int(config.LIMITS["page_timeout_ms"]),
         )
-        tools._polite_pause()
-        tools._check_auth_or_challenge(page)
         body_text = page.inner_text("body") or ""
         pulse = parse_market_pulse_from_text(body_text, url=page.url)
         pulse["cache_hit"] = False

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import config
+from tl_tools.core.db import open_db
 
 DEFAULT_CACHE_DB = config.DATA_DIR / "cache.db"
 
@@ -34,8 +35,8 @@ class TTLCache:
         self._clock = clock or time.time
         self._ensure_schema()
 
-    def _connect(self) -> sqlite3.Connection:
-        return sqlite3.connect(str(self.db_path))
+    def _connect(self):
+        return open_db(self.db_path, row_factory=False)
 
     def _ensure_schema(self) -> None:
         with self._connect() as conn:
