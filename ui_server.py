@@ -20,15 +20,17 @@ import argparse
 import asyncio
 import json
 import logging
+import math
 import os
 import queue
 import re
 import sqlite3
 import threading
 import time
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 import pandas as pd
 import requests
@@ -36,7 +38,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from langgraph.checkpoint.sqlite import SqliteSaver
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 import audit_report
 import backtest_lab
@@ -52,6 +54,7 @@ from tl_tools.approved import nse_announcements, stock_section, upstox_data
 from tl_tools.loader import discover_approved_plugins, load_tool_usage_stats
 from tl_tools.core import portfolio as portfolio_mod
 from tl_tools.core.cache import TTLCache
+from tl_tools.core.db import open_db
 from tl_tools.core.journal import ResearchJournal
 from tool_promoter import APPROVED_DIR, STAGING_DIR, list_staged_tools, promote_staged_tool, validate_staged_tool
 
@@ -90,6 +93,16 @@ class StartRunRequest(BaseModel):
     screener_override: str | None = None
     allow_retry: bool = False
     max_page_loads: int = Field(default=18, ge=4, le=25)
+    confirm: bool = False
+
+    @field_validator("screener_override")
+    @classmethod
+    def _valid_screener_override(cls, value: str | None) -> str | None:
+        if value is None or not str(value).strip():
+            return None
+        if value not in config.SCREENERS:
+            raise ValueError(f"Unknown screener_override: {value}")
+        return value
 
 
 class FullAnalysisRequest(BaseModel):
@@ -101,6 +114,7 @@ class FullAnalysisRequest(BaseModel):
     horizon: Literal["auto", "swing_1w", "positional_1m", "long_term"] = "auto"
     allow_retry: bool = False
     max_page_loads: int = Field(default=18, ge=4, le=25)
+    confirm: bool = False
 
 
 class DecisionRequest(BaseModel):
@@ -108,9 +122,14 @@ class DecisionRequest(BaseModel):
     confirm: bool = False
 
 
+class ConfirmRequest(BaseModel):
+    confirm: bool = False
+
+
 class SandboxProbeRequest(BaseModel):
     ticker: str = Field(min_length=1, max_length=24)
     bse_code: str | None = None
+    confirm: bool = False
     mode: Literal[
         "filings",
         "upstox",
@@ -127,11 +146,20 @@ class SandboxProbeRequest(BaseModel):
         "insider_sast",
     ] = "filings"
 
+    @field_validator("ticker")
+    @classmethod
+    def _clean_ticker(cls, value: str) -> str:
+        raw = str(value or "").strip().upper()
+        if not raw or len(raw) > 24 or re.fullmatch(r"[A-Z0-9._-]+", raw) is None:
+            raise ValueError("Ticker must contain only A-Z, 0-9, '.', '_' or '-' (1-24 chars).")
+        return raw
+
 
 class ScoutRunRequest(BaseModel):
     offline: bool = False
     dynamic: bool = True
     stage_top: int = Field(default=0, ge=0, le=2)
+    confirm: bool = False
 
 
 class PromoteRequest(BaseModel):
@@ -142,32 +170,49 @@ class BacktestRunRequest(BaseModel):
     screener_key: str = Field(min_length=1, max_length=64)
     freq: Literal["12M", "6M", "3M", "1M", "1W"] = "12M"
     group: Literal["NSE", "ALL", "NIFTY500", "NIFTY50", "LARGECAP", "MIDCAP", "SMALLCAP", "MICROCAP"] = "MIDCAP"
+    confirm: bool = False
 
 
 class EventRadarRunRequest(BaseModel):
     max_stocks: int = Field(default=25, ge=5, le=60)
+    confirm: bool = False
 
 
 class AuditRunRequest(BaseModel):
     tickers: str = Field(default="", max_length=240)
     max_stocks: int = Field(default=4, ge=1, le=8)
+    confirm: bool = False
 
 
 class BenchActionRequest(BaseModel):
     action: Literal["buy", "sell", "archive", "reactivate", "mark_audited", "note"]
-    price: float | None = None
-    entry_date: str | None = None
+    price: float | None = Field(default=None, gt=0, le=1_000_000_000, allow_inf_nan=False)
+    entry_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
     horizon: Literal["swing_1w", "positional_1m", "long_term"] | None = None
     note: str = Field(default="", max_length=240)
+    confirm: bool = False
+
+    @field_validator("entry_date")
+    @classmethod
+    def _valid_entry_date(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            date.fromisoformat(value)
+        except ValueError as exc:
+            raise ValueError("entry_date must be a valid YYYY-MM-DD date") from exc
+        return value
 
 
 class BenchCheckRequest(BaseModel):
     send_telegram: bool = False
+    confirm: bool = False
 
 
 class SingleResearchRequest(BaseModel):
     horizon: Literal["long_term", "positional_1m", "swing_1w"] = "long_term"
     use_llm: bool = True
+    confirm: bool = False
 
 
 app = FastAPI(title="Trendlyne Research Desk", docs_url=None, redoc_url=None)
@@ -175,24 +220,72 @@ if UI_DIR.is_dir():
     app.mount("/static", StaticFiles(directory=str(UI_DIR)), name="static")
 
 
-_ALLOWED_ORIGIN_HOSTS = {"127.0.0.1", "localhost"}
+_LOOPBACK_NETLOC_RE = re.compile(r"^(?:localhost|127\.0\.0\.1|\[::1\])(?::(\d{1,5}))?$", re.I)
+
+
+def _is_loopback_netloc(netloc: str) -> bool:
+    m = _LOOPBACK_NETLOC_RE.fullmatch((netloc or "").strip())
+    if not m:
+        return False
+    if m.group(1) is not None and not (1 <= int(m.group(1)) <= 65535):
+        return False
+    return True
+
+
+_SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; "
+        "base-uri 'self'; form-action 'self'"
+    ),
+}
+
+
+def _json_response_with_security_headers(status_code: int, content: dict[str, Any]) -> JSONResponse:
+    response = JSONResponse(status_code=status_code, content=content)
+    for key, val in _SECURITY_HEADERS.items():
+        response.headers[key] = val
+    return response
 
 
 @app.middleware("http")
 async def _loopback_origin_guard(request: Request, call_next):
-    """Block cross-site browser POST requests to the loopback API."""
+    """Block non-loopback Host headers (DNS rebinding) and cross-site browser mutations."""
+    host_header = request.headers.get("host", "").strip()
+    if not _is_loopback_netloc(host_header):
+        return _json_response_with_security_headers(403, {"detail": "Non-loopback Host header blocked."})
+
     if request.method in ("POST", "PUT", "PATCH", "DELETE"):
         origin = request.headers.get("origin", "").strip()
         if origin:
-            from urllib.parse import urlparse
+            if any(ch in origin for ch in (",", " ", "\t", "\r", "\n", "@", "#")):
+                return _json_response_with_security_headers(403, {"detail": "Malformed Origin header blocked."})
+            try:
+                parsed = urlparse(origin)
+                origin_ok = (
+                    parsed.scheme in ("http", "https")
+                    and bool(parsed.netloc)
+                    and _is_loopback_netloc(parsed.netloc)
+                )
+            except ValueError:
+                origin_ok = False
+            if not origin_ok:
+                return _json_response_with_security_headers(403, {"detail": "Cross-origin mutation blocked."})
+        fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
+        if fetch_site and fetch_site not in ("same-origin", "none"):
+            return _json_response_with_security_headers(403, {"detail": "Cross-site mutation blocked."})
 
-            parsed = urlparse(origin)
-            host = (parsed.hostname or "").lower()
-            if parsed.scheme not in ("http", "https") or host not in _ALLOWED_ORIGIN_HOSTS:
-                return JSONResponse(status_code=403, content={"detail": "Cross-origin mutation blocked."})
     response = await call_next(request)
-    if request.url.path == "/" or request.url.path.startswith("/static/"):
+    path = request.url.path
+    if path == "/" or path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-store"
+    elif path.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-store")
+    for key, val in _SECURITY_HEADERS.items():
+        response.headers.setdefault(key, val)
     return response
 
 
@@ -224,7 +317,7 @@ def _check_sqlite_health(db_path: Path, table: str) -> dict[str, Any]:
     if not db_path.is_file():
         return {"ok": False, "exists": False, "count": 0, "error": f"{db_path.name} missing"}
     try:
-        with sqlite3.connect(str(db_path), timeout=5.0) as conn:
+        with open_db(db_path, timeout=5.0, row_factory=False) as conn:
             tbl = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
             ).fetchone()
@@ -245,7 +338,7 @@ def _probe_upstox_health() -> dict[str, Any]:
     if not CACHE_DB.is_file():
         return {"configured": True, "status": "set_unverified", "latest_bar_date": "", "cache_age_hours": None}
     try:
-        with sqlite3.connect(str(CACHE_DB), timeout=5.0) as conn:
+        with open_db(CACHE_DB, timeout=5.0, row_factory=False) as conn:
             row = conn.execute(
                 "SELECT created_at, payload_json FROM cache_entries "
                 "WHERE key LIKE 'upstox:daily:%' ORDER BY created_at DESC LIMIT 1"
@@ -295,7 +388,7 @@ def _list_thread_ids() -> list[str]:
     if not config.CHECKPOINTS_DB.is_file():
         return []
     try:
-        with sqlite3.connect(str(config.CHECKPOINTS_DB)) as conn:
+        with open_db(config.CHECKPOINTS_DB, row_factory=False) as conn:
             rows = conn.execute("SELECT DISTINCT thread_id FROM checkpoints").fetchall()
         return sorted((str(r[0]) for r in rows), reverse=True)
     except Exception as exc:
@@ -315,7 +408,7 @@ def _read_cache_key(key: str) -> dict[str, Any] | None:
     if not CACHE_DB.is_file():
         return None
     try:
-        with sqlite3.connect(str(CACHE_DB)) as conn:
+        with open_db(CACHE_DB, row_factory=False) as conn:
             row = conn.execute("SELECT payload_json FROM cache_entries WHERE key = ?", (key,)).fetchone()
         if not row:
             return None
@@ -617,8 +710,7 @@ def _build_story_from_history(thread_id: str, tuples: list[Any], final_state: An
     bench_snapshot: list[dict[str, Any]] = []
     if JOURNAL_DB.is_file():
         try:
-            with sqlite3.connect(str(JOURNAL_DB)) as jconn:
-                jconn.row_factory = sqlite3.Row
+            with open_db(JOURNAL_DB) as jconn:
                 r_sq = jconn.execute(
                     "SELECT * FROM scan_quality WHERE thread_id=? ORDER BY id DESC LIMIT 1",
                     (thread_id,),
@@ -846,7 +938,7 @@ def api_stocks():
     errors: list[str] = []
     if JOURNAL_DB.is_file():
         try:
-            with sqlite3.connect(str(JOURNAL_DB)) as conn:
+            with open_db(JOURNAL_DB, row_factory=False) as conn:
                 for (t,) in conn.execute("SELECT DISTINCT ticker FROM journal_entries").fetchall():
                     if t:
                         tickers.add(str(t).upper())
@@ -854,7 +946,7 @@ def api_stocks():
             errors.append(f"journal.db: {exc}")
     if CACHE_DB.is_file():
         try:
-            with sqlite3.connect(str(CACHE_DB)) as conn:
+            with open_db(CACHE_DB, row_factory=False) as conn:
                 for (k,) in conn.execute("SELECT key FROM cache_entries").fetchall():
                     if k.startswith("stock_section:") or k.startswith("announcements:"):
                         parts = k.split(":")
@@ -928,8 +1020,7 @@ def api_stock_dossier(ticker: str):
     errors: list[str] = []
     if JOURNAL_DB.is_file():
         try:
-            with sqlite3.connect(str(JOURNAL_DB)) as conn:
-                conn.row_factory = sqlite3.Row
+            with open_db(JOURNAL_DB) as conn:
                 journal_rows = [
                     dict(r)
                     for r in conn.execute(
@@ -962,7 +1053,7 @@ def api_stock_dossier(ticker: str):
     candidate_keys = [k for k in (inst_key, f"BSE_EQ|{isin}" if isin else "", f"NSE_EQ|{isin}" if isin else "") if k]
     if CACHE_DB.is_file() and candidate_keys:
         try:
-            with sqlite3.connect(str(CACHE_DB)) as conn:
+            with open_db(CACHE_DB, row_factory=False) as conn:
                 uniq_keys = list(dict.fromkeys(candidate_keys))
                 best_row = None
                 for ck in uniq_keys:
@@ -1063,10 +1154,18 @@ def api_curiosity():
     ]
     plugin_meta = discover_approved_plugins(approved_dir=APPROVED_DIR)
     usage_stats = load_tool_usage_stats(approved_dir=APPROVED_DIR)
+    for p in plugin_meta:
+        if p.get("status") != "ok":
+            perrs = p.get("errors") or []
+            errors.append(
+                f"approved plugin {p['name']} ({p.get('status', 'error')}): "
+                f"{perrs[0] if perrs else 'validation failed'}"
+            )
     approved_plugins = [
         {
             "name": p["name"],
             "status": p.get("status", "ok"),
+            "errors": list(p.get("errors") or []),
             "track": p.get("track", ""),
             "rank_preset": p.get("rank_preset", ""),
             "signature_columns": list(p.get("signature_columns") or ()),
@@ -1106,8 +1205,7 @@ def api_journal(
     scan_quality: list[dict[str, Any]] = []
     if JOURNAL_DB.is_file():
         try:
-            with sqlite3.connect(str(JOURNAL_DB)) as conn:
-                conn.row_factory = sqlite3.Row
+            with open_db(JOURNAL_DB) as conn:
                 available_decisions = [
                     str(r[0])
                     for r in conn.execute(
@@ -1175,8 +1273,7 @@ def api_shortlist():
     if not JOURNAL_DB.is_file():
         return {"buckets": buckets, "total_unique": 0, "counts": {k: 0 for k in buckets}, "errors": ["journal.db not found"]}
     try:
-        with sqlite3.connect(str(JOURNAL_DB)) as conn:
-            conn.row_factory = sqlite3.Row
+        with open_db(JOURNAL_DB) as conn:
             rows = conn.execute(
                 """
                 SELECT j.*
@@ -1221,11 +1318,13 @@ def api_shortlist():
 
 @app.post("/api/runs/start")
 def api_start_run(req: StartRunRequest):
+    if not req.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required (confirm=true).")
     if not _RUN_LOCK.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="Another scan or browser operation is already running.")
 
     _prune_active_streams()
-    thread_id = f"scan_{datetime.now():%Y%m%d_%H%M%S}"
+    thread_id = f"scan_{datetime.now():%Y%m%d_%H%M%S_%f}"
     ev_queue: queue.Queue[dict[str, Any] | None] = queue.Queue()
     _ACTIVE_STREAMS[thread_id] = {"queue": ev_queue, "status": "running", "started_at": time.time()}
 
@@ -1274,7 +1373,7 @@ def api_start_run(req: StartRunRequest):
                 txt = graph.format_markdown_report(final_vals)
                 rep_msg = tools.send_summary_alert(txt, title="Trendlyne Research Digest (Pending Approval)", send_telegram=False)
                 ev_queue.put({"event": "report_saved", "thread_id": thread_id, "message": rep_msg})
-            if not final_vals.get("auth_paused") and final_vals.get("evaluations"):
+            if not final_vals.get("auth_paused"):
                 try:
                     j_decision = "pending_report_only" if req.report_only else "pending"
                     graph.persist_journal_from_state(thread_id, final_vals, j_decision)
@@ -1305,11 +1404,13 @@ def api_run_full_analysis(req: FullAnalysisRequest):
 
     Strictly dry-run & report-only: never mutates real Trendlyne watchlists without explicit HITL y/n approval.
     """
+    if not req.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required (confirm=true).")
     if not _RUN_LOCK.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="Another scan or browser operation is already running.")
 
     _prune_active_streams()
-    thread_id = f"scan_{datetime.now():%Y%m%d_%H%M%S}"
+    thread_id = f"scan_{datetime.now():%Y%m%d_%H%M%S_%f}"
     ev_queue: queue.Queue[dict[str, Any] | None] = queue.Queue()
     _ACTIVE_STREAMS[thread_id] = {"queue": ev_queue, "status": "running", "started_at": time.time()}
 
@@ -1434,21 +1535,20 @@ def api_run_full_analysis(req: FullAnalysisRequest):
                     txt = graph.format_markdown_report(final_vals)
                     rep_msg = tools.send_summary_alert(txt, title="Trendlyne Research Digest (Pending Approval)", send_telegram=False)
                     _emit({"event": "report_saved", "message": rep_msg})
-                if final_vals.get("evaluations"):
-                    for ev_d in (final_vals.get("evaluations") or []):
-                        act = str(ev_d.get("recommended_action") or "").upper()
-                        if act in ("PRIORITY_WATCHLIST", "ADD_TO_WATCHLIST"):
-                            action_counts["buy"] += 1
-                        elif act == "TRACK_WAIT_FOR_ENTRY":
-                            action_counts["radar"] += 1
-                        elif act == "ALERT_ONLY":
-                            action_counts["alert"] += 1
-                        else:
-                            action_counts["skip"] += 1
-                    try:
-                        graph.persist_journal_from_state(thread_id, final_vals, "pending_report_only")
-                    except Exception as exc:
-                        step_errors.append(f"journal_persist: {exc}")
+                for ev_d in (final_vals.get("evaluations") or []):
+                    act = str(ev_d.get("recommended_action") or "").upper()
+                    if act in ("PRIORITY_WATCHLIST", "ADD_TO_WATCHLIST"):
+                        action_counts["buy"] += 1
+                    elif act == "TRACK_WAIT_FOR_ENTRY":
+                        action_counts["radar"] += 1
+                    elif act == "ALERT_ONLY":
+                        action_counts["alert"] += 1
+                    else:
+                        action_counts["skip"] += 1
+                try:
+                    graph.persist_journal_from_state(thread_id, final_vals, "pending_report_only")
+                except Exception as exc:
+                    step_errors.append(f"journal_persist: {exc}")
                 nt = (final_vals.get("market_pulse") or {}).get("nifty_trend") or {}
                 if nt.get("as_of"):
                     try:
@@ -1508,21 +1608,33 @@ async def api_stream_run(thread_id: str):
     slot = _ACTIVE_STREAMS.get(thread_id)
     if not slot:
         raise HTTPException(status_code=404, detail="Active stream not found")
-    ev_q: queue.Queue = slot["queue"]
+    ev_q: queue.Queue = slot.get("queue") or queue.Queue()
 
     async def _gen():
+        last_emit = time.monotonic()
         while True:
             try:
                 item = ev_q.get_nowait()
             except queue.Empty:
+                if slot.get("status") == "finished":
+                    yield "data: {\"event\":\"stream_end\"}\n\n"
+                    break
+                if time.monotonic() - last_emit >= 15.0:
+                    yield ": ping\n\n"
+                    last_emit = time.monotonic()
                 await asyncio.sleep(0.35)
                 continue
             if item is None:
                 yield "data: {\"event\":\"stream_end\"}\n\n"
                 break
             yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
+            last_emit = time.monotonic()
 
-    return StreamingResponse(_gen(), media_type="text/event-stream")
+    return StreamingResponse(
+        _gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.post("/api/runs/{thread_id}/decision")
@@ -1572,7 +1684,9 @@ def api_run_decision(thread_id: str, req: DecisionRequest):
 
 @app.post("/api/sandbox/probe")
 def api_sandbox_probe(req: SandboxProbeRequest):
-    sym = req.ticker.strip().upper()
+    if not req.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required (confirm=true).")
+    sym = req.ticker
     cache = TTLCache()
     if req.mode == "filings":
         return _safe_json(nse_announcements.fetch_stock_announcements(sym, bse_code=req.bse_code, cache=cache))
@@ -1600,6 +1714,8 @@ def api_sandbox_probe(req: SandboxProbeRequest):
 
 @app.post("/api/scout/run")
 def api_scout_run(req: ScoutRunRequest):
+    if not req.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required (confirm=true).")
     res = platform_scout.run_scout(offline=req.offline, dynamic=req.dynamic, stage_top=req.stage_top)
     return _safe_json(res)
 
@@ -1618,7 +1734,9 @@ def api_promote_tool(name: str, req: PromoteRequest):
 
 
 @app.post("/api/journal/review")
-def api_run_journal_review():
+def api_run_journal_review(req: ConfirmRequest | None = None):
+    if not (req or ConfirmRequest()).confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required (confirm=true).")
     j = ResearchJournal(JOURNAL_DB)
     all_entries = j.list_due_reviews(horizon_days=30)
     nifty, status = upstox_data.fetch_daily_candles(upstox_data.NIFTY50_KEY, days=450)
@@ -1695,7 +1813,9 @@ def api_get_backtests():
 
 
 @app.post("/api/backtests/analyze")
-def api_analyze_backtests_local():
+def api_analyze_backtests_local(req: ConfirmRequest | None = None):
+    if not (req or ConfirmRequest()).confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required (confirm=true).")
     local = backtest_lab.analyze_local(save_outputs=True)
     return _safe_json(
         {
@@ -1708,7 +1828,9 @@ def api_analyze_backtests_local():
 
 
 @app.post("/api/backtests/fetch")
-def api_fetch_backtests_live():
+def api_fetch_backtests_live(req: ConfirmRequest | None = None):
+    if not (req or ConfirmRequest()).confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required (confirm=true).")
     if not _RUN_LOCK.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="Browser mutex busy; try again shortly.")
     try:
@@ -1728,6 +1850,8 @@ def api_fetch_backtests_live():
 
 @app.post("/api/backtests/run")
 def api_run_single_backtest(req: BacktestRunRequest):
+    if not req.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required (confirm=true).")
     if req.screener_key not in config.SCREENERS:
         raise HTTPException(status_code=400, detail=f"Unknown screener key: {req.screener_key}")
     if not _RUN_LOCK.acquire(blocking=False):
@@ -1764,6 +1888,8 @@ def api_get_radar_and_audit():
 
 @app.post("/api/radar/run")
 def api_run_event_radar(req: EventRadarRunRequest):
+    if not req.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required (confirm=true).")
     if not _RUN_LOCK.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="Browser mutex busy; try again shortly.")
     try:
@@ -1776,6 +1902,8 @@ def api_run_event_radar(req: EventRadarRunRequest):
 
 @app.post("/api/audit/run")
 def api_run_cross_source_audit(req: AuditRunRequest):
+    if not req.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required (confirm=true).")
     if not _RUN_LOCK.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="Browser mutex busy; try again shortly.")
     try:
@@ -1838,13 +1966,17 @@ def api_get_bench(state: str = Query(default=""), include_archived: bool = Query
 
 
 @app.post("/api/bench/sync")
-def api_bench_sync():
+def api_bench_sync(req: ConfirmRequest | None = None):
+    if not (req or ConfirmRequest()).confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required (confirm=true).")
     bt = bench_tracker.BenchTracker(JOURNAL_DB)
     return _safe_json(bt.sync_from_journal())
 
 
 @app.post("/api/bench/check")
 def api_bench_check(req: BenchCheckRequest):
+    if not req.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required (confirm=true).")
     bt = bench_tracker.BenchTracker(JOURNAL_DB)
     regime = bench_tracker._detect_current_regime()
     res = bt.run_check(regime_stance=regime, send_telegram=req.send_telegram)
@@ -1860,6 +1992,8 @@ def api_bench_events(ticker: str):
 
 @app.post("/api/bench/{ticker}/action")
 def api_bench_action(ticker: str, req: BenchActionRequest):
+    if not req.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required (confirm=true).")
     bt = bench_tracker.BenchTracker(JOURNAL_DB)
     sym = re.sub(r"[^A-Z0-9._-]+", "", ticker.strip().upper())
     try:
@@ -1881,6 +2015,8 @@ def api_bench_action(ticker: str, req: BenchActionRequest):
 @app.post("/api/stocks/{ticker}/research")
 def api_single_stock_research(ticker: str, req: SingleResearchRequest):
     """Manual button-triggered single-stock deep research (never mutates watchlists)."""
+    if not req.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required (confirm=true).")
     sym = re.sub(r"[^A-Z0-9._-]+", "", ticker.strip().upper())
     if not sym:
         raise HTTPException(status_code=400, detail="Valid ticker required.")
@@ -1906,7 +2042,7 @@ def _read_cache_entry_with_meta(key: str) -> tuple[dict[str, Any] | None, dict[s
     if not CACHE_DB.is_file():
         return None, meta
     try:
-        with sqlite3.connect(str(CACHE_DB), timeout=5.0) as conn:
+        with open_db(CACHE_DB, timeout=5.0, row_factory=False) as conn:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(cache_entries)").fetchall()}
             sel = "payload_json, created_at, expires_at" if "expires_at" in cols else "payload_json, created_at, NULL"
             row = conn.execute(f"SELECT {sel} FROM cache_entries WHERE key = ?", (key,)).fetchone()
@@ -1934,24 +2070,27 @@ def _read_cache_entry_with_meta(key: str) -> tuple[dict[str, Any] | None, dict[s
 
 
 class PortfolioSaveRequest(BaseModel):
-    total_capital_inr: float | None = None
-    cash_pct: float | None = None
-    current_drawdown_pct: float | None = None
-    risk_per_trade_pct: float = Field(default=0.75, ge=0.05, le=5.0)
-    max_single_weight_pct: float = Field(default=10.0, ge=1.0, le=50.0)
-    max_sector_weight_pct: float = Field(default=25.0, ge=5.0, le=100.0)
+    total_capital_inr: float | None = Field(default=None, ge=0, le=1_000_000_000_000, allow_inf_nan=False)
+    cash_pct: float | None = Field(default=None, ge=0, le=100, allow_inf_nan=False)
+    current_drawdown_pct: float | None = Field(default=None, ge=0, le=100, allow_inf_nan=False)
+    risk_per_trade_pct: float = Field(default=0.75, ge=0.05, le=5.0, allow_inf_nan=False)
+    max_single_weight_pct: float = Field(default=10.0, ge=1.0, le=50.0, allow_inf_nan=False)
+    max_sector_weight_pct: float = Field(default=25.0, ge=5.0, le=100.0, allow_inf_nan=False)
     max_positions: int = Field(default=15, ge=1, le=100)
-    min_cash_pct: float = Field(default=10.0, ge=0.0, le=95.0)
-    holdings: list[dict[str, Any]] = Field(default_factory=list)
+    min_cash_pct: float = Field(default=10.0, ge=0.0, le=95.0, allow_inf_nan=False)
+    holdings: list[dict[str, Any]] = Field(default_factory=list, max_length=200)
+    confirm: bool = False
 
 
 class UpstoxTokenUpdateRequest(BaseModel):
     token: str = Field(min_length=10, max_length=2000)
     verify: bool = True
+    confirm: bool = False
 
 
 class MarketRefreshRequest(BaseModel):
     include_pulse: bool = False
+    confirm: bool = False
 
 
 @app.get("/api/market")
@@ -2103,6 +2242,8 @@ def api_get_market(ticker: str = Query(default="")):
 @app.post("/api/market/refresh")
 def api_refresh_market(req: MarketRefreshRequest):
     """Refresh public read-only market caches (0 LLM tokens); Trendlyne pulse optional via CDP mutex."""
+    if not req.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required (confirm=true).")
     from tl_tools.approved import external_sentiment, global_macro, market_pulse, upcoming_events
 
     cache = TTLCache(CACHE_DB)
@@ -2166,6 +2307,8 @@ def api_get_portfolio():
 @app.post("/api/portfolio")
 def api_save_portfolio(req: PortfolioSaveRequest):
     """Save user's real local data/portfolio.json atomically (never invents missing values)."""
+    if not req.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required (confirm=true).")
     clean_holdings: list[dict[str, Any]] = []
     for h in req.holdings:
         if not isinstance(h, dict):
@@ -2179,7 +2322,7 @@ def api_save_portfolio(req: PortfolioSaveRequest):
                 return None
             try:
                 f = float(v)
-                return f if f == f else None
+                return f if (math.isfinite(f) and f >= 0.0) else None
             except (TypeError, ValueError):
                 return None
         clean_holdings.append({
@@ -2212,8 +2355,10 @@ def api_save_portfolio(req: PortfolioSaveRequest):
 
 
 @app.post("/api/upstox/check")
-def api_upstox_check():
+def api_upstox_check(req: ConfirmRequest | None = None):
     """Live read-only Upstox V3 token check (never exposes token value)."""
+    if not (req or ConfirmRequest()).confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required (confirm=true).")
     import upstox_auth
 
     return _safe_json(upstox_auth.check_token_status())
@@ -2224,6 +2369,8 @@ def api_upstox_update_token(req: UpstoxTokenUpdateRequest):
     """Save a pasted Upstox token into local .env (never echoes token value back)."""
     import upstox_auth
 
+    if not req.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required (confirm=true).")
     tok = req.token.strip()
     if not tok:
         raise HTTPException(status_code=400, detail="Empty token.")
@@ -2262,8 +2409,10 @@ def api_read_report(name: str):
 
 
 @app.post("/api/tools/{name}/check")
-def api_check_staged_tool(name: str):
+def api_check_staged_tool(name: str, req: ConfirmRequest | None = None):
     """Run full AST + py_compile + pytest validation on a staged tool without promoting."""
+    if not (req or ConfirmRequest()).confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required (confirm=true).")
     safe_name = re.sub(r"[^a-z0-9_]+", "", name.lower())
     if safe_name != name:
         raise HTTPException(status_code=400, detail="Invalid tool name.")
@@ -2329,6 +2478,7 @@ def api_get_atlas():
 class SyncDiffRequest(BaseModel):
     include_live_watchlist: bool = False
     watchlist_name: str | None = None
+    confirm: bool = False
 
 
 @app.post("/api/sync/diff")
@@ -2337,12 +2487,23 @@ def api_sync_diff(req: SyncDiffRequest | None = None):
     from tl_tools.core.sync_diff import run_sync_diff
 
     body = req or SyncDiffRequest()
+    if body.include_live_watchlist and not body.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required for live watchlist probe (confirm=true).")
     wl_name = (body.watchlist_name or "").strip()[:60] or None
-    res = run_sync_diff(
-        include_live_watchlist=bool(body.include_live_watchlist),
-        watchlist_name=wl_name,
-        journal_db=JOURNAL_DB,
-    )
+    lock_acquired = False
+    if body.include_live_watchlist:
+        if not _RUN_LOCK.acquire(blocking=False):
+            raise HTTPException(status_code=409, detail="Browser mutex busy; try again shortly.")
+        lock_acquired = True
+    try:
+        res = run_sync_diff(
+            include_live_watchlist=bool(body.include_live_watchlist),
+            watchlist_name=wl_name,
+            journal_db=JOURNAL_DB,
+        )
+    finally:
+        if lock_acquired:
+            _RUN_LOCK.release()
     res["errors"] = []
     if res.get("watchlist_probe") and res["watchlist_probe"].get("status") not in ("ok",):
         res["errors"].append(f"watchlist_probe: {res['watchlist_probe'].get('status')} — {res['watchlist_probe'].get('note', '')}")
@@ -2355,7 +2516,7 @@ def api_get_attribution():
     from tl_tools.core.attribution import compute_attribution_scorecard
 
     res = compute_attribution_scorecard(journal_db=JOURNAL_DB)
-    res["errors"] = []
+    res["errors"] = list(res.get("errors") or [])
     return _safe_json(res)
 
 
@@ -2600,7 +2761,7 @@ def api_cache_summary():
     total_bytes = 0
     expired_total = 0
     try:
-        with sqlite3.connect(str(CACHE_DB), timeout=5.0) as conn:
+        with open_db(CACHE_DB, timeout=5.0, row_factory=False) as conn:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(cache_entries)").fetchall()}
             has_exp = "expires_at" in cols
             sel = "key, length(payload_json), created_at, expires_at" if has_exp else "key, length(payload_json), created_at, NULL"
@@ -2635,17 +2796,21 @@ def api_cache_clear(req: CacheClearRequest):
     if not CACHE_DB.is_file():
         return {"deleted": 0, "mode": req.mode}
     now = time.time()
-    with sqlite3.connect(str(CACHE_DB), timeout=5.0) as conn:
+    with open_db(CACHE_DB, timeout=5.0, row_factory=False) as conn:
         cols = {r[1] for r in conn.execute("PRAGMA table_info(cache_entries)").fetchall()}
         if req.mode == "expired":
             if "expires_at" not in cols:
                 return {"deleted": 0, "mode": req.mode, "note": "No expires_at column"}
             cur = conn.execute("DELETE FROM cache_entries WHERE expires_at <= ?", (now,))
         elif req.mode == "prefix":
-            safe_pref = re.sub(r"[^a-zA-Z0-9_.-]+", "", req.prefix.strip())
-            if not safe_pref:
-                raise HTTPException(status_code=400, detail="Valid prefix required.")
-            cur = conn.execute("DELETE FROM cache_entries WHERE key = ? OR key LIKE ?", (safe_pref, f"{safe_pref}:%"))
+            safe_pref = req.prefix.strip()
+            if not safe_pref or re.fullmatch(r"[A-Za-z0-9_.-]+", safe_pref) is None:
+                raise HTTPException(status_code=400, detail="Valid prefix required (letters, digits, _ . - only).")
+            prefixed = f"{safe_pref}:"
+            cur = conn.execute(
+                "DELETE FROM cache_entries WHERE key = ? OR substr(key, 1, ?) = ?",
+                (safe_pref, len(prefixed), prefixed),
+            )
         else:
             cur = conn.execute("DELETE FROM cache_entries")
         conn.commit()

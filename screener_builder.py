@@ -562,7 +562,12 @@ def _design_spec_with_llm(
         from langchain_google_genai import ChatGoogleGenerativeAI
 
         allowed_names = sorted(load_param_catalog(max_tier=max_tier).keys())
-        llm = ChatGoogleGenerativeAI(model=config.MODELS["commander"], google_api_key=api_key)
+        llm = ChatGoogleGenerativeAI(
+            model=config.MODELS["commander"],
+            google_api_key=api_key,
+            request_timeout=float(config.LIMITS.get("llm_timeout_sec", 30)),
+            retries=0,
+        )
         chain = llm.with_structured_output(SmartScreenerSpec)
         sys_msg = SystemMessage(
             content=(
@@ -613,6 +618,7 @@ def build_staged_screener_bundle(
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from tl_tools.core.rules import check_red_flags, classify_quality_and_timing, rank_candidates
@@ -625,8 +631,12 @@ TRACK = {json.dumps(spec.track)}
 def _to_num(val: Any) -> float | None:
     if val is None or isinstance(val, bool):
         return None
+    if isinstance(val, (int, float)):
+        f = float(val)
+        return f if math.isfinite(f) else None
     try:
-        return float(str(val).replace(",", "").replace("₹", "").replace("%", "").strip())
+        f = float(str(val).replace(",", "").replace("₹", "").replace("%", "").strip())
+        return f if math.isfinite(f) else None
     except ValueError:
         return None
 
@@ -644,12 +654,12 @@ def _passes_default_filters(row: dict[str, Any]) -> bool:
         cols = col_map.get(key, ())
         val = None
         for c in cols:
-            if c in row and row.get(c) is not None:
+            if c in row and row.get(c) not in (None, ""):
                 val = _to_num(row.get(c))
                 if val is not None:
                     break
         if val is None:
-            continue
+            return False
         if key.startswith("max_") and val > float(cutoff):
             return False
         if key.startswith("min_") and val < float(cutoff):
@@ -704,6 +714,8 @@ def test_{safe_name}_ranks_and_classifies():
             "ROE Annual %": 22.0,
             "Revenue YoY Growth %": 14.0,
             "Net Profit YoY Growth %": 18.0,
+            "PE TTM": 24.0,
+            "Market Capitalization": 2000.0,
             "Day volume multiple of week": 2.1,
             "snapshot": {{"url": "https://trendlyne.com/equity/1/ALPHA/alpha-ltd/"}},
         }},
@@ -715,6 +727,8 @@ def test_{safe_name}_ranks_and_classifies():
             "ROE Annual %": 8.0,
             "Revenue YoY Growth %": -10.0,
             "Net Profit YoY Growth %": -15.0,
+            "PE TTM": 35.0,
+            "Market Capitalization": 800.0,
             "Day volume multiple of week": 0.6,
             "snapshot": {{"url": "https://trendlyne.com/equity/2/BETA/beta-ltd/"}},
         }},

@@ -112,6 +112,7 @@ def test_portfolio_save_and_report_traversal_guard(tmp_path: Path, monkeypatch):
         cash_pct=None,
         current_drawdown_pct=4.0,
         holdings=[{"ticker": "tcs", "sector": "IT", "value_inr": 100000}],
+        confirm=True,
     )
     saved = ui_server.api_save_portfolio(req)
     assert saved["configured"] is True
@@ -126,7 +127,8 @@ def test_portfolio_save_and_report_traversal_guard(tmp_path: Path, monkeypatch):
         assert exc.status_code == 400
 
 
-def test_tools_search_and_catalog_search_work():
+def test_tools_search_and_catalog_search_work(monkeypatch, data_fixture_dir):
+    monkeypatch.setattr(ui_server.config, "DATA_DIR", data_fixture_dir)
     res = ui_server.api_search_tools(q="dividend yield")
     assert isinstance(res["matches"], list)
     cat = ui_server.api_search_catalog(q="ROE")
@@ -298,7 +300,7 @@ def test_api_refresh_market_uses_real_signatures(tmp_path: Path, monkeypatch):
         "fetch_upcoming_event_calendar",
         lambda *, cache=None, force_refresh=False: {"status": "ok"},
     )
-    out = ui_server.api_refresh_market(ui_server.MarketRefreshRequest(include_pulse=False))
+    out = ui_server.api_refresh_market(ui_server.MarketRefreshRequest(include_pulse=False, confirm=True))
     assert out["errors"] == []
     assert out["results"] == {
         "global_macro": "ok",
@@ -312,7 +314,7 @@ def test_pipeline_run_full_handles_offline_cdp_and_releases_lock(monkeypatch):
     import queue
 
     monkeypatch.setattr(ui_server, "_check_cdp_status", lambda: {"online": False, "browser": ""})
-    resp = ui_server.api_run_full_analysis(ui_server.FullAnalysisRequest())
+    resp = ui_server.api_run_full_analysis(ui_server.FullAnalysisRequest(confirm=True))
     tid = resp["thread_id"]
     q = ui_server._ACTIVE_STREAMS[tid]["queue"]
     events = []

@@ -1,21 +1,23 @@
 """Deterministic safety gate & human-approved promoter: tl_tools/staging -> tl_tools/approved.
 
 Checks performed before promotion:
-1. Required bundle files: tool.py, test_tool.py, SPEC.md
-2. AST static security audit (blocks subprocess, eval/exec, .env/chrome_profile, mutations/orders)
-3. py_compile on tool.py & test_tool.py
-4. Offline pytest execution on test_tool.py
-5. Interactive human y/n approval via CLI (never auto-promotes)
+1. Exact bundle allowlist: tool.py, test_tool.py, SPEC.md (optional connector_spec.json); no symlinks/extras
+2. AST static security audit on both tool.py (strict allowlist for Tier A) and test_tool.py (guardrail, not an OS sandbox)
+3. py_compile into a temp dir (no __pycache__ written into staging)
+4. Offline pytest on an isolated temp copy outside repo cwd (--noconftest, cache off, secrets scrubbed, TL_DISABLE_DOTENV=1)
+5. Explicit human y/n approval via CLI or confirm=true UI endpoint (never auto-promotes)
 """
 
 from __future__ import annotations
 
 import argparse
 import ast
+import os
 import py_compile
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -67,6 +69,101 @@ BLOCKED_LITERALS = (
     "/v3/order",
     "place-order",
 )
+TEST_TOOL_ALLOWED_IMPORTS = {
+    "__future__",
+    "importlib",
+    "importlib.util",
+    "pathlib",
+    "typing",
+    "math",
+    "re",
+    "datetime",
+    "statistics",
+    "collections",
+    "functools",
+    "itertools",
+    "pytest",
+    "tl_tools.core",
+}
+_TEST_ALLOWED_CORE_IMPORTS = {"read_only_fetch"}
+_TEST_BLOCKED_NAMES = {
+    "os",
+    "sys",
+    "subprocess",
+    "requests",
+    "config",
+    "tools",
+    "builtins",
+    "io",
+    "shutil",
+    "socket",
+    "glob",
+}
+_ALLOWED_READ_ONLY_FETCH_ATTRS = {
+    "validate_allowed_url",
+    "MAX_ITEMS_CAP",
+    "MAX_CHARS_CAP",
+    "ALLOWED_HOSTS",
+    "MIN_TTL_SEC",
+}
+TEST_TOOL_BLOCKED_CALL_NAMES = {
+    "eval",
+    "exec",
+    "compile",
+    "__import__",
+    "open",
+    "getattr",
+    "setattr",
+    "delattr",
+    "globals",
+    "locals",
+    "vars",
+    "input",
+    "breakpoint",
+}
+TEST_TOOL_BLOCKED_ATTR_CALLS = {
+    "system",
+    "popen",
+    "remove",
+    "unlink",
+    "rmdir",
+    "rename",
+    "replace",
+    "write_text",
+    "write_bytes",
+    "mkdir",
+    "makedirs",
+    "chmod",
+    "touch",
+    "symlink_to",
+    "hardlink_to",
+    "read_text",
+    "read_bytes",
+    "open",
+    "glob",
+    "rglob",
+    "iterdir",
+    "walk",
+    "readlink",
+    "import_module",
+    "load_module",
+    "read_csv",
+    "read_json",
+    "read_html",
+    "read_pickle",
+    "read_table",
+    "read_parquet",
+    "read_fwf",
+    "read_xml",
+}
+ALLOWED_BUNDLE_FILES = frozenset({"tool.py", "test_tool.py", "SPEC.md", "connector_spec.json"})
+_SECRET_ENV_KEYS = {
+    "GROQ_API_KEY",
+    "GOOGLE_API_KEY",
+    "UPSTOX_ACCESS_TOKEN",
+    "TELEGRAM_BOT_TOKEN",
+    "TELEGRAM_CHAT_ID",
+}
 
 
 def ast_audit_file(py_path: Path, *, strict_tier_a: bool = False) -> list[str]:
@@ -112,6 +209,56 @@ def ast_audit_file(py_path: Path, *, strict_tier_a: bool = False) -> list[str]:
                 if tok.lower() in low:
                     violations.append(f"Blocked literal '{tok}' (line {node.lineno})")
 
+    return list(dict.fromkeys(violations))
+
+
+def ast_audit_test_file(py_path: Path) -> list[str]:
+    """Static audit for staged test_tool.py before pytest executes it."""
+    source = py_path.read_text(encoding="utf-8")
+    violations: list[str] = []
+    try:
+        tree = ast.parse(source, filename=str(py_path))
+    except SyntaxError as exc:
+        return [f"SyntaxError: {exc}"]
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".")[0]
+                if top in BLOCKED_IMPORTS or alias.name not in TEST_TOOL_ALLOWED_IMPORTS:
+                    violations.append(f"Blocked test import '{alias.name}' (line {node.lineno})")
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            top = mod.split(".")[0]
+            if top in BLOCKED_IMPORTS or mod not in TEST_TOOL_ALLOWED_IMPORTS:
+                violations.append(f"Blocked test import from '{mod}' (line {node.lineno})")
+            if mod == "tl_tools.core":
+                for alias in node.names:
+                    if alias.name not in _TEST_ALLOWED_CORE_IMPORTS:
+                        violations.append(f"Blocked tl_tools.core import '{alias.name}' (line {node.lineno})")
+            for alias in node.names:
+                if alias.name == "add_to_trendlyne_watchlist":
+                    violations.append(f"Blocked mutation import '{alias.name}' (line {node.lineno})")
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in TEST_TOOL_BLOCKED_CALL_NAMES:
+                violations.append(f"Blocked test call '{node.func.id}()' (line {node.lineno})")
+            elif isinstance(node.func, ast.Attribute) and node.func.attr in TEST_TOOL_BLOCKED_ATTR_CALLS:
+                violations.append(f"Blocked test attribute call '.{node.func.attr}()' (line {node.lineno})")
+        elif isinstance(node, ast.Name) and node.id in _TEST_BLOCKED_NAMES:
+            violations.append(f"Blocked test identifier '{node.id}' (line {node.lineno})")
+        elif isinstance(node, ast.Attribute):
+            if isinstance(node.value, ast.Name) and node.value.id == "read_only_fetch":
+                if node.attr not in _ALLOWED_READ_ONLY_FETCH_ATTRS:
+                    violations.append(f"Blocked read_only_fetch attribute '.{node.attr}' (line {node.lineno})")
+            if node.attr.startswith("__") or node.attr.endswith("__"):
+                violations.append(f"Blocked dunder attribute '.{node.attr}' (line {node.lineno})")
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            low = node.value.lower()
+            if "__pycache__" in low:
+                violations.append(f"Blocked test literal '__pycache__' (line {node.lineno})")
+            for tok in BLOCKED_LITERALS:
+                if tok.lower() in low:
+                    violations.append(f"Blocked test literal '{tok}' (line {node.lineno})")
     return list(dict.fromkeys(violations))
 
 
@@ -164,29 +311,78 @@ def validate_staged_tool(
     if errors:
         return {"tool_name": tool_name, "passed": False, "errors": errors}
 
-    # 1. AST security check on tool.py (strict allowlist for TIER_A pure filters)
+    # 0. Exact bundle inventory: reject symlinks, sibling .py files, conftest.py, caches, extras.
+    for entry in tool_dir.rglob("*"):
+        rel = entry.relative_to(tool_dir)
+        if entry.is_symlink():
+            errors.append(f"Symlink not allowed in staged bundle: {rel}")
+        elif entry.is_file() and len(rel.parts) == 1 and entry.name in ALLOWED_BUNDLE_FILES:
+            continue
+        else:
+            errors.append(f"Unexpected bundle entry: {rel}")
+
+    # 1. AST security check on BOTH tool.py and test_tool.py before any execution.
     risk_tier = classify_risk_tier(tool_dir)
     is_tier_a = risk_tier == "TIER_A_PURE_FILTER"
     errors.extend(f"[AST] {v}" for v in ast_audit_file(tool_dir / "tool.py", strict_tier_a=is_tier_a))
+    errors.extend(f"[AST test_tool.py] {v}" for v in ast_audit_test_file(tool_dir / "test_tool.py"))
 
-    # 2. Syntax compile check
-    for fname in ("tool.py", "test_tool.py"):
-        try:
-            py_compile.compile(str(tool_dir / fname), doraise=True)
-        except py_compile.PyCompileError as exc:
-            errors.append(f"[COMPILE] {fname}: {exc}")
+    # 2. Syntax compile check into a temp dir (never write __pycache__ into staging)
+    if not errors:
+        with tempfile.TemporaryDirectory() as td:
+            for fname in ("tool.py", "test_tool.py"):
+                try:
+                    py_compile.compile(
+                        str(tool_dir / fname),
+                        cfile=str(Path(td) / f"{fname}c"),
+                        doraise=True,
+                    )
+                except py_compile.PyCompileError as exc:
+                    errors.append(f"[COMPILE] {fname}: {exc}")
 
-    # 3. Run offline pytest on test_tool.py
+    # 3. Run offline pytest on an isolated temp copy (only allowlisted files, no repo cwd,
+    #    secret env scrubbed, no conftest, no cache).
     if run_pytest and not errors:
-        proc = subprocess.run(
-            [sys.executable, "-m", "pytest", "-q", str(tool_dir / "test_tool.py")],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        if proc.returncode != 0:
-            tail = (proc.stdout + "\n" + proc.stderr).strip()[-400:]
-            errors.append(f"[PYTEST] Failed (exit {proc.returncode}): {tail}")
+        scrub_prefixes = ("PYTEST_", "COV_CORE_", "COVERAGE_")
+        safe_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in _SECRET_ENV_KEYS and not k.startswith(scrub_prefixes)
+        }
+        safe_env["PYTHONDONTWRITEBYTECODE"] = "1"
+        # Staged tests are not a security sandbox; prevent repo .env from being re-loaded in-process.
+        safe_env["TL_DISABLE_DOTENV"] = "1"
+        repo_root = str(Path(__file__).resolve().parent)
+        prev_py = safe_env.get("PYTHONPATH", "")
+        safe_env["PYTHONPATH"] = repo_root + (os.pathsep + prev_py if prev_py else "")
+        with tempfile.TemporaryDirectory() as run_dir:
+            run_root = Path(run_dir)
+            for fname in ("tool.py", "test_tool.py", "SPEC.md", "connector_spec.json"):
+                src = tool_dir / fname
+                if src.is_file():
+                    shutil.copy2(src, run_root / fname)
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "pytest",
+                    "-q",
+                    "--noconftest",
+                    "-p",
+                    "no:cacheprovider",
+                    "-o",
+                    "addopts=",
+                    str(run_root / "test_tool.py"),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                env=safe_env,
+                cwd=str(run_root),
+            )
+            if proc.returncode != 0:
+                tail = (proc.stdout + "\n" + proc.stderr).strip()[-400:]
+                errors.append(f"[PYTEST] Failed (exit {proc.returncode}): {tail}")
 
     spec_text = (tool_dir / "SPEC.md").read_text(encoding="utf-8", errors="ignore")
     menu_line = next((ln.strip() for ln in spec_text.splitlines() if ln.strip().startswith("Menu:")), "")
@@ -224,7 +420,12 @@ def promote_staged_tool(
         return {"promoted": False, "reason": "dry_run", "destination": str(dest), "check": check}
 
     a_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(s_dir / tool_name, dest)
+    dest.mkdir(parents=False, exist_ok=False)
+    src_root = s_dir / tool_name
+    for fname in ("tool.py", "test_tool.py", "SPEC.md", "connector_spec.json"):
+        src_file = src_root / fname
+        if src_file.is_file() and not src_file.is_symlink():
+            shutil.copy2(src_file, dest / fname)
     return {"promoted": True, "destination": str(dest), "check": check}
 
 

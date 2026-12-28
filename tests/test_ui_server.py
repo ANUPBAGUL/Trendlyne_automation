@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 
 import ui_server
 
-client = TestClient(ui_server.app)
+client = TestClient(ui_server.app, base_url="http://127.0.0.1:8765")
 
 
 def test_index_and_static_assets_serve_cleanly():

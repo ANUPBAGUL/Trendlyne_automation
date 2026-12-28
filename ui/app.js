@@ -748,7 +748,7 @@ async function renderDossierView(ticker) {
       try {
         const res = await api(`/api/stocks/${encodeURIComponent(sym)}/research`, {
           method: "POST",
-          body: JSON.stringify({ horizon: dHzSel.value, use_llm: true }),
+          body: JSON.stringify({ horizon: dHzSel.value, use_llm: true, confirm: true }),
         });
         toast(`${sym}: ${res.evaluation?.conviction_score ?? "?"}/10 (${res.evaluation?.recommended_action || "done"})`, "ok");
         openDrawer(`${sym} — Deep Research (${res.horizon})`, res.markdown || res);
@@ -981,7 +981,7 @@ async function renderBenchView() {
     text: "Sync From Journal",
     onclick: async () => {
       try {
-        const res = await api("/api/bench/sync", { method: "POST" });
+        const res = await api("/api/bench/sync", { method: "POST", body: JSON.stringify({ confirm: true }) });
         toast(`Enrolled ${res.enrolled?.length || 0}, refreshed ${res.refreshed?.length || 0}`, "ok");
         renderBenchView();
       } catch (e) { toast(`Sync failed: ${e.message}`, "err"); }
@@ -994,7 +994,7 @@ async function renderBenchView() {
       checkBtn.disabled = true;
       checkBtn.textContent = "Checking Upstox...";
       try {
-        const res = await api("/api/bench/check", { method: "POST", body: JSON.stringify({ send_telegram: false }) });
+        const res = await api("/api/bench/check", { method: "POST", body: JSON.stringify({ send_telegram: false, confirm: true }) });
         toast(`Checked ${res.checked || 0} | ${res.transitions?.length || 0} transition(s) | status=${res.status}`, res.status === "ok" ? "ok" : "warn");
         renderBenchView();
       } catch (e) { toast(`Check failed: ${e.message}`, "err"); }
@@ -1048,7 +1048,7 @@ async function renderBenchView() {
             const px = Number(raw);
             if (!Number.isFinite(px) || px <= 0) return toast("Invalid price", "err");
             try {
-              await api(`/api/bench/${encodeURIComponent(p.ticker)}/action`, { method: "POST", body: JSON.stringify({ action: "buy", price: px }) });
+              await api(`/api/bench/${encodeURIComponent(p.ticker)}/action`, { method: "POST", body: JSON.stringify({ action: "buy", price: px, confirm: true }) });
               toast(`Marked ${p.ticker} HOLDING @ ₹${px}`, "ok");
               renderBenchView();
             } catch (e) { toast(e.message, "err"); }
@@ -1063,7 +1063,7 @@ async function renderBenchView() {
           onclick: async () => {
             if (!window.confirm(`Archive ${p.ticker}?`)) return;
             try {
-              await api(`/api/bench/${encodeURIComponent(p.ticker)}/action`, { method: "POST", body: JSON.stringify({ action: "archive" }) });
+              await api(`/api/bench/${encodeURIComponent(p.ticker)}/action`, { method: "POST", body: JSON.stringify({ action: "archive", confirm: true }) });
               toast(`Archived ${p.ticker}`, "ok");
               renderBenchView();
             } catch (e) { toast(e.message, "err"); }
@@ -1075,7 +1075,7 @@ async function renderBenchView() {
           text: "Re-activate",
           onclick: async () => {
             try {
-              await api(`/api/bench/${encodeURIComponent(p.ticker)}/action`, { method: "POST", body: JSON.stringify({ action: "reactivate" }) });
+              await api(`/api/bench/${encodeURIComponent(p.ticker)}/action`, { method: "POST", body: JSON.stringify({ action: "reactivate", confirm: true }) });
               toast(`Re-activated ${p.ticker}`, "ok");
               renderBenchView();
             } catch (e) { toast(e.message, "err"); }
@@ -1092,7 +1092,7 @@ async function renderBenchView() {
             const px = Number(raw);
             if (!Number.isFinite(px) || px <= 0) return toast("Invalid exit price", "err");
             try {
-              await api(`/api/bench/${encodeURIComponent(p.ticker)}/action`, { method: "POST", body: JSON.stringify({ action: "sell", price: px }) });
+              await api(`/api/bench/${encodeURIComponent(p.ticker)}/action`, { method: "POST", body: JSON.stringify({ action: "sell", price: px, confirm: true }) });
               toast(`Marked ${p.ticker} SOLD @ ₹${px}`, "ok");
               renderBenchView();
             } catch (e) { toast(e.message, "err"); }
@@ -1105,7 +1105,7 @@ async function renderBenchView() {
       text: "Audited",
       onclick: async () => {
         try {
-          await api(`/api/bench/${encodeURIComponent(p.ticker)}/action`, { method: "POST", body: JSON.stringify({ action: "mark_audited" }) });
+          await api(`/api/bench/${encodeURIComponent(p.ticker)}/action`, { method: "POST", body: JSON.stringify({ action: "mark_audited", confirm: true }) });
           toast(`Refreshed audit date for ${p.ticker}`, "ok");
           renderBenchView();
         } catch (e) { toast(e.message, "err"); }
@@ -1119,7 +1119,7 @@ async function renderBenchView() {
         const txt = window.prompt(`Note for ${p.ticker}:`, String(p.user_note || ""));
         if (txt === null) return;
         try {
-          await api(`/api/bench/${encodeURIComponent(p.ticker)}/action`, { method: "POST", body: JSON.stringify({ action: "note", note: txt.slice(0, 240) }) });
+          await api(`/api/bench/${encodeURIComponent(p.ticker)}/action`, { method: "POST", body: JSON.stringify({ action: "note", note: txt.slice(0, 240), confirm: true }) });
           toast(`Saved note for ${p.ticker}`, "ok");
           renderBenchView();
         } catch (e) { toast(e.message, "err"); }
@@ -1129,7 +1129,7 @@ async function renderBenchView() {
       style: "padding:2px 4px;font-size:11px;",
       onchange: async (e) => {
         try {
-          await api(`/api/bench/${encodeURIComponent(p.ticker)}/action`, { method: "POST", body: JSON.stringify({ action: "note", horizon: e.target.value, note: p.user_note || "" }) });
+          await api(`/api/bench/${encodeURIComponent(p.ticker)}/action`, { method: "POST", body: JSON.stringify({ action: "note", horizon: e.target.value, note: p.user_note || "", confirm: true }) });
           toast(`${p.ticker} horizon -> ${e.target.value}`, "ok");
         } catch (err) { toast(err.message, "err"); }
       },
@@ -1155,7 +1155,7 @@ async function renderBenchView() {
         try {
           const res = await api(`/api/stocks/${encodeURIComponent(p.ticker)}/research`, {
             method: "POST",
-            body: JSON.stringify({ horizon: p.horizon || "long_term", use_llm: true }),
+            body: JSON.stringify({ horizon: p.horizon || "long_term", use_llm: true, confirm: true }),
           });
           toast(`${p.ticker}: ${res.evaluation?.conviction_score ?? "?"}/10 (${res.evaluation?.recommended_action || "done"})`, "ok");
           openDrawer(`${p.ticker} — Deep Research`, res.markdown || res);
@@ -1235,7 +1235,7 @@ async function renderRadarView() {
       runRadarBtn.disabled = true;
       runRadarBtn.textContent = "Running Radar...";
       try {
-        const res = await api("/api/radar/run", { method: "POST", body: JSON.stringify({ max_stocks: 25 }) });
+        const res = await api("/api/radar/run", { method: "POST", body: JSON.stringify({ max_stocks: 25, confirm: true }) });
         toast(`Event Radar saved: ${res.file || "done"}`, "ok");
         renderRadarView();
       } catch (e) {
@@ -1261,7 +1261,7 @@ async function renderRadarView() {
       try {
         const res = await api("/api/audit/run", {
           method: "POST",
-          body: JSON.stringify({ tickers: tickerInp.value.trim(), max_stocks: 4 }),
+          body: JSON.stringify({ tickers: tickerInp.value.trim(), max_stocks: 4, confirm: true }),
         });
         toast(`Audit complete (${(res.audits || []).length} stock(s))`, "ok");
         renderRadarView();
@@ -1351,7 +1351,7 @@ async function renderBacktestsView() {
     text: "Refresh Local CSVs",
     onclick: async () => {
       try {
-        const res = await api("/api/backtests/analyze", { method: "POST" });
+        const res = await api("/api/backtests/analyze", { method: "POST", body: JSON.stringify({ confirm: true }) });
         toast(`Re-analyzed ${(res.results || []).length} CSV(s)`, "ok");
         renderBacktestsView();
       } catch (e) { toast(`Analyze failed: ${e.message}`, "err"); }
@@ -1364,7 +1364,7 @@ async function renderBacktestsView() {
       syncBtn.disabled = true;
       syncBtn.textContent = "Syncing...";
       try {
-        const res = await api("/api/backtests/fetch", { method: "POST" });
+        const res = await api("/api/backtests/fetch", { method: "POST", body: JSON.stringify({ confirm: true }) });
         toast(`Synced; downloaded ${(res.downloaded || []).length} new CSV(s)`, "ok");
         renderBacktestsView();
       } catch (e) { toast(`Sync failed: ${e.message}`, "err"); }
@@ -1387,7 +1387,7 @@ async function renderBacktestsView() {
       try {
         const res = await api("/api/backtests/run", {
           method: "POST",
-          body: JSON.stringify({ screener_key: scrSel.value, freq: freqSel.value, group: grpSel.value }),
+          body: JSON.stringify({ screener_key: scrSel.value, freq: freqSel.value, group: grpSel.value, confirm: true }),
         });
         toast(`${res.status}: ${res.trendlyne_status || res.reason || res.screener}`, res.status === "queued" ? "ok" : "warn");
       } catch (e) { toast(`Queue failed: ${e.message}`, "err"); }
@@ -1586,7 +1586,7 @@ async function renderLabView() {
       try {
         const res = await api(`/api/stocks/${encodeURIComponent(sym)}/research`, {
           method: "POST",
-          body: JSON.stringify({ horizon: srHz.value, use_llm: srLlm.checked }),
+          body: JSON.stringify({ horizon: srHz.value, use_llm: srLlm.checked, confirm: true }),
         });
         toast(`${sym}: ${res.evaluation?.conviction_score ?? "?"}/10 (${res.evaluation?.recommended_action || "done"})`, "ok");
         openDrawer(`${sym} — Deep Research (${res.horizon})`, res.markdown || res);
@@ -1622,6 +1622,7 @@ async function renderLabView() {
           allow_retry: retryChk.checked,
           screener_override: scrSel.value || null,
           max_page_loads: Number(budgetInp.value || 18),
+          confirm: true,
         }),
       });
       toast(`Started ${res.thread_id}`, "ok");
@@ -1677,7 +1678,7 @@ async function renderLabView() {
       try {
         const res = await api("/api/sandbox/probe", {
           method: "POST",
-          body: JSON.stringify({ ticker: pTicker.value.trim().toUpperCase(), mode: pMode.value }),
+          body: JSON.stringify({ ticker: pTicker.value.trim().toUpperCase(), mode: pMode.value, confirm: true }),
         });
         pOut.textContent = JSON.stringify(res, null, 2);
       } catch (err) {
@@ -1725,7 +1726,7 @@ async function renderCuriosityView() {
     text: "Run Scout (0 Tokens)",
     onclick: async () => {
       try {
-        await api("/api/scout/run", { method: "POST", body: JSON.stringify({ offline: true, dynamic: false, stage_top: 0 }) });
+        await api("/api/scout/run", { method: "POST", body: JSON.stringify({ offline: true, dynamic: false, stage_top: 0, confirm: true }) });
         toast("Offline Scout memo refreshed.", "ok");
         renderCuriosityView();
       } catch (err) { toast(err.message, "err"); }
@@ -1737,7 +1738,7 @@ async function renderCuriosityView() {
     onclick: async () => {
       toast("Running Dynamic Scout...", "info");
       try {
-        await api("/api/scout/run", { method: "POST", body: JSON.stringify({ offline: false, dynamic: true, stage_top: 1 }) });
+        await api("/api/scout/run", { method: "POST", body: JSON.stringify({ offline: false, dynamic: true, stage_top: 1, confirm: true }) });
         toast("Dynamic Scout complete — check staged tools.", "ok");
         renderCuriosityView();
       } catch (err) { toast(err.message, "err"); }
@@ -1795,7 +1796,7 @@ async function renderCuriosityView() {
       onclick: async () => {
         wlBtn.disabled = true; wlBtn.textContent = "Checking...";
         try {
-          const r = await api("/api/sync/diff", { method: "POST", body: JSON.stringify({ include_live_watchlist: true }) });
+          const r = await api("/api/sync/diff", { method: "POST", body: JSON.stringify({ include_live_watchlist: true, confirm: true }) });
           clear(wlOut);
           const pr = r.watchlist_probe || {};
           const wd = r.watchlist_diff;
@@ -1992,7 +1993,7 @@ async function renderCuriosityView() {
           text: "Verify (AST+pytest)",
           onclick: async () => {
             try {
-              const res = await api(`/api/tools/${encodeURIComponent(st.name)}/check`, { method: "POST" });
+              const res = await api(`/api/tools/${encodeURIComponent(st.name)}/check`, { method: "POST", body: JSON.stringify({ confirm: true }) });
               toast(`${st.name}: ${res.passed ? "PASSED" : "FAILED"} (${res.risk_tier || "?"})`, res.passed ? "ok" : "err");
               openDrawer(`${st.name} — Full Verification`, res);
             } catch (err) { toast(err.message, "err"); }
@@ -2112,7 +2113,7 @@ async function renderMarketView() {
       pubBtn.disabled = true;
       pubBtn.textContent = "Refreshing...";
       try {
-        const res = await api("/api/market/refresh", { method: "POST", body: JSON.stringify({ include_pulse: false }) });
+        const res = await api("/api/market/refresh", { method: "POST", body: JSON.stringify({ include_pulse: false, confirm: true }) });
         toast((res.errors || []).length ? `Partial: ${res.errors.join("; ")}` : "Macro, sentiment & NSE events refreshed", (res.errors || []).length ? "warn" : "ok");
         renderMarketView();
       } catch (e) { toast(e.message, "err"); }
@@ -2126,7 +2127,7 @@ async function renderMarketView() {
       cdpBtn.disabled = true;
       cdpBtn.textContent = "Refreshing...";
       try {
-        const res = await api("/api/market/refresh", { method: "POST", body: JSON.stringify({ include_pulse: true }) });
+        const res = await api("/api/market/refresh", { method: "POST", body: JSON.stringify({ include_pulse: true, confirm: true }) });
         toast((res.errors || []).length ? `Partial: ${res.errors.join("; ")}` : "All market caches refreshed", (res.errors || []).length ? "warn" : "ok");
         renderMarketView();
       } catch (e) { toast(e.message, "err"); }
@@ -2448,6 +2449,7 @@ async function renderPortfolioView() {
                   max_positions: Number(maxPosInp.value || 15),
                   min_cash_pct: Number(minCashInp.value || 10),
                   holdings: holdingsDraft,
+                  confirm: true,
                 }),
               });
               toast(`Saved portfolio.json (${saved.held_count} holding(s))`, "ok");
@@ -2483,7 +2485,7 @@ async function renderPortfolioView() {
         onclick: async () => {
           tokStatus.textContent = "Checking Upstox V3...";
           try {
-            const res = await api("/api/upstox/check", { method: "POST" });
+            const res = await api("/api/upstox/check", { method: "POST", body: JSON.stringify({ confirm: true }) });
             tokStatus.textContent = res.message || res.status;
             toast(res.ok ? "Upstox token valid" : "Upstox token invalid/expired", res.ok ? "ok" : "err");
           } catch (e) { tokStatus.textContent = `Error: ${e.message}`; }
@@ -2496,7 +2498,7 @@ async function renderPortfolioView() {
         onclick: async () => {
           if (!tokInp.value.trim()) return toast("Paste a token first", "warn");
           try {
-            const res = await api("/api/upstox/token", { method: "POST", body: JSON.stringify({ token: tokInp.value.trim(), verify: true }) });
+            const res = await api("/api/upstox/token", { method: "POST", body: JSON.stringify({ token: tokInp.value.trim(), verify: true, confirm: true }) });
             tokInp.value = "";
             tokStatus.textContent = res.message || "Saved.";
             toast("Upstox token verified & saved to .env", "ok");
@@ -2634,7 +2636,7 @@ async function renderJournalView() {
     text: "Run Multi-Horizon Review (0 Tokens)",
     onclick: async () => {
       try {
-        const res = await api("/api/journal/review", { method: "POST" });
+        const res = await api("/api/journal/review", { method: "POST", body: JSON.stringify({ confirm: true }) });
         toast(`Journal reviewed (${res.summary.scored_rows} scored rows)`, "ok");
         renderJournalView();
       } catch (err) { toast(err.message, "err"); }
@@ -2707,12 +2709,12 @@ async function renderJournalView() {
     host.appendChild(el("h3", { style: "margin:18px 0 8px;font-size:14px;", text: `Scan Quality Scorecard (${sqRows.length} Recent)` }));
     const stb = el("tbody");
     for (const q of sqRows) {
-      const hasIssue = Number(q.ltp_populated_pct) < 100 || Number(q.verifier_flags_count || 0) > 0 || Number(q.discipline_warnings_count || 0) > 0 || Boolean(q.llm_fallback_used);
+      const hasIssue = Number(q.ltp_populated_pct) < 100 || Number(q.verifier_flags_count || 0) > 0 || Number(q.discipline_warnings_count || 0) > 0 || Number(q.llm_timeouts || 0) > 0 || Boolean(q.llm_fallback_used);
       stb.appendChild(el("tr", { class: hasIssue ? "row-warn" : "" }, [
         el("td", { class: "mono", text: String(q.run_date || "").slice(0, 16).replace("T", " ") }),
         el("td", { class: "mono", text: q.screener || "" }),
         el("td", { class: "mono", style: "font-size:11.5px;", text: q.sub_regime ? `${q.regime || "?"} / ${q.sub_regime}` : (q.regime || "UNKNOWN") }),
-        el("td", { class: "mono", style: "font-size:11px;", text: (q.playbook_preferred_screener || q.commander_selected_screener) ? `${q.playbook_preferred_screener || "—"} vs ${q.commander_selected_screener || "—"}` : "—" }),
+        el("td", { class: "mono", style: "font-size:11px;", text: (q.playbook_preferred_screener || q.commander_selected_screener) ? `${q.playbook_preferred_screener || "-"} vs ${q.commander_selected_screener || "-"}` : "-" }),
         el("td", { class: "mono", text: `${q.ltp_populated_pct ?? "?"}%` }),
         el("td", { class: "mono", text: `${q.sector_populated_pct ?? "?"}%` }),
         el("td", { class: "mono", text: `${q.trigger_rule_pct ?? "?"}%` }),
@@ -2720,11 +2722,13 @@ async function renderJournalView() {
         el("td", { class: "mono", text: String(q.critic_downgrades_count ?? 0) }),
         el("td", { class: "mono", text: String(q.discipline_warnings_count ?? 0) }),
         el("td", { class: "mono", text: `${q.pages_used ?? "?"}/${q.max_pages ?? "?"}` }),
+        el("td", { class: "mono", text: `${q.llm_calls ?? 0}/${q.llm_attempts ?? 0}${Number(q.llm_timeouts || 0) ? ` (${q.llm_timeouts} TO)` : ""}` }),
+        el("td", { class: "mono", text: q.llm_tokens_total == null ? "n/a" : String(q.llm_tokens_total) }),
         el("td", {}, el("span", { class: `badge ${q.llm_fallback_used ? "rose" : "green"}`, text: q.llm_fallback_used ? "FALLBACK" : "OK" })),
       ]));
     }
     host.appendChild(el("div", { class: "table-wrap" }, el("table", {}, [
-      el("thead", {}, el("tr", {}, ["Date", "Screener", "Regime", "Ablation (PB vs Cmd)", "LTP%", "Sector%", "Trig%", "Flags", "Crit Down", "Disc Warn", "Pages", "LLM"].map((h) => el("th", { text: h })))),
+      el("thead", {}, el("tr", {}, ["Date", "Screener", "Regime", "Ablation (PB vs Cmd)", "LTP%", "Sector%", "Trig%", "Flags", "Crit Down", "Disc Warn", "Pages", "LLM Calls/Att", "Tokens", "LLM"].map((h) => el("th", { text: h })))),
       stb,
     ])));
   }
@@ -2974,7 +2978,7 @@ async function startFullAnalysis() {
   try {
     const res = await api("/api/pipeline/run-full", {
       method: "POST",
-      body: JSON.stringify({}),
+      body: JSON.stringify({ confirm: true }),
     });
     finishedThread = res.thread_id;
     state.activeThreadId = res.thread_id;

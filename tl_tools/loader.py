@@ -21,12 +21,12 @@ _USAGE_TTL_SEC = 90 * 24 * 3600  # 90 days
 _USAGE_PREFIX = "meta:tool_usage:"
 
 
-def _safe_ast_check(tool_py: Path) -> list[str]:
+def _safe_ast_check(tool_py: Path, *, strict_tier_a: bool = False) -> list[str]:
     """Re-verify static AST security rules before loading an approved plugin."""
     try:
         import tool_promoter
 
-        return tool_promoter.ast_audit_file(tool_py)
+        return tool_promoter.ast_audit_file(tool_py, strict_tier_a=strict_tier_a)
     except Exception as exc:
         return [f"AST audit failed: {type(exc).__name__}: {exc}"]
 
@@ -76,7 +76,8 @@ def discover_approved_plugins(approved_dir: Path | None = None) -> list[dict[str
         tool_py = child / "tool.py"
         if not tool_py.is_file():
             continue
-        violations = _safe_ast_check(tool_py)
+        risk_tier = _safe_risk_tier(child)
+        violations = _safe_ast_check(tool_py, strict_tier_a=(risk_tier == "TIER_A_PURE_FILTER"))
         if violations:
             plugins.append(
                 {
@@ -123,13 +124,14 @@ def discover_approved_plugins(approved_dir: Path | None = None) -> list[dict[str
                 "name": child.name,
                 "path": str(tool_py),
                 "status": "ok",
-                "risk_tier": _safe_risk_tier(child),
+                "risk_tier": risk_tier,
                 "track": track,
                 "rank_preset": preset,
                 "default_filters": dict(default_filters) if isinstance(default_filters, dict) else {},
                 "signature_columns": signature_columns,
                 "menu_line": menu_line,
                 "kind": "screener_plugin" if hasattr(mod, "RANK_PRESET") else "custom_plugin",
+                "errors": [],
             }
         )
     return plugins
@@ -175,20 +177,32 @@ def run_approved_plugin(
 ) -> dict[str, Any]:
     """Safely execute a single approved plugin on candidate rows (0 LLM tokens)."""
     base = approved_dir or APPROVED_DIR
-    tool_py = base / name / "tool.py"
+    plugin_dir = base / name
+    tool_py = plugin_dir / "tool.py"
     if not tool_py.is_file():
-        return {"tool": name, "status": "not_found", "top": []}
-    violations = _safe_ast_check(tool_py)
+        return {"tool": name, "status": "not_found", "errors": [f"Plugin not found: {tool_py}"], "top": []}
+    risk_tier = _safe_risk_tier(plugin_dir)
+    violations = _safe_ast_check(tool_py, strict_tier_a=(risk_tier == "TIER_A_PURE_FILTER"))
     if violations:
         return {"tool": name, "status": "blocked_ast", "errors": violations, "top": []}
     try:
         mod = _load_module(name, tool_py)
         run_fn = getattr(mod, "run", None)
         if not callable(run_fn):
-            return {"tool": name, "status": "missing_run", "top": []}
+            return {
+                "tool": name,
+                "status": "missing_run",
+                "errors": ["Plugin must expose callable run(rows, top_n=5)"],
+                "top": [],
+            }
         res = run_fn(rows, top_n=top_n)
         if not isinstance(res, dict):
-            return {"tool": name, "status": "bad_return", "top": []}
+            return {
+                "tool": name,
+                "status": "bad_return",
+                "errors": [f"Plugin returned {type(res).__name__}, expected dict"],
+                "top": [],
+            }
         top_items = list(res.get("top") or [])
         _record_usage(cache, name, len(top_items))
         return {
@@ -218,12 +232,21 @@ def run_matching_approved_plugins(
     By default only executes `TIER_A_PURE_FILTER` plugins so live browser/network connectors
     never open Chrome tabs silently off-budget inside `screener_node`.
     """
+    all_meta = discover_approved_plugins(approved_dir=approved_dir)
+    catalog = [p for p in all_meta if p["status"] == "ok"]
+    discovery_errors = [
+        {
+            "tool": p["name"],
+            "status": p.get("status", "error"),
+            "errors": list(p.get("errors") or []),
+        }
+        for p in all_meta
+        if p.get("status") != "ok"
+    ]
     if not rows:
-        return {"used": [], "consensus_by_ticker": {}}
-
-    catalog = [p for p in discover_approved_plugins(approved_dir=approved_dir) if p["status"] == "ok"]
+        return {"used": [], "consensus_by_ticker": {}, "discovery_errors": discovery_errors}
     if not catalog:
-        return {"used": [], "consensus_by_ticker": {}}
+        return {"used": [], "consensus_by_ticker": {}, "discovery_errors": discovery_errors}
 
     by_name = {p["name"]: p for p in catalog}
     selected: list[dict[str, Any]] = []
@@ -275,7 +298,14 @@ def run_matching_approved_plugins(
             cache=cache,
         )
         if res.get("status") != "ok":
-            used.append({"tool": meta["name"], "status": res.get("status", "error"), "top_tickers": []})
+            used.append(
+                {
+                    "tool": meta["name"],
+                    "status": res.get("status", "error"),
+                    "errors": list(res.get("errors") or []),
+                    "top_tickers": [],
+                }
+            )
             continue
         top_tickers = [str(it.get("ticker", "")).strip().upper() for it in (res.get("top") or []) if str(it.get("ticker", "")).strip()]
         for tk in top_tickers:
@@ -297,4 +327,5 @@ def run_matching_approved_plugins(
         "used": used,
         "consensus_by_ticker": {} if degenerate else consensus,
         "degenerate_identical": degenerate,
+        "discovery_errors": discovery_errors,
     }

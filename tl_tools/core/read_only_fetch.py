@@ -29,6 +29,8 @@ ALLOWED_HOSTS: frozenset[str] = frozenset(
         "assets.upstox.com",
         "api.bseindia.com",
         "www.nseindia.com",
+        "www.nseindia.in",
+        "nseindia.in",
     }
 )
 MIN_TTL_SEC = 30 * 60  # 30 minutes minimum cache TTL
@@ -180,17 +182,28 @@ def parse_cards_extract(
     return _cap_items(out, max_chars)
 
 
+def _validate_browser_final_url(page: Any, safe_url: str | None = None) -> str:
+    """Validate the browser's current URL is still HTTPS on the allowlist (fail closed if empty)."""
+    final_url = str(getattr(page, "url", "") or "")
+    if not final_url.strip():
+        raise ValueError("Browser URL is empty/unavailable after navigation")
+    validate_allowed_url(final_url)
+    return final_url
+
+
 def profile_page_structure(url: str) -> dict[str, Any]:
     """Deterministically inspect a live allowlisted page (0 LLM tokens, read-only, zero bypass)."""
     safe_url = validate_allowed_url(url)
     with tools.open_trendlyne_page() as page:
         page.goto(safe_url, wait_until="commit", timeout=30000)
+        final_url = _validate_browser_final_url(page, safe_url)
         try:
             page.wait_for_selector("table, article.cardOuter, .cardOuter", timeout=8000)
         except Exception:
             pass
         tools._polite_pause(1.8, 2.5)
         tools._check_auth_or_challenge(page)
+        final_url = _validate_browser_final_url(page, safe_url)
         raw = page.evaluate("""() => {
             const body = (document.body ? document.body.innerText : '').slice(0, 2500);
             const tables = [...document.querySelectorAll('table')].map((t, idx) => {
@@ -222,6 +235,9 @@ def profile_page_structure(url: str) -> dict[str, Any]:
             };
         }""")
 
+    raw_final = str(raw.get("final_url") or final_url)
+    validate_allowed_url(raw_final)
+    final_url = raw_final
     locked = bool(_PAYWALL_RE.search(str(raw.get("body_head") or "")))
     tables = raw.get("tables") or []
     best_table = max(tables, key=lambda t: int(t.get("row_count", 0)), default=None)
@@ -238,7 +254,7 @@ def profile_page_structure(url: str) -> dict[str, Any]:
 
     return {
         "url": safe_url,
-        "final_url": raw.get("final_url", safe_url),
+        "final_url": final_url,
         "title": raw.get("title", ""),
         "locked": locked,
         "mode_recommendation": mode,
@@ -385,11 +401,33 @@ def run_connector_spec(
     with tools.open_trendlyne_page() as page:
         page.goto(safe_url, wait_until="commit", timeout=30000)
         try:
+            _validate_browser_final_url(page, safe_url)
+        except ValueError:
+            return {
+                "source": source,
+                "url": safe_url,
+                "mode": mode,
+                "status": "blocked_redirect",
+                "items": [],
+                "cache_hit": False,
+            }
+        try:
             page.wait_for_selector("table, article.cardOuter, .cardOuter", timeout=8000)
         except Exception:
             pass
         tools._polite_pause(1.6, 2.4)
         tools._check_auth_or_challenge(page)
+        try:
+            _validate_browser_final_url(page, safe_url)
+        except ValueError:
+            return {
+                "source": source,
+                "url": safe_url,
+                "mode": mode,
+                "status": "blocked_redirect",
+                "items": [],
+                "cache_hit": False,
+            }
         body_head = page.evaluate("() => (document.body ? document.body.innerText : '').slice(0, 1500)")
         if _PAYWALL_RE.search(str(body_head or "")):
             return {"source": source, "url": safe_url, "mode": mode, "status": "locked", "items": [], "cache_hit": False}

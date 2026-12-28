@@ -23,7 +23,7 @@ def test_ui_has_zero_innerhtml_and_new_tabs():
 
 
 def test_new_dashboard_endpoints_respond_cleanly():
-    client = TestClient(ui_server.app)
+    client = TestClient(ui_server.app, base_url="http://127.0.0.1:8765")
 
     r_bt = client.get("/api/backtests")
     assert r_bt.status_code == 200

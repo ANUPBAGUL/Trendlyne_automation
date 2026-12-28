@@ -95,7 +95,7 @@ def test_registry_discovers_only_approved_and_ignores_staging(tmp_path: Path):
     assert "my_alpha" in get_allowed_tool_names(approved_dir=approved)
 
 
-def test_load_param_catalog_respects_max_tier_and_preserves_exact_names(tmp_path: Path):
+def test_load_param_catalog_respects_max_tier_and_preserves_exact_names(tmp_path: Path, data_fixture_dir):
     import json
 
     fake_cat = tmp_path / "catalog.json"
@@ -122,17 +122,18 @@ def test_load_param_catalog_respects_max_tier_and_preserves_exact_names(tmp_path
     assert "Trendlyne Durability Score" not in free_only
 
     # Real catalog includes exact Trendlyne spellings (incl. upstream typo/spacing quirks)
-    real = load_param_catalog(max_tier="Basic Plan")
+    real = load_param_catalog(
+        max_tier="Basic Plan",
+        catalog_path=data_fixture_dir / "trendlyne_params_india_full.json",
+    )
     assert "Operting Profit Margin Annual %" in real
     assert "MF holding change 3Month%" in real
 
 
-def test_validate_spec_params_catches_unknown_and_tier_blocked_and_passes_presets(tmp_path: Path):
+def test_validate_spec_params_catches_unknown_and_tier_blocked_and_passes_presets(tmp_path: Path, data_fixture_dir):
     import json
 
-    from screener_builder import FULL_PARAM_CATALOG_PATH, PARAM_CATALOG_PATH
-
-    cat_path = FULL_PARAM_CATALOG_PATH if FULL_PARAM_CATALOG_PATH.is_file() else PARAM_CATALOG_PATH
+    cat_path = data_fixture_dir / "trendlyne_params_india_full.json"
     for preset_name, spec in PRESET_SPECS.items():
         res = validate_spec_params(spec, max_tier="Basic Plan", catalog_path=cat_path)
         assert res["valid"] is True, f"{preset_name} failed: {res['errors']}"

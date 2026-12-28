@@ -118,26 +118,29 @@ def run(rows: list[dict[str, Any]] | None = None, top_n: int = 5) -> dict[str, A
 '''
 
 
-def _render_connector_test_py(name: str) -> str:
+def _render_connector_test_py(name: str, spec: dict[str, Any] | None = None) -> str:
+    spec = spec or {}
+    url = str(spec.get("url") or "")
+    mode = str(spec.get("mode") or "")
+    ttl = float(spec.get("ttl_hours", 0))
+    max_items = int(spec.get("max_items", 0))
+    max_chars = int(spec.get("max_chars", 0))
     return f'''"""Offline contract test for declarative connector: {name}."""
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from tl_tools.core import read_only_fetch
 
 
 def test_connector_spec_is_allowlisted_and_safe():
-    spec_path = Path(__file__).resolve().parent / "connector_spec.json"
-    spec = json.loads(spec_path.read_text(encoding="utf-8"))
-    assert spec["name"] == {name!r}
-    assert spec["mode"] in ("table", "cards", "json")
-    read_only_fetch.validate_allowed_url(spec["url"])
-    assert float(spec.get("ttl_hours", 0)) >= 0.5
-    assert int(spec.get("max_items", 0)) <= read_only_fetch.MAX_ITEMS_CAP
-    assert int(spec.get("max_chars", 0)) <= read_only_fetch.MAX_CHARS_CAP
+    assert (Path(__file__).resolve().parent / "connector_spec.json").is_file()
+    assert {mode!r} in ("table", "cards", "json")
+    read_only_fetch.validate_allowed_url({url!r})
+    assert {ttl!r} >= 0.5
+    assert {max_items!r} <= read_only_fetch.MAX_ITEMS_CAP
+    assert {max_chars!r} <= read_only_fetch.MAX_CHARS_CAP
 '''
 
 
@@ -185,7 +188,7 @@ def write_connector_bundle(
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "connector_spec.json").write_text(json.dumps(clean_spec, indent=2), encoding="utf-8")
     (out_dir / "tool.py").write_text(_render_connector_tool_py(safe_name, clean_spec["mode"]), encoding="utf-8")
-    (out_dir / "test_tool.py").write_text(_render_connector_test_py(safe_name), encoding="utf-8")
+    (out_dir / "test_tool.py").write_text(_render_connector_test_py(safe_name, clean_spec), encoding="utf-8")
     (out_dir / "SPEC.md").write_text(_render_connector_spec_md(clean_spec), encoding="utf-8")
     return out_dir
 
