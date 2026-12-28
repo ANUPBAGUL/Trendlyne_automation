@@ -365,6 +365,10 @@ def filter_screener_csv_with_meta(
             stock_name = _extract_stock_name_from_row(clean_row)
             if stock_name:
                 clean_row["stock_name"] = stock_name
+        nse_raw = clean_row.get("NSE Code")
+        bse_raw = clean_row.get("BSE Code")
+        if (nse_raw is None or str(nse_raw).strip() == "") and bse_raw is not None and str(bse_raw).strip() != "":
+            clean_row["exchange_flag"] = "BSE_ONLY"
         rows.append(clean_row)
     return rows, meta
 
@@ -383,6 +387,7 @@ def export_and_filter_screener_with_meta(
     screener_url: str,
     filters: dict[str, float | int | None] | None = None,
     screener_key: str = "scan",
+    max_rows: int | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Download Trendlyne screener CSV via CDP Chrome and return (rows, meta)."""
     if not screener_url or "REPLACE_WITH_" in screener_url:
@@ -401,7 +406,7 @@ def export_and_filter_screener_with_meta(
         sel_used = trigger_screener_csv_download(page, out_path)
         print(f"[tools] Exported screener '{screener_key}' via '{sel_used}' -> {out_path.name}")
 
-    rows, meta = filter_screener_csv_with_meta(out_path, filters=filters)
+    rows, meta = filter_screener_csv_with_meta(out_path, filters=filters, max_rows=max_rows)
     if meta.get("raw_row_count") == 10:
         print(
             "[tools] Note: Exported CSV has exactly 10 rows — Trendlyne's 'This Table' "

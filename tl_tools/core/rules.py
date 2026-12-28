@@ -676,6 +676,36 @@ _SECTOR_ALIAS_TO_INDEX: dict[str, tuple[str, ...]] = {
 }
 
 
+# Whitespace-/case-insensitive Trendlyne CSV column aliases so rank_candidates hits 100% of metrics
+_RANK_COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
+    "durability score": ("Durability Score", "Trendlyne Durability Score"),
+    "valuation score": ("Valuation Score", "Trendlyne Valuation Score"),
+    "momentum score": ("Momentum Score", "Trendlyne Momentum Score"),
+    "roe annual %": ("ROE Ann %", "ROE Annual %", "ROE %", "Return on Equity %"),
+    "roce annual %": ("ROCE Ann %", "ROCE Annual %", "ROCE %"),
+    "net profit yoy growth %": ("PAT YoY Gr FY%", "Net Profit YoY Growth %", "Net Profit YoY %", "Profit Growth YoY %", "Net Profit Ann YoY %"),
+    "revenue yoy growth %": ("Rev Growth Ann YoY %", "Revenue YoY Growth %", "Revenue Growth YoY %", "Sales Growth YoY %", "Total Rev YoY Growth %"),
+    "net profit qoq growth %": ("Net Profit QoQ Growth %", "PAT QoQ Gr %", "Net Profit Qtr YoY %"),
+    "revenue qoq growth %": ("Revenue QoQ Growth %", "Rev Growth QoQ %", "Rev Qtr YoY %"),
+    "day volume multiple of week": ("Day volume multiple of week", "Volume Shock", "Day Vol Multiple"),
+    "pe ttm": ("PE TTM", "PE TTM Price to Earnings", "TTM PE"),
+    "pbv adjusted": ("PBV Adjusted", "Price to Book Value", "PBV"),
+}
+
+
+def _lookup_norm_col(row: dict[str, Any], canonical_col: str) -> Any:
+    """Resolve column value ignoring repeated spaces/case and matching Trendlyne CSV aliases."""
+    norm_row = {" ".join(str(k).split()).lower(): v for k, v in row.items()}
+    key_norm = " ".join(canonical_col.split()).lower()
+    if key_norm in norm_row and norm_row[key_norm] is not None:
+        return norm_row[key_norm]
+    for alias in _RANK_COLUMN_ALIASES.get(key_norm, ()):
+        an = " ".join(alias.split()).lower()
+        if an in norm_row and norm_row[an] is not None:
+            return norm_row[an]
+    return None
+
+
 def rank_candidates(
     rows: list[dict[str, Any]],
     preset: str = "quality",
@@ -689,12 +719,12 @@ def rank_candidates(
     col_vals: dict[str, list[float | None]] = {}
     col_bounds: dict[str, tuple[float, float]] = {}
     for key, (col, _w, _hi) in weights.items():
-        vals = [_to_float(r.get(col)) for r in rows]
+        vals = [_to_float(_lookup_norm_col(r, col)) for r in rows]
         nums = [v for v in vals if v is not None]
         # Fall back to QoQ column only when YoY column is absent across the batch
         if not nums and "YoY" in col:
             qoq_col = col.replace("YoY", "QoQ")
-            vals = [_to_float(r.get(qoq_col)) for r in rows]
+            vals = [_to_float(_lookup_norm_col(r, qoq_col)) for r in rows]
             nums = [v for v in vals if v is not None]
         if nums:
             col_vals[key] = vals

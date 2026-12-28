@@ -20,6 +20,7 @@ import sqlite3
 import sys
 import time
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Callable, Literal, TypedDict
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -1371,13 +1372,28 @@ def build_graph(
         pages_used = int(state.get("page_loads_used", 0))
         preset = str(state.get("rank_preset") or "quality")
         meta: dict[str, Any] = {}
+        hz_cur = str(state.get("horizon") or "auto")
+        scr_prof_filters = (getattr(config, "SCREENER_FILTERS", {}) or {}).get(key)
+        if scr_prof_filters and hz_cur == "auto":
+            effective_filters = dict(scr_prof_filters)
+        else:
+            effective_filters = dict(state["active_filters"])
+            if scr_prof_filters:
+                # Never let global PE/Valuation caps wipe out specialized compounder/momentum screens
+                for fk, fv in scr_prof_filters.items():
+                    if fv is None or effective_filters.get(fk) is None:
+                        continue
+                    if fk in ("min_valuation_score", "min_dvm_durability"):
+                        effective_filters[fk] = min(float(effective_filters[fk]), float(fv))
+                    elif fk == "max_pe":
+                        effective_filters[fk] = max(float(effective_filters[fk]), float(fv))
         try:
             if screener_fn is None:
                 rows, meta = tools.export_and_filter_screener_with_meta(
-                    url, state["active_filters"], screener_key=key
+                    url, effective_filters, screener_key=key, max_rows=50
                 )
             else:
-                result = run_screener(url, state["active_filters"], screener_key=key)
+                result = run_screener(url, effective_filters, screener_key=key)
                 if isinstance(result, tuple) and len(result) == 2:
                     rows, meta = result
                 else:
@@ -1501,7 +1517,91 @@ def build_graph(
         max_pages = int(state.get("max_page_loads") or config.LIMITS.get("max_page_loads", 18))
         remaining = max(0, max_pages - pages_used)
         max_snaps = min(int(config.LIMITS["max_deep_snapshots"]), remaining)
-        cands = state.get("filtered_candidates", [])[:max_snaps]
+        all_pool = list(state.get("filtered_candidates") or [])
+        prefetched_tech: dict[str, dict[str, Any]] = {}
+        prefetched_nifty: list[Any] | None = None
+        pool_tag_by_t: dict[str, str] = {}
+
+        # Stage-1 Opportunity Discovery Pre-Screen (0 Trendlyne pages, live mode only):
+        # Classify all candidates into ACTIVE_SETUP vs REVERSAL_WATCH (risky/oversold kept!)
+        # and rotate past recently-analyzed tickers so scans stop repeating the same 5 stocks.
+        if snapshot_fn is None and max_snaps > 0 and len(all_pool) > max_snaps:
+            recently_seen: set[str] = set()
+            try:
+                j_path = getattr(journal_store, "db_path", None) if journal_store is not None else config.DATA_DIR / "journal.db"
+                if j_path and Path(j_path).is_file():
+                    with sqlite3.connect(str(j_path)) as jconn:
+                        rows_recent = jconn.execute(
+                            "SELECT DISTINCT UPPER(ticker) FROM journal_entries WHERE run_date >= datetime('now', '-3 days')"
+                        ).fetchall()
+                        recently_seen = {str(r[0]).strip().upper() for r in rows_recent if r and r[0]}
+            except Exception:
+                recently_seen = set()
+
+            if upstox_data.get_upstox_token():
+                c_pre = cache_store if cache_store is not None else TTLCache()
+                nc, n_st = upstox_data.fetch_daily_candles(upstox_data.NIFTY50_KEY, days=365, cache=c_pre)
+                if n_st in ("ok", "cache_hit") and nc:
+                    prefetched_nifty = nc
+                    for row in all_pool[:25]:
+                        tk = str(row.get("ticker", "")).strip().upper()
+                        if not tk:
+                            continue
+                        isin_v = str(row.get("ISIN") or "").strip().upper()
+                        ikey = (
+                            f"BSE_EQ|{isin_v}"
+                            if (tk.isdigit() and re.match(r"^[A-Z]{2}[A-Z0-9]{9}\d$", isin_v))
+                            else upstox_data.resolve_instrument_key(tk, isin=isin_v or None)
+                        )
+                        if not ikey:
+                            continue
+                        sc_r, sc_st = upstox_data.fetch_daily_candles(ikey, days=365, cache=c_pre)
+                        if sc_st in ("ok", "cache_hit") and sc_r:
+                            td = upstox_data.compute_technicals_from_candles(sc_r, nc)
+                            prefetched_tech[tk] = td
+                            vs50 = td.get("pct_vs_dma50")
+                            rsi = td.get("rsi_14")
+                            vr = td.get("vol_ratio_20d")
+                            rs1m = td.get("rs_vs_nifty_1m")
+                            is_active = (
+                                (vs50 is not None and float(vs50) >= -2.0)
+                                or (rsi is not None and float(rsi) >= 42.0)
+                                or (vr is not None and float(vr) >= 1.3)
+                                or (rs1m is not None and float(rs1m) > 0.0)
+                            )
+                            pool_tag_by_t[tk] = "ACTIVE_SETUP" if is_active else "REVERSAL_WATCH"
+
+            fresh_active = [r for r in all_pool if str(r.get("ticker", "")).upper() not in recently_seen and pool_tag_by_t.get(str(r.get("ticker", "")).upper()) == "ACTIVE_SETUP"]
+            fresh_rev = [r for r in all_pool if str(r.get("ticker", "")).upper() not in recently_seen and pool_tag_by_t.get(str(r.get("ticker", "")).upper()) != "ACTIVE_SETUP"]
+            seen_active = [r for r in all_pool if str(r.get("ticker", "")).upper() in recently_seen and pool_tag_by_t.get(str(r.get("ticker", "")).upper()) == "ACTIVE_SETUP"]
+            seen_rev = [r for r in all_pool if str(r.get("ticker", "")).upper() in recently_seen and pool_tag_by_t.get(str(r.get("ticker", "")).upper()) != "ACTIVE_SETUP"]
+
+            picked: list[dict[str, Any]] = []
+            picked_t: set[str] = set()
+            def _take(src: list[dict[str, Any]], cap: int) -> None:
+                for item in src:
+                    if len(picked) >= max_snaps or cap <= 0:
+                        break
+                    tk_u = str(item.get("ticker", "")).strip().upper()
+                    if tk_u and tk_u not in picked_t:
+                        picked.append(item)
+                        picked_t.add(tk_u)
+                        cap -= 1
+
+            # Balanced opportunity slate: up to 3 active setups + 2 reversal/risky plays, preferring fresh tickers
+            _take(fresh_active, min(3, max_snaps))
+            _take(fresh_rev, min(2, max_snaps - len(picked)))
+            _take(fresh_active + fresh_rev + seen_active + seen_rev, max_snaps - len(picked))
+            cands = picked
+            if prefetched_tech or recently_seen:
+                n_act = sum(1 for r in cands if pool_tag_by_t.get(str(r.get("ticker", "")).upper()) == "ACTIVE_SETUP")
+                n_fresh = sum(1 for r in cands if str(r.get("ticker", "")).upper() not in recently_seen)
+                logs.append(
+                    f"[discovery] Pre-screened {len(prefetched_tech)}/{len(all_pool)} via Upstox -> "
+                    f"picked {len(cands)} (active={n_act}, reversal={len(cands)-n_act}, fresh={n_fresh})"
+                )
+        else:
+            cands = all_pool[:max_snaps]
         isin_by_ticker = {
             str(row.get("ticker", "")).strip().upper(): str(row.get("ISIN") or "").strip()
             for row in cands
@@ -1558,26 +1658,34 @@ def build_graph(
             # Enrich snapshots with exact read-only Upstox V3 OHLCV technicals (0 Trendlyne pages!)
             if upstox_data.get_upstox_token():
                 c_store = cache_store if cache_store is not None else TTLCache()
-                nifty_candles, n_status = upstox_data.fetch_daily_candles(
-                    upstox_data.NIFTY50_KEY, days=365, cache=c_store
-                )
+                if prefetched_nifty:
+                    nifty_candles, n_status = prefetched_nifty, "cache_hit"
+                else:
+                    nifty_candles, n_status = upstox_data.fetch_daily_candles(
+                        upstox_data.NIFTY50_KEY, days=365, cache=c_store
+                    )
                 if n_status in ("ok", "cache_hit"):
                     upstox_enriched = 0
                     tech_by_ticker: dict[str, dict[str, Any]] = {}
                     for idx, snap in enumerate(snapshots):
                         t = str(snap.get("ticker", "")).strip().upper()
-                        isin = str(isin_by_ticker.get(t) or "").strip().upper()
-                        # BSE-only numeric codes use BSE_EQ|<ISIN> (matching bench_tracker.py)
-                        if t.isdigit() and re.match(r"^[A-Z]{2}[A-Z0-9]{9}\d$", isin):
-                            key = f"BSE_EQ|{isin}"
-                        else:
-                            key = upstox_data.resolve_instrument_key(t, isin=isin or None)
-                        if not key:
-                            continue
-                        sc, sc_status = upstox_data.fetch_daily_candles(key, days=365, cache=c_store)
-                        if sc_status in ("ok", "cache_hit") and sc:
-                            tech = upstox_data.compute_technicals_from_candles(sc, nifty_candles)
+                        tech = prefetched_tech.get(t)
+                        if tech is None:
+                            isin = str(isin_by_ticker.get(t) or "").strip().upper()
+                            # BSE-only numeric codes use BSE_EQ|<ISIN> (matching bench_tracker.py)
+                            if t.isdigit() and re.match(r"^[A-Z]{2}[A-Z0-9]{9}\d$", isin):
+                                key = f"BSE_EQ|{isin}"
+                            else:
+                                key = upstox_data.resolve_instrument_key(t, isin=isin or None)
+                            if not key:
+                                continue
+                            sc, sc_status = upstox_data.fetch_daily_candles(key, days=365, cache=c_store)
+                            if sc_status in ("ok", "cache_hit") and sc:
+                                tech = upstox_data.compute_technicals_from_candles(sc, nifty_candles)
+                        if tech is not None:
                             tech_by_ticker[t] = tech
+                            if t in pool_tag_by_t:
+                                snap["opportunity_pool"] = pool_tag_by_t[t]
                             snap["technicals_summary"] = tech["technicals_summary"]
                             snap["swing_signal"] = tech["swing_signal"]
                             snap["rs_vs_nifty_1m"] = tech["rs_vs_nifty_1m"]

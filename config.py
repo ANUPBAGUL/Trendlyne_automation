@@ -131,6 +131,53 @@ FILTERS: dict[str, float | int | None] = {
     "min_volume_shock": None,
 }
 
+# Per-screener filter profiles so global PE/Valuation caps never wipe out specialized opportunity screens
+# (e.g., self_pe_reset_compounders holds high-ROE blue chips at PE 31-76 & Valuation Score 25-50).
+SCREENER_FILTERS: dict[str, dict[str, float | int | None]] = {
+    "self_pe_reset_compounders": {
+        "min_dvm_durability": 50,
+        "min_valuation_score": 20,
+        "max_pe": 90.0,
+        "min_market_cap": 100.0,
+    },
+    "momentum_breakout": {
+        "min_dvm_durability": 45,
+        "min_valuation_score": 20,
+        "max_pe": 100.0,
+        "min_market_cap": 100.0,
+    },
+    "rel_momentum_leaders": {
+        "min_dvm_durability": 45,
+        "min_valuation_score": 20,
+        "max_pe": 100.0,
+        "min_market_cap": 100.0,
+    },
+    "smart_money": {
+        "min_dvm_durability": 50,
+        "min_valuation_score": 30,
+        "max_pe": 75.0,
+        "min_market_cap": 100.0,
+    },
+    "ocf_compounders_5y": {
+        "min_dvm_durability": 50,
+        "min_valuation_score": 30,
+        "max_pe": 70.0,
+        "min_market_cap": 100.0,
+    },
+    "rel_sector_compounders": {
+        "min_dvm_durability": 50,
+        "min_valuation_score": 35,
+        "max_pe": 65.0,
+        "min_market_cap": 100.0,
+    },
+    "backup_value": {
+        "min_dvm_durability": 50,
+        "min_valuation_score": 40,
+        "max_pe": 40.0,
+        "min_market_cap": 100.0,
+    },
+}
+
 # Investment Timeline / Horizon Profiles (selectable from UI Run Lab & CLI --horizon)
 HORIZON_PROFILES: dict[str, dict[str, object]] = {
     "auto": {
