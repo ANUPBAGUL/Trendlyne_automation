@@ -356,6 +356,17 @@ def persist_journal_from_state(
         )
     except Exception as exc:
         print(f"[journal] warning: failed to log scan_quality: {exc}")
+    try:
+        from tl_tools.core.pit import record_run_snapshots
+
+        record_run_snapshots(
+            state_vals.get("deep_snapshots") or [],
+            state_vals.get("filtered_candidates") or [],
+            state_vals.get("market_regime") or None,
+            db_path=journal.db_path.parent / "pit_snapshots.db",
+        )
+    except Exception as exc:
+        print(f"[pit] warning: failed to record PIT snapshots: {exc}")
     return count
 
 

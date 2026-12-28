@@ -1459,7 +1459,7 @@ def api_run_full_analysis(req: FullAnalysisRequest):
                     "event": "step",
                     "step": "scan",
                     "status": "ok",
-                    "label": f"3/5 Scan done ({action_counts['buy']}B / {action_counts['radar']}R / {action_counts['skip'] + action_counts['alert']}S)",
+                    "label": f"3/5 Scan done ({action_counts['buy']}B / {action_counts['radar']}R / {action_counts['alert']}A / {action_counts['skip']}S)",
                     "detail": f"screener={final_vals.get('selected_screener', '?')}",
                 })
 
@@ -2300,6 +2300,53 @@ def api_search_catalog(q: str = Query(default="", max_length=120)):
         if len(hits) >= 40:
             break
     return _safe_json({"query": q, "total_catalog": len(items), "items": hits, "errors": []})
+
+
+@app.get("/api/atlas")
+def api_get_atlas():
+    """Read-only Trendlyne Semantic Atlas, PIT ledger summary, and screener schema drift."""
+    from tl_tools.core.atlas import get_atlas_summary, load_atlas
+    from tl_tools.core.pit import get_pit_summary
+    from tl_tools.core.sync_diff import check_screener_schema_drift, load_active_bench_tickers
+
+    errors: list[str] = []
+    atlas_doc = load_atlas()
+    summary = get_atlas_summary()
+    pit_sum = get_pit_summary()
+    drift = check_screener_schema_drift()
+    bench_tickers = load_active_bench_tickers(JOURNAL_DB)
+    return _safe_json({
+        "summary": summary,
+        "semantic_rules": atlas_doc.get("semantic_rules") or [],
+        "features": atlas_doc.get("features") or {},
+        "pit_summary": pit_sum,
+        "screener_drift": drift,
+        "bench_tickers": bench_tickers,
+        "errors": errors,
+    })
+
+
+class SyncDiffRequest(BaseModel):
+    include_live_watchlist: bool = False
+    watchlist_name: str | None = None
+
+
+@app.post("/api/sync/diff")
+def api_sync_diff(req: SyncDiffRequest | None = None):
+    """Run read-only screener schema drift + optional live Trendlyne watchlist diff (zero writes)."""
+    from tl_tools.core.sync_diff import run_sync_diff
+
+    body = req or SyncDiffRequest()
+    wl_name = (body.watchlist_name or "").strip()[:60] or None
+    res = run_sync_diff(
+        include_live_watchlist=bool(body.include_live_watchlist),
+        watchlist_name=wl_name,
+        journal_db=JOURNAL_DB,
+    )
+    res["errors"] = []
+    if res.get("watchlist_probe") and res["watchlist_probe"].get("status") not in ("ok",):
+        res["errors"].append(f"watchlist_probe: {res['watchlist_probe'].get('status')} — {res['watchlist_probe'].get('note', '')}")
+    return _safe_json(res)
 
 
 @app.get("/api/memory")

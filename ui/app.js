@@ -466,7 +466,7 @@ function buildStoryNode(ev) {
         el("span", { class: `badge ${badgeClassForAction(e.quant_action)}`, text: `Quant (0 tok): ${e.quant_score}/10 · ${e.quant_action || "?"} (${qCov})` }),
         e.entry_zone ? el("span", { class: "badge", text: `Entry: ${e.entry_zone}` }) : null,
         e.invalidation_price != null ? el("span", { class: "badge", text: `Stop: ₹${e.invalidation_price}` }) : null,
-        e.size_tier ? el("span", { class: `badge ${e.size_tier === "NONE" ? "rose" : "sky"}`, text: `Size: ${e.size_tier}${e.suggested_weight_pct != null ? ` ${e.suggested_weight_pct}%` : ""}${e.size_tier_cap ? ` [cap ${e.size_tier_cap}]` : ""}` }) : null,
+        e.size_tier ? el("span", { class: `badge ${e.size_tier === "NONE" ? "rose" : "sky"}`, text: `Size: ${e.size_tier}${e.suggested_weight_pct != null ? ` ${e.suggested_weight_pct}%` : ""}${e.size_tier_cap ? ` [tier-cap ${e.size_tier_cap}]` : ""}` }) : null,
       ]));
     }
     if (e.revisit_trigger) {
@@ -1775,6 +1775,70 @@ async function renderCuriosityView() {
     makeStat("Truncated Reports (Memo)", truncPct != null ? `${truncPct}%` : "n/a", "10-row legacy exports", truncPct ?? null, (truncPct ?? 0) > 25 ? "danger" : "good"),
     makeStat("Staged (Unpromoted)", `${unpromoted} (+${dupCount} dup)`, `${pluginCount} plugin(s) · ${(data.approved_tools || []).length} core files`),
   ]));
+
+  // Trendlyne Semantic Atlas, Bi-Temporal PIT Memory & Read-Only Sync Diff (Phase 1+2)
+  const atlasCard = el("div", { class: "card stack", style: "margin-top:14px;" }, [
+    el("div", { class: "muted", style: "font-size:12px;", text: "Loading Trendlyne Atlas, PIT Memory & Sync Diff..." }),
+  ]);
+  host.appendChild(atlasCard);
+  api("/api/atlas").then((atl) => {
+    clear(atlasCard);
+    const as = atl.summary || {};
+    const ps = atl.pit_summary || {};
+    const sd = atl.screener_drift || {};
+    const lc = as.by_lifecycle || {};
+    const wlOut = el("div", { class: "muted", style: "font-size:12px;margin-top:6px;", text: "Zero writes: click to diff local active Bench vs your live Trendlyne Watchlist." });
+    const wlBtn = el("button", {
+      class: "ghost-btn",
+      style: "padding:4px 10px;font-size:11.5px;",
+      text: "Check Live Watchlist Diff (Read-Only)",
+      onclick: async () => {
+        wlBtn.disabled = true; wlBtn.textContent = "Checking...";
+        try {
+          const r = await api("/api/sync/diff", { method: "POST", body: JSON.stringify({ include_live_watchlist: true }) });
+          clear(wlOut);
+          const pr = r.watchlist_probe || {};
+          const wd = r.watchlist_diff;
+          if (!wd) {
+            wlOut.appendChild(el("span", { class: "badge amber", text: `${pr.status || "unavailable"}: ${pr.note || "no tickers read"}` }));
+          } else {
+            wlOut.appendChild(el("div", { class: "badges-row", style: "margin-top:4px;" }, [
+              el("span", { class: `badge ${wd.status === "SYNCED" ? "green" : "amber"}`, text: `Watchlist ${wd.status}` }),
+              el("span", { class: "badge", text: `Matched: ${wd.matched.length}` }),
+              el("span", { class: `badge ${wd.only_on_bench.length ? "amber" : ""}`, text: `Only Bench (${wd.only_on_bench.length}): ${wd.only_on_bench.slice(0, 6).join(", ") || "none"}` }),
+              el("span", { class: `badge ${wd.only_on_trendlyne.length ? "sky" : ""}`, text: `Only TL (${wd.only_on_trendlyne.length}): ${wd.only_on_trendlyne.slice(0, 6).join(", ") || "none"}` }),
+            ]));
+          }
+        } catch (e) { wlOut.textContent = `Watchlist diff error: ${e.message}`; }
+        finally { wlBtn.disabled = false; wlBtn.textContent = "Check Live Watchlist Diff (Read-Only)"; }
+      },
+    });
+    const driftItems = (sd.items || []).filter((it) => it.status !== "NO_EXPORT");
+    const driftBadges = driftItems.slice(0, 8).map((it) =>
+      el("span", {
+        class: `badge ${it.status === "SYNCED" ? "green" : "rose"}`,
+        title: (it.missing_columns || []).length ? `Missing: ${it.missing_columns.join(", ")}` : (it.csv_file || ""),
+        text: `${it.name}: ${it.status}${it.missing_columns?.length ? ` (${it.missing_columns.length} miss)` : ""}`,
+      })
+    );
+    atlasCard.appendChild(el("div", { class: "between", style: "flex-wrap:wrap;gap:8px;" }, [
+      el("div", { style: "font-weight:700;font-size:14px;", text: "Trendlyne Semantic Atlas, PIT Memory & Sync Diff" }),
+      wlBtn,
+    ]));
+    atlasCard.appendChild(el("div", { class: "badges-row", style: "margin-top:4px;" }, [
+      el("span", { class: "badge green", text: `Atlas: ${as.total_features ?? 0} features (${lc.PROMOTED_SYNCED ?? 0} synced · ${lc.DISCOVERED ?? 0} discovered · ${lc.PAYWALLED_LOCAL_TWIN ?? 0} twin)` }),
+      el("span", { class: "badge sky", text: `Ontology: ${as.ontology_parameters ?? 0} params · ${as.semantic_rules_count ?? 0} rules` }),
+      el("span", { class: "badge", text: `PIT Ledger: ${ps.total_rows ?? 0} rows · ${ps.unique_tickers ?? 0} tickers` }),
+      el("span", { class: `badge ${(sd.drift_count ?? 0) > 0 ? "rose" : "green"}`, text: `Screener Drift: ${sd.synced_count ?? 0} synced · ${sd.drift_count ?? 0} drift · ${sd.no_export_count ?? 0} unexported` }),
+    ]));
+    if (driftBadges.length) {
+      atlasCard.appendChild(el("div", { class: "badges-row", style: "margin-top:4px;" }, driftBadges));
+    }
+    atlasCard.appendChild(wlOut);
+  }).catch((e) => {
+    clear(atlasCard);
+    atlasCard.appendChild(el("div", { class: "muted", style: "font-size:12px;", text: `Atlas unavailable: ${e.message}` }));
+  });
 
   // Quick-access Tool Search, Catalog Search, Memory & Staging-Only Builders ABOVE the 19-card grid
   const tsInp = el("input", { type: "search", placeholder: "Search existing tools (e.g. dividend yield low debt)", style: "flex:1;min-width:220px;" });
