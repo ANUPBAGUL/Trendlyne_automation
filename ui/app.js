@@ -284,12 +284,62 @@ function renderStoryContent() {
     reg.tape_1d ? `1D: ${reg.tape_1d}` : null,
     reg.structural_trend ? `Trend: ${reg.structural_trend}` : null,
   ].filter(Boolean).join(" · ");
+  const ac = s.action_counts || {};
+  const buyN = ac.buy ?? (s.proposed_actions || []).filter((p) => p.action === "ADD_TO_WATCHLIST" || p.action === "PRIORITY_WATCHLIST").length;
+  const radarN = ac.radar ?? 0;
+  const skipN = (ac.skip ?? 0) + (ac.alert ?? 0);
   host.appendChild(el("div", { class: "grid-4" }, [
     makeStat("Market Regime", stance, regSub),
     makeStat("Page Budget", `${s.page_loads_used} / ${s.max_page_loads}`, `${pct}% used`, pct, pct > 85 ? "warn" : "good"),
     makeStat("Evaluated", String((s.evaluations || []).length), `Attempt ${s.attempt} · ${s.selected_screener}`),
-    makeStat("Proposed Adds", String((s.proposed_actions || []).length), s.dry_run ? "Dry-run mode" : (s.paused_at_executor ? "Awaiting y/n" : "Finished")),
+    makeStat("Buy / Radar / Skip", `${buyN} / ${radarN} / ${skipN}`, s.dry_run ? "Dry-run · no watchlist writes" : (s.paused_at_executor ? "Awaiting y/n" : "Finished")),
   ]));
+
+  // Zero-token Executive Brief card (deterministic summary + action table + ablation + bench strip)
+  const briefKids = [
+    el("div", { class: "between", style: "flex-wrap:wrap;gap:8px;" }, [
+      el("div", { style: "font-weight:700;font-size:14px;", text: "Executive Brief (Deterministic · 0 Extra Tokens)" }),
+      el("div", { class: "badges-row", style: "margin-top:0;" }, [
+        el("span", { class: `badge ${buyN > 0 ? "green" : ""}`, text: `${buyN} Buy Call${buyN === 1 ? "" : "s"}` }),
+        el("span", { class: `badge ${radarN > 0 ? "amber" : ""}`, text: `${radarN} Wait-for-Entry Radar` }),
+        el("span", { class: "badge", text: `${skipN} Skip / Verify` }),
+      ]),
+    ]),
+  ];
+  if (s.executive_takeaway) {
+    briefKids.push(el("div", { style: "font-size:13px;line-height:1.45;", text: s.executive_takeaway }));
+  }
+  if ((s.evaluations || []).length && state.storyMode !== "table") {
+    briefKids.push(buildEvalTable(s.evaluations || [], true));
+  }
+  const metaParts = [];
+  if (s.playbook_preferred_screener || s.commander_selected_screener) {
+    metaParts.push(`Ablation: Playbook=${s.playbook_preferred_screener || "—"} vs Commander=${s.commander_selected_screener || "—"}`);
+  }
+  if (s.router_note) metaParts.push(s.router_note);
+  if (s.scan_quality) {
+    metaParts.push(`Quality: LTP ${s.scan_quality.ltp_populated_pct ?? "?"}% · Sector ${s.scan_quality.sector_populated_pct ?? "?"}% · Triggers ${s.scan_quality.trigger_rule_pct ?? "?"}% · Flags ${s.scan_quality.verifier_flags_count ?? 0}`);
+  }
+  if (s.portfolio_configured === false) {
+    metaParts.push("Portfolio caps unconfigured (set data/portfolio.json in Portfolio & Auth)");
+  }
+  if (metaParts.length) {
+    briefKids.push(el("div", { class: "muted", style: "font-size:11.5px;line-height:1.5;", text: metaParts.join(" · ") }));
+  }
+  const benchSnap = s.bench_snapshot || [];
+  if (benchSnap.length) {
+    briefKids.push(el("div", { class: "badges-row", style: "margin-top:2px;flex-wrap:wrap;" }, [
+      el("span", { class: "muted", style: "font-size:11.5px;align-self:center;", text: "Tracking Bench:" }),
+      ...benchSnap.map((b) => el("button", {
+        class: "ghost-btn",
+        style: "padding:3px 8px;font-size:11.5px;",
+        text: `${b.ticker}: ${b.bench_state} · ₹${b.last_ltp ?? "?"} (${b.last_eod_date || "?"})`,
+        title: b.revisit_trigger || "",
+        onclick: () => { state.activeTicker = b.ticker; switchView("dossier"); },
+      })),
+    ]));
+  }
+  host.appendChild(el("div", { class: "card stack", style: "margin-top:14px;gap:10px;" }, briefKids));
 
   const sysErrors = [];
   if (stance === "UNKNOWN") sysErrors.push("Market regime missing or failed to compute");
@@ -469,24 +519,46 @@ function buildStoryNode(ev) {
   ]);
 }
 
-function buildEvalTable(evals) {
-  const wrap = el("div", { class: "table-wrap", style: "margin-top:16px;" });
+function buildEvalTable(evals, compact = false) {
+  const wrap = el("div", { class: "table-wrap", style: compact ? "margin-top:4px;" : "margin-top:16px;" });
   const tbl = el("table");
-  tbl.appendChild(el("thead", {}, el("tr", {}, ["Ticker", "LLM", "Quant (0t)", "Grade", "Size", "Track", "Action", "Verdict"].map((h) => el("th", { text: h })))));
+  const headers = compact
+    ? ["Ticker", "LLM (Quant)", "LTP", "Grade / Timing", "Action", "Trigger", "Stop", "Size"]
+    : ["Ticker", "LLM", "Quant (0t)", "LTP", "Grade", "Size", "Track", "Action", "Trigger", "Stop", "Verdict"];
+  tbl.appendChild(el("thead", {}, el("tr", {}, headers.map((h) => el("th", { text: h })))));
   const tb = el("tbody");
   for (const e of evals) {
     const qTxt = e.quant_score != null ? `${e.quant_score}/10 (${e.quant_coverage_pct ?? "?"}%)` : "—";
-    const sTxt = e.size_tier ? `${e.size_tier}${e.suggested_weight_pct != null ? ` ${e.suggested_weight_pct}%` : ""}` : "—";
-    tb.appendChild(el("tr", {}, [
-      el("td", {}, el("button", { class: "ticker-link", style: "font-size:13px;", text: e.ticker, onclick: () => { state.activeTicker = e.ticker; switchView("dossier"); } })),
-      el("td", { class: "mono", text: `${e.conviction_score ?? "?"}/10` }),
-      el("td", { class: "mono", text: qTxt }),
-      el("td", { class: "mono", text: `${e.quality_grade || "?"}/${e.entry_timing || "?"}` }),
-      el("td", { class: "mono", text: sTxt }),
-      el("td", { text: e.track || "" }),
-      el("td", {}, el("span", { class: `badge ${badgeClassForAction(e.recommended_action)}`, text: e.recommended_action || "" })),
-      el("td", { text: e.one_line_verdict || "" }),
-    ]));
+    const sTxt = e.size_tier ? `${e.size_tier}${e.suggested_weight_pct != null && e.size_tier !== "NONE" ? ` ${e.suggested_weight_pct}%` : ""}` : "—";
+    const ltpTxt = e.ltp != null ? `₹${Number(e.ltp).toLocaleString("en-IN", { maximumFractionDigits: 2 })}` : "—";
+    const stopTxt = e.invalidation_price != null ? `₹${e.invalidation_price}` : "—";
+    const trigTxt = e.revisit_trigger || e.entry_zone || "—";
+    const tickerCell = el("td", {}, el("button", { class: "ticker-link", style: "font-size:13px;", text: e.ticker, onclick: () => { state.activeTicker = e.ticker; switchView("dossier"); } }));
+    const cells = compact
+      ? [
+          tickerCell,
+          el("td", { class: "mono", style: "white-space:nowrap;", text: `${e.conviction_score ?? "?"}/10${e.quant_score != null ? ` (${e.quant_score}/10)` : ""}` }),
+          el("td", { class: "mono", style: "white-space:nowrap;", text: ltpTxt }),
+          el("td", { class: "mono", style: "white-space:nowrap;", text: `${e.quality_grade || "?"}/${e.entry_timing || "?"}` }),
+          el("td", {}, el("span", { class: `badge ${badgeClassForAction(e.recommended_action)}`, text: e.recommended_action || "" })),
+          el("td", { style: "font-size:12px;", text: trigTxt }),
+          el("td", { class: "mono", style: "white-space:nowrap;", text: stopTxt }),
+          el("td", {}, el("span", { class: `badge ${e.size_tier === "NONE" ? "rose" : "sky"}`, text: sTxt })),
+        ]
+      : [
+          tickerCell,
+          el("td", { class: "mono", text: `${e.conviction_score ?? "?"}/10` }),
+          el("td", { class: "mono", text: qTxt }),
+          el("td", { class: "mono", style: "white-space:nowrap;", text: ltpTxt }),
+          el("td", { class: "mono", text: `${e.quality_grade || "?"}/${e.entry_timing || "?"}` }),
+          el("td", { class: "mono", text: sTxt }),
+          el("td", { text: e.track || "" }),
+          el("td", {}, el("span", { class: `badge ${badgeClassForAction(e.recommended_action)}`, text: e.recommended_action || "" })),
+          el("td", { style: "font-size:12px;", text: trigTxt }),
+          el("td", { class: "mono", style: "white-space:nowrap;", text: stopTxt }),
+          el("td", { text: e.one_line_verdict || "" }),
+        ];
+    tb.appendChild(el("tr", {}, cells));
   }
   tbl.appendChild(tb);
   wrap.appendChild(tbl);
@@ -495,11 +567,14 @@ function buildEvalTable(evals) {
 
 function buildHitlCard(story) {
   const props = story.proposed_actions || [];
+  const ac = story.action_counts || {};
+  const buyN = ac.buy ?? props.filter((p) => p.action === "ADD_TO_WATCHLIST" || p.action === "PRIORITY_WATCHLIST").length;
+  const radarN = ac.radar ?? props.filter((p) => p.action === "TRACK_WAIT_FOR_ENTRY").length;
   const card = el("div", { class: "hitl-card" }, [
     el("div", { class: "between" }, [
       el("div", {}, [
         el("div", { style: "font-weight:700;font-size:15px;", text: "Human Approval Required (HITL Gate)" }),
-        el("div", { class: "muted", text: `Thread ${story.thread_id} paused before executor · ${props.length} proposed action(s) · dry_run=${story.dry_run}` }),
+        el("div", { class: "muted", text: `Thread ${story.thread_id} paused before executor · ${buyN} buy call(s), ${radarN} Wait-for-Entry Radar · dry_run=${story.dry_run}` }),
       ]),
       el("div", { class: "row" }, [
         el("button", {
@@ -614,8 +689,8 @@ async function renderShortlistView() {
           el("span", { class: "badge", text: s.user_decision || "pending" }),
         ]),
         el("div", { style: "font-size:12.5px;", text: s.thesis || "" }),
-        s.revisit_trigger
-          ? el("div", { class: "muted", style: "font-size:12px;", text: `Trigger: ${s.revisit_trigger}` })
+        s.ltp_at_call != null || s.revisit_trigger
+          ? el("div", { class: "muted", style: "font-size:12px;", text: [s.ltp_at_call != null ? `LTP @ call: ₹${Number(s.ltp_at_call).toLocaleString("en-IN", { maximumFractionDigits: 2 })}` : null, s.revisit_trigger ? `Trigger: ${s.revisit_trigger}` : null].filter(Boolean).join(" · ") })
           : null,
         s.biggest_risk
           ? el("div", { class: "critic-reply", style: "margin-top:2px;padding:7px 10px;", text: `Critic Risk: ${s.biggest_risk}` })

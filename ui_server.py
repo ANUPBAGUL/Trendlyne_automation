@@ -536,12 +536,125 @@ def _build_story_from_history(thread_id: str, tuples: list[Any], final_state: An
     mp_date = str(mp_final.get("captured_at") or "")[:10]
     eod_date = str(mp_final.get("broad_indices_as_of") or "")[:10]
 
+    # Enrich each evaluation with real LTP from candidates/snapshots (exact same priority as journal)
+    cands_src = cv_final.get("all_candidates") or cv_final.get("filtered_candidates") or []
+    snaps_src = cv_final.get("all_snapshots") or cv_final.get("deep_snapshots") or []
+    cands_by_t = {
+        str(r.get("ticker", "")).strip().upper(): r
+        for r in cands_src
+        if isinstance(r, dict) and str(r.get("ticker", "")).strip()
+    }
+    snaps_by_t = {
+        str(s.get("ticker", "")).strip().upper(): s
+        for s in snaps_src
+        if isinstance(s, dict) and str(s.get("ticker", "")).strip()
+    }
+    evals_enriched: list[dict[str, Any]] = []
+    for raw_ev in (cv_final.get("evaluations") or []):
+        ev_d = dict(raw_ev)
+        tk = str(ev_d.get("ticker", "")).strip().upper()
+        row_c = cands_by_t.get(tk, {})
+        snap_c = snaps_by_t.get(tk, {})
+        if ev_d.get("ltp") is None:
+            ltp_val = (
+                row_c.get("LTP")
+                or row_c.get("Current Price")
+                or row_c.get("Last Price")
+                or row_c.get("Close")
+                or row_c.get("CMP")
+                or snap_c.get("ltp")
+                or (snap_c.get("upstox_tech") or {}).get("ltp")
+                or (snap_c.get("upstox") or {}).get("latest_close")
+            )
+            if ltp_val is not None:
+                ev_d["ltp"] = ltp_val
+        evals_enriched.append(ev_d)
+
+    # Action bucket breakdown (distinguishes real Buy calls from Wait-for-Entry Radar & Skips)
+    action_counts = {"buy": 0, "radar": 0, "alert": 0, "skip": 0}
+    falling_n = 0
+    size_none_n = 0
+    for ev_d in evals_enriched:
+        act = str(ev_d.get("recommended_action") or "").upper()
+        if act in ("PRIORITY_WATCHLIST", "ADD_TO_WATCHLIST"):
+            action_counts["buy"] += 1
+        elif act == "TRACK_WAIT_FOR_ENTRY":
+            action_counts["radar"] += 1
+        elif act == "ALERT_ONLY":
+            action_counts["alert"] += 1
+        else:
+            action_counts["skip"] += 1
+        if str(ev_d.get("entry_timing") or "").upper() == "FALLING_KNIFE":
+            falling_n += 1
+        if str(ev_d.get("size_tier") or "").upper() == "NONE":
+            size_none_n += 1
+
+    router_note = ""
+    for lg in (cv_final.get("execution_logs") or []):
+        if str(lg).startswith("[router]"):
+            router_note = re.sub(r"^\[router\]\s*", "", str(lg))
+
+    pb_pref = str(cv_final.get("playbook_preferred_screener") or "")
+    cmd_sel = str(cv_final.get("commander_selected_screener") or "")
+    sq_row: dict[str, Any] | None = None
+    bench_snapshot: list[dict[str, Any]] = []
+    if JOURNAL_DB.is_file():
+        try:
+            with sqlite3.connect(str(JOURNAL_DB)) as jconn:
+                jconn.row_factory = sqlite3.Row
+                r_sq = jconn.execute(
+                    "SELECT * FROM scan_quality WHERE thread_id=? ORDER BY id DESC LIMIT 1",
+                    (thread_id,),
+                ).fetchone()
+                if r_sq:
+                    sq_row = dict(r_sq)
+                    pb_pref = pb_pref or str(sq_row.get("playbook_preferred_screener") or "")
+                    cmd_sel = cmd_sel or str(sq_row.get("commander_selected_screener") or "")
+                b_rows = jconn.execute(
+                    "SELECT ticker, bench_state, source_action, last_eod_date, last_ltp, dma_50, rsi_14, vol_ratio_20d, revisit_trigger, flags_json "
+                    "FROM tracked_positions ORDER BY updated_at DESC LIMIT 8"
+                ).fetchall()
+                bench_snapshot = [dict(x) for x in b_rows]
+        except Exception as exc:
+            logger.warning("Failed reading scan_quality/bench for story %s: %s", thread_id, exc)
+
+    pf_configured = False
+    try:
+        from tl_tools.core.portfolio import load_portfolio_config
+
+        pf_configured = bool(load_portfolio_config().get("configured"))
+    except Exception:
+        pf_configured = False
+
+    reg_final = cv_final.get("market_regime") or {}
+    sub_reg = str(reg_final.get("sub_regime") or reg_final.get("stance") or "UNKNOWN")
+    total_ev = len(evals_enriched)
+    if total_ev == 0:
+        takeaway = "No candidates cleared the screener filters in this run — stay in cash."
+    elif action_counts["buy"] == 0:
+        bits = [f"0 buy signals under {sub_reg}"]
+        if action_counts["radar"]:
+            bits.append(f"{action_counts['radar']} Wait-for-Entry Radar")
+        if falling_n:
+            bits.append(f"{falling_n}/{total_ev} FALLING_KNIFE")
+        if size_none_n:
+            bits.append(f"{size_none_n}/{total_ev} Size: NONE")
+        takeaway = " · ".join(bits) + ". Best action: stay in cash and wait for reclaim triggers."
+    else:
+        takeaway = (
+            f"{action_counts['buy']} buy candidate(s) cleared hard gates under {sub_reg}"
+            f" ({action_counts['radar']} Radar, {action_counts['skip']} Skip/Verify)."
+            + (f" Caution: {falling_n} FALLING_KNIFE flagged." if falling_n else "")
+        )
+
     return {
         "thread_id": thread_id,
         "user_goal": cv_final.get("user_goal", ""),
         "selected_screener": cv_final.get("selected_screener", ""),
+        "playbook_preferred_screener": pb_pref,
+        "commander_selected_screener": cmd_sel,
         "attempt": int(cv_final.get("attempt") or 1),
-        "market_regime": _safe_json(cv_final.get("market_regime") or {}),
+        "market_regime": _safe_json(reg_final),
         "market_pulse_date": mp_date,
         "upstox_eod_date": eod_date,
         "page_loads_used": int(cv_final.get("page_loads_used") or 0),
@@ -549,7 +662,13 @@ def _build_story_from_history(thread_id: str, tuples: list[Any], final_state: An
         "applied_filters": _safe_json(cv_final.get("applied_filters") or {}),
         "skipped_filters": _safe_json(cv_final.get("skipped_filters") or []),
         "data_gaps": _safe_json(cv_final.get("data_gaps") or []),
-        "evaluations": _safe_json(cv_final.get("evaluations") or []),
+        "evaluations": _safe_json(evals_enriched),
+        "action_counts": action_counts,
+        "executive_takeaway": takeaway,
+        "router_note": router_note,
+        "portfolio_configured": pf_configured,
+        "scan_quality": _safe_json(sq_row),
+        "bench_snapshot": _safe_json(bench_snapshot),
         "proposed_actions": _safe_json(cv_final.get("proposed_actions") or []),
         "verification_results": _safe_json(cv_final.get("verification_results") or []),
         "approved_plugins_used": _safe_json(cv_final.get("approved_plugins_used") or []),

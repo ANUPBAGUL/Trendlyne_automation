@@ -229,5 +229,59 @@ def test_shortlist_excludes_tickers_whose_latest_verdict_is_skip_or_no_action(tm
     assert all_tickers == ["ACTIVE"]
 
 
+def test_story_executive_brief_splits_buy_radar_skip_and_enriches_ltp(tmp_path: Path, monkeypatch):
+    import sqlite3
+    from langgraph.checkpoint.sqlite import SqliteSaver
+    import graph
+
+    cp_db = tmp_path / "cp.db"
+    j_db = tmp_path / "journal.db"
+    j = ResearchJournal(j_db)
+    j.log_scan_quality(
+        {
+            "thread_id": "t_brief",
+            "screener": "quality_growth",
+            "regime": "NEUTRAL",
+            "sub_regime": "SIDEWAYS_CHOP",
+            "playbook_preferred_screener": "self_pe_reset_compounders",
+            "commander_selected_screener": "quality_growth",
+            "eval_count": 2,
+            "ltp_populated_pct": 100.0,
+            "sector_populated_pct": 100.0,
+            "trigger_rule_pct": 100.0,
+        }
+    )
+
+    conn = sqlite3.connect(str(cp_db), check_same_thread=False)
+    try:
+        app_g = graph.build_graph(
+            checkpointer=SqliteSaver(conn),
+            screener_fn=lambda *_a, **_kw: [{"ticker": "AAA", "LTP": 120.5}, {"ticker": "BBB", "LTP": 55.0}],
+            snapshot_fn=lambda t: {"ticker": t, "url": f"https://trendlyne.com/equity/1/{t}/"},
+            market_pulse_fn=lambda: {"status": "ok", "indices": {"NIFTY50": "+0.1%"}, "breadth": {"advances": 25, "declines": 25, "ratio": 1.0}, "nifty_trend": {"pct_vs_dma50": -0.5, "pct_vs_dma200": 2.0}},
+            commander_chain=type("C", (), {"invoke": lambda _s, _m: graph.CommanderDecision(selected_screener="quality_growth", rank_preset="quality", reasoning="r")})(),
+            analyst_chain=type("A", (), {"invoke": lambda _s, _m: graph.AnalystBatch(evaluations=[
+                graph.StockEvaluation(ticker="AAA", conviction_score=6, bull_points=["LTP 120.5 [screener]"], bear_risks=["Weak"], recommended_action="TRACK_WAIT_FOR_ENTRY", one_line_verdict="Wait for DMA", revisit_trigger="Above 130"),
+                graph.StockEvaluation(ticker="BBB", conviction_score=4, bull_points=["LTP 55 [screener]"], bear_risks=["Vol"], recommended_action="VERIFY_GAP", one_line_verdict="Skip"),
+            ])})(),
+        )
+        cfg = {"configurable": {"thread_id": "t_brief"}}
+        app_g.invoke({"user_goal": "Test brief", "attempt": 1, "active_filters": {}}, config=cfg)
+    finally:
+        conn.close()
+
+    monkeypatch.setattr(ui_server.config, "CHECKPOINTS_DB", cp_db)
+    monkeypatch.setattr(ui_server, "JOURNAL_DB", j_db)
+    story = ui_server.api_run_story("t_brief")
+    assert story["action_counts"] == {"buy": 0, "radar": 1, "alert": 0, "skip": 1}
+    assert "0 buy signals" in story["executive_takeaway"]
+    assert story["playbook_preferred_screener"] == "self_pe_reset_compounders"
+    assert story["commander_selected_screener"] == "quality_growth"
+    assert "skipping Pass 2" in story["router_note"]
+    ltp_by_t = {e["ticker"]: e.get("ltp") for e in story["evaluations"]}
+    assert ltp_by_t["AAA"] == 120.5
+    assert ltp_by_t["BBB"] == 55.0
+
+
 
 
