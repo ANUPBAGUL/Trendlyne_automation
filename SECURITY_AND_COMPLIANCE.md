@@ -24,12 +24,16 @@
 
 ---
 
-## 4. Staged Tool Factory Safety Rules (v2 Planned)
+## 4. Staged Tool Factory Safety Rules (Implemented)
 - **Strict directory isolation**: The Tool Builder agent may write **only** inside `tl_tools/staging/<tool_name>/`. Live scans and `registry.py` **never** import from `staging/`.
 - **`tl_tools/core/` is off-limits**: Browser session handling, auth/CAPTCHA pause logic, secrets, cache plumbing, verifier gates, and watchlist mutations are human-maintained only.
 - **Read-only plugin contract**: Staging tools may only read/compute/cache compact JSON (`<= 2,500` chars).
-- **Mandatory promotion gate**: Every draft tool must pass `py_compile`, offline `pytest`, deterministic AST checks (blocking `subprocess`, `os.system`, `eval`, `exec`, `.env`/`chrome_profile` access, and mutation imports), and explicit human `y/n` approval before moving to `tl_tools/approved/`.
+- **Exact bundle allowlist**: Promotion validation rejects sibling `.py` files, `conftest.py`, nested extras, and symlinks; only `tool.py`, `test_tool.py`, `SPEC.md`, and optional `connector_spec.json` are allowed. Promotion copies only those allowlisted files.
+- **Mandatory promotion gate**: Every draft tool must pass `py_compile`, offline `pytest`, deterministic AST audits on **both** `tool.py` and `test_tool.py`, and explicit human `y/n` approval before moving to `tl_tools/approved/`. Bundle inventory rejects `__pycache__`/`.pytest_cache`, symlinks, sibling Python modules, and `conftest.py`; staged tests execute only from an isolated temp copy of allowlisted files outside the repo cwd, with `--noconftest`, cache disabled, secret env vars scrubbed, and repo `.env` loading disabled (`TL_DISABLE_DOTENV=1`). This AST audit is a guardrail, **not** a true OS sandbox; run only trusted-ish staged tests in an isolated environment if stronger isolation is required.
+- **Generated-source escaping**: LLM-provided tool descriptions are rendered as repr-safe docstrings so generated `tool.py` can never be broken out of via injected triple quotes.
+- **Redirect guards**: Official PDF/announcement fetches use `allow_redirects=False` and HTTPS host revalidation; browser connectors validate `page.url` after navigation and after JS/late redirects (returning `blocked_redirect` on host escapes).
 - **No autonomous Trendlyne crawling**: The offline Platform Scout analyzes local logs (`checkpoints.db`, `exports/`) and public documentation/official feeds — never open-ended crawling of your signed-in Trendlyne session.
+- **UI mutation gate**: All persistent HTTP mutations and read-only probe endpoints require `confirm=true`; loopback Host/Origin validation is strict (`localhost`/`127.0.0.1`/`[::1]` only); security headers include `Content-Security-Policy`, `X-Content-Type-Options`, `X-Frame-Options`, and `Referrer-Policy`.
 
 ---
 

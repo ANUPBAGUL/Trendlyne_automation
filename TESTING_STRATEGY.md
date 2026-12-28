@@ -1,7 +1,7 @@
 # Honest Testing Strategy — Agents, Tools & UI
 
 > **Audience**: Future coding agents and human contributors working in `d:\Projects\trendlyne_automation_researcher`.  
-> **Baseline**: Commit `99c77ca` (`77/77 pytest` passing, UI live at `http://127.0.0.1:8765`, Windows PowerShell 5.1).  
+> **Baseline**: Current offline suite **`362 passed, 2 warnings`** (workspace + clean clone, `2026-12-28`; historical live UI at `http://127.0.0.1:8765`, Windows PowerShell 5.1).
 > **Golden Rule**: **Never claim something "works live" based only on mocked unit tests.** Report offline tests, live read-only checks, live mutations, and investing-edge validation as **four separate statuses**.
 
 ---
@@ -10,7 +10,7 @@
 
 ```mermaid
 flowchart BT
-    T1["Tier 1 — Offline Unit Tests (pytest, ~25s, 0 tokens, 0 network)\nEvery parser, rule, verifier, cache, AST check, API contract"] --> T2["Tier 2 — Contract & Security Gates\nNo secrets leaked, no .innerHTML, confirm=true, read-only Upstox/BSE/NSE, prompt-injection"]
+    T1["Tier 1 — Offline Unit Tests (pytest, ~40-50s, 0 tokens, 0 network)\nEvery parser, rule, verifier, cache, AST check, API contract"] --> T2["Tier 2 — Contract & Security Gates\nNo secrets leaked, no .innerHTML, confirm=true, read-only Upstox/BSE/NSE, prompt-injection"]
     T2 --> T3["Tier 3 — Live Read-Only Smoke Tests (Chrome CDP + Upstox + BSE/NSE)\nDOM drift, CSV double spaces, NULL traps, arbitrage noise, non-bank leaks"]
     T3 --> T4["Tier 4 — UI End-to-End & Forensic Audit\nDB count match, real SSE stream, dry-run HITL decline, Playwright 0 console errors + screenshots"]
     T4 --> T5["Tier 5 — Investing Edge Validation (30/90/180/365d)\njournal_review.py vs NIFTY 50 + Trendlyne backtester (NOT pytest!)"]
@@ -140,6 +140,9 @@ Keep this log short and real — every item below actually happened in this repo
 | `Borrowings Annual < Borrowings Annual 1Yr ago` returned `0` rows silently in `debt_reduction_rerating` | Tier 3 (Live preview isolation) | Removed `Borrowings` clause; verified `Long Term Debt To Equity Annual < 1Yr Ago` + `ICR > 3` returns `25+` clean deleveraging names |
 | Numeric BSE code `515147.0` leaked float suffix & `check_red_flags` missed `PAT YoY Gr Qtr%` / `Debt/Equity` / `Prom Pledge Qtr%` CSV headers | Tier 3 (9/9 live CSV export audit) | Stripped `.0` in `tools._extract_ticker_from_row` + added real Trendlyne short CSV aliases in `rules.py` + removed hardcoded ticker defaults in `ui/app.js` |
 | `nse_announcements` sorted `"29-Apr-2023"` above `"14-Nov-2026"` (lexicographic string sort); `financials` returned prose-only so `COFORGE`'s `-36.7%` YoY PAT produced `red_flags: []`; intraday `14:13 IST` partial volume falsely fired `LOW_VOLUME_RALLY`; `monthly_mf` omitted `+`/`-` sign | Tier 3 (Live deep check on `COFORGE`/`DBOL`/`ENRIN` + `2026-12-24` scan) | Real `datetime.date` sort + `180d` stale filter; numeric `financials_yoy` extraction wired into `check_red_flags`; `volume_partial` IST guard suppresses intraday volume traps; explicit `flow_direction_note` on unsigned MF header |
+| Staged `test_tool.py`, sibling `conftest.py`/`helper.py`, and raw LLM `"""` docstrings could execute/inject during promotion | Tier 1/Code review (hardening Phase 5) | Exact staged-bundle allowlist + AST audit of `test_tool.py` before pytest + `--noconftest` + scrubbed env/dotenv disable; repr-safe generated docstrings; redirect guards on PDF/browser fetches |
+| Corrupt `journal_reviews.json`/backlog/cache/spec silently looked like `0` matured reviews or clean backlog; manual single-stock rows polluted rotation/bench enrollment | Tier 1/Code review (hardening Phase 6) | Explicit `errors`/`discovery_errors` surfacing in Scout/API/scorecard; manual single rows excluded from scanner freshness + bench sync; bench audit clears only after financials refresh |
+| Scans with zero evaluations left no `scan_quality` log; no LLM timeout/token accounting | Tier 1/Code review (hardening Phase 7) | Always log `scan_quality` (incl. zero-eval scans); provider request timeouts + `llm_usage` calls/attempts/retries/timeouts/latency and nullable provider token counts persisted to reports/`scan_quality` (honest `tokens=n/a`) |
 
 ---
 

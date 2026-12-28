@@ -251,11 +251,7 @@ def compute_trade_plan(
 
     # 2. Entry zone + template trigger_rule (prose ALWAYS matches rule 1:1)
     if "FALLING_KNIFE" in flag_codes and rsi is not None and rsi < 30.0:
-        entry_zone = (
-            f"Reclaim above {dma50:.1f} with vol >= 1.2x"
-            if dma50 is not None and dma50 > ltp
-            else f"Wait for RSI > 35 above {ltp:.1f}"
-        )
+        entry_zone = f"Wait for RSI > 35 reclaim (LTP {ltp:.1f}, vol >= 1.0x)"
         revisit_trigger = "RSI turns above 35 on >= 1.0x volume"
         trigger_rule: dict[str, Any] = {"kind": "rsi_above", "value": 35.0, "dma": None, "min_vol_ratio": 1.0, "note": ""}
     elif dma50 is not None and ltp < dma50:

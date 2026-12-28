@@ -57,7 +57,7 @@ UPSTOX_ACCESS_TOKEN=
 > ```powershell
 > python -m pytest -q
 > ```
-> Expected baseline: **`206 passed, 2 warnings`**.
+> Expected baseline: **`362 passed, 2 warnings`** (workspace and clean clone).
 
 ---
 

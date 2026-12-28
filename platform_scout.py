@@ -43,6 +43,7 @@ from screener_builder import (
     validate_spec_params,
 )
 from tool_promoter import APPROVED_DIR, STAGING_DIR, validate_staged_tool
+from tl_tools.core.db import open_db
 
 SCOUT_MEMOS_DIR = config.DATA_DIR / "scout_memos"
 BACKLOG_PATH = config.DATA_DIR / "curiosity_backlog.json"
@@ -186,15 +187,21 @@ CURIOSITY_HYPOTHESES: tuple[SmartScreenerSpec, ...] = (
 )
 
 
-def _load_backlog(path: Path | None = None) -> dict[str, dict[str, Any]]:
+def _load_backlog_checked(path: Path | None = None) -> tuple[dict[str, dict[str, Any]], list[str]]:
     fp = path or BACKLOG_PATH
     if not fp.is_file():
-        return {}
+        return {}, []
     try:
         raw = json.loads(fp.read_text(encoding="utf-8"))
-        return raw if isinstance(raw, dict) else {}
-    except Exception:
-        return {}
+    except Exception as exc:
+        return {}, [f"curiosity_backlog.json: invalid JSON ({type(exc).__name__})"]
+    if not isinstance(raw, dict):
+        return {}, ["curiosity_backlog.json: expected JSON object"]
+    return raw, []
+
+
+def _load_backlog(path: Path | None = None) -> dict[str, dict[str, Any]]:
+    return _load_backlog_checked(path)[0]
 
 
 def _save_backlog(backlog: dict[str, dict[str, Any]], path: Path | None = None) -> None:
@@ -206,16 +213,20 @@ def _save_backlog(backlog: dict[str, dict[str, Any]], path: Path | None = None) 
 def audit_journal(db_path: Path | None = None) -> dict[str, Any]:
     fp = db_path or DEFAULT_JOURNAL_DB
     if not fp.is_file():
-        return {"present": False, "total": 0}
+        return {"present": False, "total": 0, "errors": []}
     try:
-        with sqlite3.connect(str(fp)) as conn:
-            conn.row_factory = sqlite3.Row
+        with open_db(fp) as conn:
             rows = conn.execute(
                 "SELECT track, action, quality_grade, entry_timing, user_decision, is_bfsi, biggest_risk, revisit_trigger "
                 "FROM journal_entries"
             ).fetchall()
     except Exception as exc:
-        return {"present": True, "error": type(exc).__name__, "total": 0}
+        return {
+            "present": True,
+            "error": type(exc).__name__,
+            "errors": [f"journal.db: {type(exc).__name__}: {exc}"],
+            "total": 0,
+        }
 
     tracks = Counter(r["track"] or "unknown" for r in rows)
     actions = Counter(r["action"] or "unknown" for r in rows)
@@ -233,22 +244,28 @@ def audit_journal(db_path: Path | None = None) -> dict[str, Any]:
         "decisions": dict(decisions),
         "bfsi_count": sum(1 for r in rows if r["is_bfsi"]),
         "open_radar_count": open_radar,
+        "errors": [],
     }
 
 
 def audit_reports(exports_dir: Path | None = None, limit: int = 10) -> dict[str, Any]:
     d = exports_dir or config.EXPORTS_DIR
     if not d.is_dir():
-        return {"count": 0, "data_gaps": {}, "verifier_flags": 0, "stale_new_zero": 0, "avg_pages_used": None}
+        return {"count": 0, "data_gaps": {}, "verifier_flags": 0, "stale_new_zero": 0, "avg_pages_used": None, "errors": []}
 
     files = sorted(d.glob("report_*.md"), reverse=True)[:limit]
     gap_counter: Counter[str] = Counter()
     verifier_flags = 0
     stale_new_zero = 0
     page_usages: list[int] = []
+    errors: list[str] = []
 
     for fp in files:
-        txt = fp.read_text(encoding="utf-8", errors="ignore")
+        try:
+            txt = fp.read_text(encoding="utf-8", errors="ignore")
+        except Exception as exc:
+            errors.append(f"{fp.name}: read failed ({type(exc).__name__})")
+            continue
         if re.search(r"NEW\s*=\s*0\b", txt):
             stale_new_zero += 1
         pm = re.search(r"Page Budget:\s*(\d+)\s*/\s*(\d+)", txt)
@@ -275,18 +292,25 @@ def audit_reports(exports_dir: Path | None = None, limit: int = 10) -> dict[str,
         "verifier_flags": verifier_flags,
         "stale_new_zero": stale_new_zero,
         "avg_pages_used": round(sum(page_usages) / len(page_usages), 1) if page_usages else None,
+        "errors": errors,
     }
 
 
 def audit_cache(db_path: Path | None = None) -> dict[str, Any]:
     fp = db_path or DEFAULT_CACHE_DB
     if not fp.is_file():
-        return {"present": False, "total_keys": 0, "prefixes": {}, "size_kb": 0.0}
+        return {"present": False, "total_keys": 0, "prefixes": {}, "size_kb": 0.0, "errors": []}
     try:
-        with sqlite3.connect(str(fp)) as conn:
+        with open_db(fp, row_factory=False) as conn:
             rows = conn.execute("SELECT key FROM cache_entries").fetchall()
-    except Exception:
-        return {"present": True, "total_keys": 0, "prefixes": {}, "size_kb": round(fp.stat().st_size / 1024, 1)}
+    except Exception as exc:
+        return {
+            "present": True,
+            "total_keys": 0,
+            "prefixes": {},
+            "size_kb": round(fp.stat().st_size / 1024, 1),
+            "errors": [f"cache.db: {type(exc).__name__}: {exc}"],
+        }
 
     prefixes = Counter(str(r[0]).split(":", 1)[0] for r in rows)
     return {
@@ -294,6 +318,7 @@ def audit_cache(db_path: Path | None = None) -> dict[str, Any]:
         "total_keys": len(rows),
         "prefixes": dict(prefixes),
         "size_kb": round(fp.stat().st_size / 1024, 1),
+        "errors": [],
     }
 
 
@@ -306,17 +331,22 @@ def audit_unused_factor_categories(
     s_dir = specs_dir or SPECS_DIR
     used_params: set[str] = set()
     existing_specs: list[str] = []
+    errors: list[str] = []
     if s_dir.is_dir():
         for fp in s_dir.glob("*.json"):
             existing_specs.append(fp.stem)
             try:
                 data = json.loads(fp.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    errors.append(f"{fp.name}: expected JSON object")
+                    continue
                 used_params.update(data.get("required_columns") or [])
                 q = str(data.get("trendlyne_query") or "")
                 for p_name in catalog:
                     if p_name in q:
                         used_params.add(p_name)
-            except Exception:
+            except Exception as exc:
+                errors.append(f"{fp.name}: invalid JSON ({type(exc).__name__})")
                 continue
 
     cat_total: Counter[str] = Counter()
@@ -333,6 +363,7 @@ def audit_unused_factor_categories(
         "used_param_count": sum(1 for n in catalog if n in used_params),
         "existing_specs": sorted(existing_specs),
         "unexplored_categories": unexplored,
+        "errors": errors,
     }
 
 
@@ -423,20 +454,30 @@ def build_deterministic_tool_gaps(
     return gaps[:4]
 
 
-def _check_playbook_hygiene(playbook_path: Path | None = None) -> list[str]:
+def _check_playbook_hygiene_checked(playbook_path: Path | None = None) -> tuple[list[str], list[str]]:
     fp = playbook_path or (config.DATA_DIR / "playbook.json")
     if not fp.is_file():
-        return []
+        return [], []
     notes: list[str] = []
+    errors: list[str] = []
     try:
         items = json.loads(fp.read_text(encoding="utf-8"))
-        for entry in items if isinstance(items, list) else []:
-            rule = str(entry.get("rule", ""))
-            if re.search(r"\bQoQ\b", rule, re.I) and "YoY" not in rule:
-                notes.append(f"Review playbook rule using QoQ without YoY seasonality guard: \"{rule}\"")
-    except Exception:
-        pass
-    return notes
+    except Exception as exc:
+        return [], [f"playbook.json: invalid JSON ({type(exc).__name__})"]
+    if not isinstance(items, list):
+        errors.append("playbook.json: expected JSON list")
+        return [], errors
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        rule = str(entry.get("rule", ""))
+        if re.search(r"\bQoQ\b", rule, re.I) and "YoY" not in rule:
+            notes.append(f"Review playbook rule using QoQ without YoY seasonality guard: \"{rule}\"")
+    return notes, errors
+
+
+def _check_playbook_hygiene(playbook_path: Path | None = None) -> list[str]:
+    return _check_playbook_hygiene_checked(playbook_path)[0]
 
 
 def _active_catalog_path(full: bool = False) -> Path:
@@ -445,16 +486,24 @@ def _active_catalog_path(full: bool = False) -> Path:
     return PARAM_CATALOG_PATH
 
 
-def load_research_library(path: Path | None = None) -> list[dict[str, Any]]:
+def load_research_library_checked(path: Path | None = None) -> tuple[list[dict[str, Any]], list[str]]:
     fp = path or RESEARCH_LIBRARY_PATH
     if not fp.is_file():
-        return []
+        return [], []
     try:
         raw = json.loads(fp.read_text(encoding="utf-8"))
-        fws = raw.get("frameworks", []) if isinstance(raw, dict) else []
-        return [f for f in fws if isinstance(f, dict) and f.get("id")]
-    except Exception:
-        return []
+    except Exception as exc:
+        return [], [f"research_library.json: invalid JSON ({type(exc).__name__})"]
+    if not isinstance(raw, dict):
+        return [], ["research_library.json: expected JSON object"]
+    fws = raw.get("frameworks", [])
+    if not isinstance(fws, list):
+        return [], ["research_library.json: 'frameworks' must be a list"]
+    return [f for f in fws if isinstance(f, dict) and f.get("id")], []
+
+
+def load_research_library(path: Path | None = None) -> list[dict[str, Any]]:
+    return load_research_library_checked(path)[0]
 
 
 def _pct(num: int | float, den: int | float) -> float:
@@ -555,7 +604,12 @@ def _propose_dynamic_spec_with_llm(
         from langchain_core.messages import HumanMessage, SystemMessage
         from langchain_google_genai import ChatGoogleGenerativeAI
 
-        llm = ChatGoogleGenerativeAI(model=config.MODELS["commander"], google_api_key=api_key)
+        llm = ChatGoogleGenerativeAI(
+            model=config.MODELS["commander"],
+            google_api_key=api_key,
+            request_timeout=float(config.LIMITS.get("llm_timeout_sec", 30)),
+            retries=0,
+        )
         chain = llm.with_structured_output(SmartScreenerSpec)
         sys_msg = SystemMessage(
             content=(
@@ -609,7 +663,12 @@ def _synthesize_with_llm(audit_bundle: dict[str, Any]) -> ScoutSynthesis | None:
         from langchain_core.messages import HumanMessage, SystemMessage
         from langchain_google_genai import ChatGoogleGenerativeAI
 
-        llm = ChatGoogleGenerativeAI(model=config.MODELS["commander"], google_api_key=api_key)
+        llm = ChatGoogleGenerativeAI(
+            model=config.MODELS["commander"],
+            google_api_key=api_key,
+            request_timeout=float(config.LIMITS.get("llm_timeout_sec", 30)),
+            retries=0,
+        )
         chain = llm.with_structured_output(ScoutSynthesis)
         sys_msg = SystemMessage(
             content=(
@@ -626,21 +685,30 @@ def _synthesize_with_llm(audit_bundle: dict[str, Any]) -> ScoutSynthesis | None:
         return None
 
 
-def _load_cached_superstars(cache_db: Path | None = None) -> list[dict[str, str]]:
+def _load_cached_superstars_checked(cache_db: Path | None = None) -> tuple[list[dict[str, str]], list[str]]:
     """Read cached Trendlyne Superstar moves (0 browser loads, 0 tokens)."""
     fp = cache_db or DEFAULT_CACHE_DB
     if not fp.is_file():
-        return []
+        return [], []
     try:
-        with sqlite3.connect(str(fp)) as conn:
+        with open_db(fp, row_factory=False) as conn:
             row = conn.execute("SELECT payload_json FROM cache_entries WHERE key = 'superstars:latest'").fetchone()
-        if not row:
-            return []
+    except Exception as exc:
+        return [], [f"cache.db superstars read failed ({type(exc).__name__})"]
+    if not row:
+        return [], []
+    try:
         data = json.loads(row[0])
-        moves = data.get("moves") if isinstance(data, dict) else []
-        return [m for m in moves if m.get("recently_bought")][:6]
-    except Exception:
-        return []
+    except Exception as exc:
+        return [], [f"cache.db superstars payload invalid JSON ({type(exc).__name__})"]
+    moves = data.get("moves") if isinstance(data, dict) else []
+    if not isinstance(moves, list):
+        return [], ["cache.db superstars payload 'moves' must be a list"]
+    return [m for m in moves if isinstance(m, dict) and m.get("recently_bought")][:6], []
+
+
+def _load_cached_superstars(cache_db: Path | None = None) -> list[dict[str, str]]:
+    return _load_cached_superstars_checked(cache_db)[0]
 
 
 def run_scout(
@@ -662,18 +730,29 @@ def run_scout(
     save_memo: bool = True,
 ) -> dict[str, Any]:
     """Run the offline curiosity & efficiency scout and optionally stage draft screeners."""
+    audit_errors: list[str] = []
     journal = audit_journal(journal_db)
+    audit_errors.extend(journal.get("errors") or [])
     reports = audit_reports(exports_dir)
+    audit_errors.extend(reports.get("errors") or [])
     cache = audit_cache(cache_db)
+    audit_errors.extend(cache.get("errors") or [])
     coverage = audit_unused_factor_categories(specs_dir=specs_dir, max_tier=max_tier)
+    audit_errors.extend(coverage.get("errors") or [])
     full_path = _active_catalog_path(full=True)
     full_catalog_size = len(load_param_catalog(max_tier=max_tier, catalog_path=full_path))
-    playbook_notes = _check_playbook_hygiene()
+    playbook_notes, playbook_errors = _check_playbook_hygiene_checked()
+    audit_errors.extend(playbook_errors)
     det_gaps = build_deterministic_tool_gaps(journal, reports, coverage)
     latest_regime = _detect_latest_regime(exports_dir)
 
-    backlog = _load_backlog(backlog_path)
-    frameworks = load_research_library(research_library_path)
+    backlog, backlog_errors = _load_backlog_checked(backlog_path)
+    audit_errors.extend(backlog_errors)
+    frameworks, library_errors = load_research_library_checked(research_library_path)
+    audit_errors.extend(library_errors)
+    superstar_buys, superstar_errors = _load_cached_superstars_checked(cache_db)
+    audit_errors.extend(superstar_errors)
+    audit_errors = list(dict.fromkeys(audit_errors))
     ranked_frameworks = rank_research_frameworks(
         frameworks,
         regime=latest_regime,
@@ -725,13 +804,14 @@ def run_scout(
             fresh.insert(0, dyn)
 
     audit_bundle = {
+        "errors": audit_errors,
         "latest_regime": latest_regime,
         "journal": journal,
         "reports": reports,
         "cache": cache,
         "coverage": {**coverage, "full_catalog_size": full_catalog_size},
         "metrics_pct": metrics_pct,
-        "superstar_buys": _load_cached_superstars(cache_db),
+        "superstar_buys": superstar_buys,
         "top_research_frameworks": [
             {"id": fw["id"], "name": fw["name"], "track": fw["track"], "source_basis": fw["source_basis"]}
             for fw in ranked_frameworks[:3]
@@ -807,6 +887,7 @@ def run_scout(
 
     return {
         "audit": audit_bundle,
+        "errors": audit_errors,
         "llm_used": synthesis is not None,
         "dynamic_generated": [s.name for s, _ in dynamic_specs],
         "fresh_hypotheses": [s.name for s in fresh],
@@ -841,6 +922,11 @@ def _render_memo_markdown(
         f"- **Catalog Coverage**: {cov.get('used_param_count', 0)}/{cov.get('catalog_size', 0)} curated (`{mpct.get('catalog_coverage_pct', 0)}%`) | Full Eligible (`No`+`Basic Plan`): {cov.get('full_catalog_size', 0)} (`{mpct.get('full_catalog_coverage_pct', 0)}%`)",
         "",
     ]
+    if audit.get("errors"):
+        lines.append("### Audit Errors / Warnings (Visibility)")
+        for err in audit["errors"]:
+            lines.append(f"- {err}")
+        lines.append("")
     if audit.get("top_research_frameworks"):
         lines.append("### Top Evidence-Backed Frameworks for Current Regime")
         for fw in audit["top_research_frameworks"]:
@@ -910,6 +996,10 @@ def _render_memo_markdown(
 
 
 def main() -> int:
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
     parser = argparse.ArgumentParser(description="Offline Platform Scout (curiosity, gaps & tool ideas)")
     parser.add_argument("--offline", action="store_true", help="Deterministic 0-token audit only (skip LLM)")
     parser.add_argument("--stage-top", type=int, default=0, help="Stage up to N fresh validated screener drafts")

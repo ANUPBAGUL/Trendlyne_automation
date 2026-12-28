@@ -112,7 +112,7 @@ def test_commander_guardrail_overrides_out_of_playbook_screener():
     # SIDEWAYS_CHOP has stance='NEUTRAL' (defensive=False) — matrix must STILL block momentum_breakout!
     app = graph.build_graph(
         commander_chain=_FakeChain(),
-        screener_fn=lambda key, url, filters: [],
+        screener_fn=lambda _url, _filters, **_kwargs: [],
         snapshot_fn=lambda ticker, stock_name=None: {"ticker": ticker, "url": "https://trendlyne.com/equity/1/X/x/"},
         market_pulse_fn=lambda: {
             "indices": {"NIFTY50": "+0.1%"},
@@ -143,6 +143,7 @@ def test_commander_guardrail_overrides_out_of_playbook_screener():
     logs = "\n".join(res.get("execution_logs") or [])
     assert res["selected_screener"] != "momentum_breakout"
     assert "regime_matrix (SIDEWAYS_CHOP) guardrail overrode" in logs
+    assert "[screener] ERROR" not in logs
 
 
 def test_mmi_euphoria_sizes_down_instead_of_blocking_breakout():

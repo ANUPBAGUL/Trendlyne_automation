@@ -53,6 +53,7 @@ class ResearchState(TypedDict):
     deep_snapshots: list[dict]           # 3-5 compact snapshots (<=2,500 chars max each)
     needs_retry: bool                    # True if Pass 1 triggered Pass 2 ("backup_value")
     llm_fallback_used: bool              # True when Analyst used deterministic fallback (suppresses retry)
+    llm_usage: dict                      # calls/attempts/retries/timeouts/elapsed_ms + provider tokens when reported
     evaluations: list[dict]              # Structured analyst evaluations (merged across passes)
     proposed_actions: list[dict]         # [{ticker, stock_name, action, watchlist, conviction_score, thesis, risks}]
     execution_logs: list[str]            # Audit strings from executor or cancellation
@@ -113,7 +114,7 @@ State is persisted to `data/checkpoints.db` via LangGraph **`SqliteSaver`** so r
 
 To research top-down like a human **without** bloating daily tokens or risking account flags, v2 splits daily runtime roles from offline improvement roles:
 
-### Daily Runtime Roles (2–4 LLM calls, ~2.5k–5k tokens total)
+### Daily Runtime Roles (2–4 LLM calls, ~8k–15k tokens/scan observed (e.g., 12,363 tokens on 2026-12-28))
 
 | Role | Purpose | Key Guardrails |
 | --- | --- | --- |
@@ -192,7 +193,8 @@ Runs in pure Python immediately after `Analyst / Critic` (**0 tokens** on clean 
     - **Phase 2 — Bi-Temporal Memory & Read-Only Sync Diff (`tl_tools/core/pit.py`, `tl_tools/core/sync_diff.py`)**: Append-only `data/pit_snapshots.db` (`valid_time` + `knowledge_time`, SHA-256 dedupe, strict `as_of` queries, Windows `conn.close()` context manager, test-isolated beside `journal.db_path`), screener schema drift (with CSV abbreviation aliases), live read-only Watchlist Diff (`/portfolio/show/Watchlist/default/`), `GET /api/atlas`, `POST /api/sync/diff`, and **Curiosity & Tools → Trendlyne Semantic Atlas, PIT Memory & Sync Diff** card.
     - **Phase 3 — Track B Mirrors, Divergence Engine & Shadow Runner (`tl_tools/core/divergence.py`, `tl_tools/approved/swot_checklist.py`, `tl_tools/approved/discover_bank.py`, `shadow_runner.py`)**: `compute_pit_velocities()`, 6 deterministic setup/trap archetypes (`HIDDEN_ACCUMULATION`, `PEAD_REVISION_IGNITION`, `QUALITY_RESET_WITH_FLOOR`, `DISTRIBUTED_TRAP`, `CONCALL_TONE_BREAK`, `REGIME_LEADER_ROTATION`), live-verified SWOT/Checklist (`24h` TTL) & Concalls (`7d` TTL), parameterized `/discover/?search_phrase=` Query Bank (`4h` TTL), and side-effect-suppressed `shadow_runner.py` (`data/shadow_runs.jsonl`).
     - **Phase 4 — HITL Stock Notes Mirror & Attribution (`tl_tools/approved/stock_notes.py`, `tl_tools/core/attribution.py`)**: Idempotent `[AI-DESK:<thread_id>]` thesis/stop/tripwire mirror targeting live-verified `/member/diary/modal/{id}/{ticker}/{slug}/` (`confirm=False` dry-run default), honest `GET /api/attribution` (`INSUFFICIENT_MATURED_DATA` until `>= 30` matured reviews), and **Journal & Edge → Feature Attribution, Ablation & Shadow Lab** card.
-  - **Current baseline**: **`252 passed, 2 warnings`** (offline `pytest`).
+  - **Hardening Phases 0–7 (`Dec 28, 2026`)**: Tracked clean-clone test fixtures; fail-closed ASM/GSM + explicit snapshot parse statuses; Radar floor `min_conviction_for_radar=5` with verifier-downgraded picks report-only; top-2 finalist `financials` + `shareholding` enrichment inside page budget; watchlist DOM fail-closed with zero fallback clicks; idempotent journal/PIT writes; strict loopback Host/Origin checks + `confirm=true` mutations; staged tool `test_tool.py` AST audit + exact bundle allowlist (documented as guardrail, not an OS sandbox) + PDF/browser redirect guards; single-stock quant-layer parity + guarded bench audit date + freshness scope; Scout/loader/attribution corrupt-input error surfacing; explicit LLM request timeout (`llm_timeout_sec=30`, SDK retries disabled) and call/attempt/retry/timeout/latency/token accounting persisted to reports and `scan_quality`.
+  - **Current baseline**: **`362 passed, 2 warnings`** (offline `pytest`, workspace + clean clone).
 
 ---
 
@@ -208,6 +210,7 @@ Skip cloud weight fine-tuning until 500+ verified `(evidence → verdict → for
 
 ## Rate-Limit & Failure Policy
 
+- **LLM timeout/accounting**: Providers are configured with `request_timeout/timeout = config.LIMITS["llm_timeout_sec"]` (`30s`) and SDK retries disabled; `invoke_with_backoff()` uses `llm_max_retries`/`llm_backoff_base_sec` and records `calls`, `attempts`, `retries`, `timeouts`, `elapsed_ms`, and provider token counts when exposed in `llm_usage` (report line + `scan_quality` columns; honest `tokens=n/a` when a provider does not report usage).
 - **Groq HTTP 429 / Timeout** → automatic fallback to `gemini-3.1-flash-lite` via `.with_fallbacks([gemini_flash])`.
 - **Gemini HTTP 429 / Timeout** → brief backoff; on persistent failure, save deterministic `pandas` shortlist report to `exports/` so no scan is wasted.
 - **Playwright Auth / CAPTCHA** → immediate graceful pause with clear console message + optional Telegram alert (`"Please sign into Trendlyne in the debug Chrome window."`).

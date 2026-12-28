@@ -100,7 +100,7 @@ def test_attribution_honest_immature_vs_matured_edge(tmp_path: Path):
 
 
 def test_api_attribution_endpoint():
-    client = TestClient(ui_server.app)
+    client = TestClient(ui_server.app, base_url="http://127.0.0.1:8765")
     r = client.get("/api/attribution")
     assert r.status_code == 200
     d = r.json()

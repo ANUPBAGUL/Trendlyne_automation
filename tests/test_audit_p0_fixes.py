@@ -221,7 +221,7 @@ def test_ui_story_new_badge_stream_prune_and_origin_guard():
         ui_server._ACTIVE_STREAMS.pop("still_running", None)
 
     # Cross-origin POST rejected; loopback & headerless POSTs allowed
-    client = TestClient(ui_server.app)
+    client = TestClient(ui_server.app, base_url="http://127.0.0.1:8765")
     r_bad = client.post(
         "/api/runs/fake/decision",
         json={"decision": "decline", "confirm": False},
@@ -309,7 +309,7 @@ def test_open_radar_uses_latest_verdict_per_ticker(tmp_path: Path):
 
 
 def test_ui_api_exposes_honest_curiosity_journal_and_app_js_wiring():
-    client = TestClient(ui_server.app)
+    client = TestClient(ui_server.app, base_url="http://127.0.0.1:8765")
 
     cur = client.get("/api/curiosity").json()
     assert "unpromoted_staged_count" in cur

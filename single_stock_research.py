@@ -29,6 +29,7 @@ import tools
 from tl_tools.approved import asm_gsm_guard, nse_announcements, stock_section, upcoming_events, upstox_data
 from tl_tools.core.cache import TTLCache
 from tl_tools.core.journal import ResearchJournal
+from tl_tools.core.net import prefer_ipv4_if_enabled
 from tl_tools.core.rules import (
     check_red_flags,
     classify_quality_and_timing,
@@ -36,6 +37,7 @@ from tl_tools.core.rules import (
     compute_market_regime,
     compute_news_reaction_flag,
 )
+from tl_tools.core.scoring import apply_quant_layer
 from tl_tools.core.verifier import verify_batch
 
 
@@ -57,6 +59,9 @@ def _format_single_report_md(result: dict[str, Any]) -> str:
     ]
     if result.get("snapshot_url"):
         lines.append(f"**Trendlyne URL**: {result['snapshot_url']}")
+    llm_usage_md = graph._format_llm_usage_markdown(result.get("llm_usage"))
+    if llm_usage_md:
+        lines.append(llm_usage_md)
     lines.append("")
 
     if ev:
@@ -85,7 +90,7 @@ def _format_single_report_md(result: dict[str, Any]) -> str:
             f"RSI `{ut.get('rsi_14')}` | MACD `{ut.get('macd')}` | Vol20d `{ut.get('vol_ratio_20d')}x` | "
             f"RS1M `{ut.get('rs_vs_nifty_1m')}%`"
         )
-    fin_m = (fin.get("metrics") or {}) if isinstance(fin.get("metrics"), dict) else fin
+    fin_m = stock_section.financials_to_metrics(fin) if fin else {}
     sh_pct = (sh.get("latest_pct") or {}) if isinstance(sh.get("latest_pct"), dict) else sh
     if fin:
         r_yoy = fin_m.get("revenue_yoy_pct")
@@ -118,8 +123,13 @@ def _format_single_report_md(result: dict[str, Any]) -> str:
     if bsz and bsz.get("current_pe") is not None:
         lines.append(
             f"- **Buy/Sell Zone**: PE `{bsz.get('current_pe')}` vs 5Y avg `{bsz.get('avg_5y_pe')}` "
-            f"(fwd `{bsz.get('forward_pe')}`, `{bsz.get('pe_vs_5y_avg_pct')}%`) — {bsz.get('verdict', '')}"
+            f"(fwd `{bsz.get('forward_pe')}`, `{bsz.get('pe_vs_5y_avg_pct')}%`) - {bsz.get('verdict', '')}"
         )
+    if result.get("filings_summary"):
+        src = result.get("filings_source") or "exchange"
+        lines.append(f"- **Filings ({src})**: {str(result['filings_summary'])[:320]}")
+    if result.get("top_pdf_excerpt"):
+        lines.append(f"- **Filing Excerpt**: {str(result['top_pdf_excerpt'])[:360]}")
     if flags:
         lines.extend(["", "## Deterministic Red Flags & Guards"])
         for f in flags:
@@ -142,7 +152,30 @@ def _format_single_report_md(result: dict[str, Any]) -> str:
             f"- Passed: `{ver.get('passed')}` | Downgraded: `{ver.get('action_downgraded')}` | "
             f"Reasons: `{', '.join(ver.get('gate_reasons') or []) or 'none'}`"
         )
+    warnings = result.get("warnings") or []
+    if warnings:
+        lines.extend(["", "## Warnings & Data Gaps"])
+        for w in warnings:
+            lines.append(f"- {w}")
     return "\n".join(lines) + "\n"
+
+
+def _resolve_bse_code(
+    sym: str,
+    csv_row: dict[str, Any] | None = None,
+    snapshot: dict[str, Any] | None = None,
+) -> str | None:
+    """Resolve BSE scrip code from screener row or snapshot header for official filings."""
+    row = csv_row or {}
+    snap = snapshot or {}
+    raw = (
+        row.get("BSE Code")
+        or row.get("BSE code")
+        or snap.get("bse_code")
+        or (sym if str(sym or "").isdigit() else "")
+    )
+    digits = re.sub(r"\D+", "", str(raw or "").split(".")[0])
+    return digits or None
 
 
 def research_single_stock(
@@ -203,6 +236,10 @@ def research_single_stock(
         for sec_name in ("financials", "shareholding", "buy_sell_zone"):
             try:
                 sec_res = sec_caller(eq_url, sec_name) or {}
+                if sec_res.get("status") != "ok":
+                    if sec_res:
+                        warnings.append(f"Section {sec_name} unavailable (status={sec_res.get('status', 'unknown')}).")
+                    continue
                 if sec_name == "financials":
                     financials = sec_res
                 elif sec_name == "shareholding":
@@ -247,11 +284,29 @@ def research_single_stock(
 
     # 5. Primary-source BSE/NSE announcements
     filings: dict[str, Any] = {}
-    fil_caller = filings_fn or (lambda t: nse_announcements.fetch_stock_announcements(t, cache=cache))
+    bse_code = _resolve_bse_code(sym, csv_row, snapshot)
+    if filings_fn is not None:
+        fil_caller = filings_fn
+    else:
+        fil_caller = lambda t: nse_announcements.fetch_stock_announcements(
+            t, bse_code=bse_code, cache=cache
+        )
     try:
         filings = fil_caller(sym) or {}
-        if filings.get("announcements") or filings.get("risk_alerts"):
-            snapshot["red_flag_filings"] = filings.get("risk_alerts") or []
+        ann_items = filings.get("filings") or filings.get("announcements") or []
+        risk_items = filings.get("red_flag_filings") or filings.get("risk_alerts") or []
+        if ann_items or risk_items:
+            if risk_items:
+                snapshot["red_flag_filings"] = risk_items
+            if filings.get("summary"):
+                snapshot["filings_summary"] = str(filings["summary"])[:500]
+            if filings.get("top_pdf_excerpt"):
+                snapshot["top_pdf_excerpt"] = (
+                    f"[{filings.get('top_pdf_category', 'FILING')} {filings.get('top_pdf_date', '')}] "
+                    f"{str(filings['top_pdf_excerpt'])[:600]}"
+                )
+            if filings.get("concall_highlights"):
+                snapshot["concall_highlights"] = filings["concall_highlights"]
             sources.append("filings")
             sources.append("announcements")
     except Exception as exc:
@@ -260,16 +315,22 @@ def research_single_stock(
     # 6. Extra cached situational-awareness parity guards (ASM/GSM, NSE events, sector rotation, bench crowding)
     live_mode = snapshot_fn is None
     surveillance: dict[str, Any] | None = None
+    surveillance_status: str | None = None
     if surveillance_fn is not None:
         surveillance = surveillance_fn(sym)
+        surveillance_status = "ok"
     elif live_mode:
         try:
             asm_cached = asm_gsm_guard.get_asm_gsm_list(cache=cache)
             surveillance = asm_gsm_guard.check_ticker_surveillance(sym, asm_cached)
-            if asm_cached.get("status") == "ok":
+            surveillance_status = asm_gsm_guard.surveillance_status(asm_cached)
+            if surveillance_status == "ok":
                 sources.append("asm_gsm")
+            else:
+                warnings.append(f"ASM/GSM surveillance unavailable ({surveillance_status}); actionable adds blocked.")
         except Exception as exc:
-            warnings.append(f"ASM/GSM check skipped ({type(exc).__name__})")
+            surveillance_status = "unavailable"
+            warnings.append(f"ASM/GSM surveillance unavailable ({type(exc).__name__}); actionable adds blocked.")
 
     ue_list: list[dict[str, Any]] = []
     if upcoming_events_fn is not None:
@@ -329,15 +390,18 @@ def research_single_stock(
         )
     # Flatten nested stock_section['metrics'] & ['latest_pct'] so check_red_flags sees real YoY/pledge values!
     fin_flat = dict(financials)
-    if isinstance(financials.get("metrics"), dict):
-        fin_flat.update(financials["metrics"])
+    for key, val in stock_section.financials_to_metrics(financials).items():
+        fin_flat.setdefault(key, val)
     sh_flat = dict(shareholding)
-    if isinstance(shareholding.get("latest_pct"), dict):
-        lp = shareholding["latest_pct"]
-        if lp.get("promoter") is not None:
-            sh_flat.setdefault("promoter_pct", lp["promoter"])
-        if lp.get("fii") is not None:
-            sh_flat.setdefault("fii_pct", lp["fii"])
+    if isinstance(shareholding, dict):
+        for key, val in stock_section.shareholding_to_metrics(shareholding).items():
+            sh_flat.setdefault(key, val)
+        if isinstance(shareholding.get("latest_pct"), dict):
+            lp = shareholding["latest_pct"]
+            if lp.get("promoter") is not None:
+                sh_flat.setdefault("promoter_pct", lp["promoter"])
+            if lp.get("fii") is not None:
+                sh_flat.setdefault("fii_pct", lp["fii"])
 
     bundle = {
         "ticker": sym,
@@ -352,6 +416,8 @@ def research_single_stock(
         "sector_rotation": sec_rot,
         "book_context": book_ctx,
     }
+    if surveillance_status is not None:
+        bundle["surveillance_status"] = surveillance_status
     red_flags = check_red_flags(bundle)
     classification = classify_quality_and_timing(bundle, red_flags)
     bundle["red_flags"] = red_flags
@@ -361,6 +427,16 @@ def research_single_stock(
     evaluation: dict[str, Any] = {}
     verification: dict[str, Any] = {}
     mode = "deterministic_only"
+    llm_usage: dict[str, Any] = {}
+
+    def _apply_single_quant(eval_item: dict[str, Any]) -> dict[str, Any]:
+        if not eval_item:
+            return eval_item
+        try:
+            return apply_quant_layer(eval_item, bundle, regime=active_regime, horizon=hz)
+        except Exception as exc:
+            warnings.append(f"Quant layer skipped ({type(exc).__name__}).")
+            return eval_item
 
     if use_llm:
         a_chain = analyst_chain if analyst_chain is not None else graph._get_analyst_chain()
@@ -368,13 +444,29 @@ def research_single_stock(
             compact = {
                 sym: {
                     "metrics": {k: v for k, v in metrics.items() if v not in (None, "")},
-                    "snapshot": {k: v for k, v in snapshot.items() if k in ("url", "stock_name", "dvm_summary", "technicals_summary", "news_reaction")},
+                    "snapshot": {
+                        k: v
+                        for k, v in snapshot.items()
+                        if k in (
+                            "url",
+                            "stock_name",
+                            "sector",
+                            "dvm_summary",
+                            "technicals_summary",
+                            "news_reaction",
+                            "filings_summary",
+                            "top_pdf_excerpt",
+                            "concall_highlights",
+                            "red_flag_filings",
+                        )
+                    },
                     "financials": financials,
                     "shareholding": shareholding,
                     "buy_sell_zone": buy_sell_zone,
                     "upstox_tech": upstox_tech,
-                    "filings": (filings.get("announcements") or [])[:4],
+                    "filings": (filings.get("filings") or filings.get("announcements") or [])[:4],
                     "surveillance": surveillance,
+                    "surveillance_status": surveillance_status,
                     "upcoming_events": ue_list,
                     "book_context": book_ctx,
                     "red_flags": red_flags,
@@ -396,23 +488,37 @@ def research_single_stock(
                 )
             )
             human_msg = HumanMessage(content=f"Evidence bundle:\n{graph.wrap_untrusted_data(compact)}")
+            a_tracker = graph.LLMUsageTracker()
+            a_stats: dict[str, Any] = {}
             try:
-                batch = graph.invoke_with_backoff(a_chain, [sys_msg, human_msg])
+                batch = graph.invoke_with_backoff(
+                    a_chain,
+                    [sys_msg, human_msg],
+                    usage_tracker=a_tracker,
+                    stats_out=a_stats,
+                )
                 if batch.evaluations:
                     evaluation = batch.evaluations[0].model_dump()
                     evaluation["ticker"] = sym
                     evaluation["quality_grade"] = classification["quality_grade"]
                     evaluation["entry_timing"] = classification["entry_timing"]
                     evaluation["track"] = evaluation.get("track") or classification["track"]
+                    evaluation = _apply_single_quant(evaluation)
                     mode = "llm"
             except Exception as exc:
                 warnings.append(f"Analyst LLM fallback ({type(exc).__name__})")
+            if a_stats:
+                llm_usage = graph._merge_llm_usage(llm_usage, "analyst", a_stats, a_tracker)
 
         # Critic pass (grounded with full evidence!)
         critic_map: dict[str, dict[str, Any]] = {}
+        critic_unavailable_for_eval = False
         if evaluation and mode == "llm":
             c_chain = critic_chain if critic_chain is not None else graph._get_critic_chain()
-            if c_chain is not None:
+            if c_chain is None:
+                critic_unavailable_for_eval = True
+                warnings.append("Critic review unavailable (critic chain not configured); actionable adds blocked.")
+            else:
                 c_sys = SystemMessage(
                     content=(
                         "You are an independent Red-Team Critic reviewing grounded Indian equity evidence. "
@@ -425,8 +531,15 @@ def research_single_stock(
                 c_hum = HumanMessage(
                     content=f"Evaluate:\n{graph.wrap_untrusted_data({sym: {'eval': evaluation, 'metrics': metrics, 'financials': financials, 'shareholding': shareholding, 'upstox_tech': upstox_tech, 'surveillance': surveillance, 'upcoming_events': ue_list, 'book_context': book_ctx, 'red_flags': red_flags}})}"
                 )
+                c_tracker = graph.LLMUsageTracker()
+                c_stats: dict[str, Any] = {}
                 try:
-                    c_batch = graph.invoke_with_backoff(c_chain, [c_sys, c_hum])
+                    c_batch = graph.invoke_with_backoff(
+                        c_chain,
+                        [c_sys, c_hum],
+                        usage_tracker=c_tracker,
+                        stats_out=c_stats,
+                    )
                     for a in c_batch.assessments:
                         if str(a.ticker).upper() == sym:
                             critic_map[sym] = a.model_dump()
@@ -436,7 +549,13 @@ def research_single_stock(
                             if a.revisit_trigger and not evaluation.get("revisit_trigger"):
                                 evaluation["revisit_trigger"] = a.revisit_trigger
                 except Exception as exc:
-                    warnings.append(f"Critic LLM skipped ({type(exc).__name__})")
+                    critic_unavailable_for_eval = True
+                    warnings.append(f"Critic LLM failed ({type(exc).__name__}); actionable adds blocked.")
+                if c_stats:
+                    llm_usage = graph._merge_llm_usage(llm_usage, "critic", c_stats, c_tracker)
+                if c_chain is not None and sym not in critic_map and not critic_unavailable_for_eval:
+                    critic_unavailable_for_eval = True
+                    warnings.append("Critic review returned no assessment; actionable adds blocked.")
 
         if evaluation:
             ver_evals, ver_results = verify_batch(
@@ -444,6 +563,7 @@ def research_single_stock(
                 {sym: bundle},
                 set(sources),
                 critic_by_ticker=critic_map,
+                critic_unavailable_tickers={sym} if critic_unavailable_for_eval else set(),
                 min_conviction_for_action=int(config.LIMITS["min_conviction_for_action"]),
                 market_regime=active_regime,
             )
@@ -468,6 +588,7 @@ def research_single_stock(
             "one_line_verdict": f"Deterministic check: {classification['quality_grade']}/{classification['entry_timing']} ({len(red_flags)} flag(s)).",
             "revisit_trigger": "",
         }
+        evaluation = _apply_single_quant(evaluation)
 
     sizing = compute_deterministic_position_plan(bundle, active_regime, red_flags, eval_item=evaluation)
     now_iso = datetime.now().isoformat(timespec="seconds")
@@ -490,19 +611,15 @@ def research_single_stock(
         "financials": financials,
         "shareholding": shareholding,
         "buy_sell_zone": buy_sell_zone,
+        "filings_summary": snapshot.get("filings_summary", ""),
+        "filings_source": filings.get("source", ""),
+        "top_pdf_excerpt": snapshot.get("top_pdf_excerpt", ""),
+        "concall_highlights": snapshot.get("concall_highlights", []),
         "evaluation": evaluation,
         "verification": verification,
+        "llm_usage": llm_usage,
+        "bench_audit_updated": False,
     }
-    md = _format_single_report_md(result)
-    result["markdown"] = md
-
-    if save_report:
-        out_dir = exports_dir or config.EXPORTS_DIR
-        out_dir.mkdir(parents=True, exist_ok=True)
-        fp = out_dir / f"single_research_{sym}_{datetime.now():%Y%m%d_%H%M%S}.md"
-        fp.write_text(md, encoding="utf-8")
-        result["report_path"] = str(fp)
-
     if persist_journal:
         try:
             j_db = journal_db or config.DATA_DIR / "journal.db"
@@ -533,17 +650,43 @@ def research_single_stock(
                     }
                 ],
             )
-            # Clear REVERIFY_FUNDAMENTALS_REQUIRED if stock is already tracked on the Bench
+            # Clear REVERIFY_FUNDAMENTALS_REQUIRED only when financials were actually refreshed.
             bt = bench_tracker.BenchTracker(j_db)
-            if any(p["ticker"] == sym for p in bt.list_positions(include_archived=True)):
-                bt.apply_user_action(sym, "mark_audited", entry_date=date.today().isoformat(), note="Refreshed via manual single-stock research")
+            tracked = any(p["ticker"] == sym for p in bt.list_positions(include_archived=True))
+            if tracked and financials:
+                bt.apply_user_action(
+                    sym,
+                    "mark_audited",
+                    entry_date=date.today().isoformat(),
+                    note="Refreshed via manual single-stock research",
+                )
+                result["bench_audit_updated"] = True
+            elif tracked and not financials:
+                result["warnings"].append(
+                    "Bench audit not updated: financials section unavailable."
+                )
         except Exception as exc:
             result["warnings"].append(f"Journal persistence warning: {type(exc).__name__}")
+
+    md = _format_single_report_md(result)
+    result["markdown"] = md
+
+    if save_report:
+        out_dir = exports_dir or config.EXPORTS_DIR
+        out_dir.mkdir(parents=True, exist_ok=True)
+        fp = out_dir / f"single_research_{sym}_{datetime.now():%Y%m%d_%H%M%S}.md"
+        fp.write_text(md, encoding="utf-8")
+        result["report_path"] = str(fp)
 
     return result
 
 
 def main(argv: list[str] | None = None) -> int:
+    prefer_ipv4_if_enabled()
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
     parser = argparse.ArgumentParser(description="On-demand single-stock deep research (read-only)")
     parser.add_argument("ticker", help="NSE/BSE ticker symbol (e.g. HINDZINC)")
     parser.add_argument("--horizon", choices=["long_term", "positional_1m", "swing_1w"], default="long_term")

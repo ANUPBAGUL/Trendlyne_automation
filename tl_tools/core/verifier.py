@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 
@@ -22,9 +23,22 @@ _BAD_UNIT_RE = re.compile(r"(?:₹|Rs\.?\s*)\d+(?:\.\d+)?\s*(?:T|trillion|B|bill
 _RESERVED_TAGS = {"unverified_number", "contradiction", "unverified", "warning", "invalid_unit_scale"}
 
 from tl_tools.core.atlas import check_semantic_contradictions
-from tl_tools.core.rules import compute_deterministic_position_plan
+from tl_tools.core.rules import compute_deterministic_position_plan, metric_float, snapshot_parse_ok
 
 _ACTIONABLE_LABELS = {"ADD_TO_WATCHLIST", "PRIORITY_WATCHLIST"}
+
+
+def coerce_conviction_score(value: Any, default: int = 0) -> int:
+    """Safely parse malformed/string conviction scores without raising."""
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        score = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(score):
+        return default
+    return max(0, min(10, int(score)))
 
 
 def _collect_numbers(obj: Any, out: list[float]) -> None:
@@ -89,19 +103,19 @@ def _find_contradictions(text: str, bundle: dict[str, Any]) -> list[str]:
     snapshot = bundle.get("snapshot") or {}
     issues: list[str] = []
 
-    # Check YoY if present, otherwise fall back to QoQ
-    rev_yoy = metrics.get("Revenue YoY Growth %")
-    rev_qoq = metrics.get("Revenue QoQ Growth %")
-    rev_val, rev_lbl = (rev_yoy, "YoY") if isinstance(rev_yoy, (int, float)) else (rev_qoq, "QoQ")
-    if isinstance(rev_val, (int, float)) and rev_val < 0:
+    # Check YoY if present, otherwise fall back to QoQ (alias/header normalized; 0.0 preserved)
+    rev_yoy = metric_float(metrics, "Revenue YoY Growth %")
+    rev_qoq = metric_float(metrics, "Revenue QoQ Growth %")
+    rev_val, rev_lbl = (rev_yoy, "YoY") if rev_yoy is not None else (rev_qoq, "QoQ")
+    if rev_val is not None and rev_val < 0:
         if re.search(r"\b(?:growing revenue|revenue growth|strong revenue growth|expanding revenue)\b", low):
             if not re.search(r"\b(?:negative|decline|declining|drop|contract|fell)\b", low):
                 issues.append(f"Claims revenue growth while Revenue {rev_lbl} Growth % is {rev_val:.2f}%")
 
-    np_yoy = metrics.get("Net Profit YoY Growth %")
-    np_qoq = metrics.get("Net Profit QoQ Growth %")
-    np_val, np_lbl = (np_yoy, "YoY") if isinstance(np_yoy, (int, float)) else (np_qoq, "QoQ")
-    if isinstance(np_val, (int, float)) and np_val < 0:
+    np_yoy = metric_float(metrics, "Net Profit YoY Growth %")
+    np_qoq = metric_float(metrics, "Net Profit QoQ Growth %")
+    np_val, np_lbl = (np_yoy, "YoY") if np_yoy is not None else (np_qoq, "QoQ")
+    if np_val is not None and np_val < 0:
         if re.search(r"\b(?:growing profit|profit growth|rising profit|strong profit growth)\b", low):
             if not re.search(r"\b(?:negative|decline|declining|drop|contract|fell)\b", low):
                 issues.append(f"Claims profit growth while Net Profit {np_lbl} Growth % is {np_val:.2f}%")
@@ -188,6 +202,7 @@ def verify_evaluation(
     executed_sources: set[str],
     *,
     critic_result: dict[str, Any] | None = None,
+    critic_unavailable: bool = False,
     skipped_required_filters: list[str] | None = None,
     min_conviction_for_action: int = 7,
     tolerance: float = 0.1,
@@ -257,9 +272,12 @@ def verify_evaluation(
     red_flags = evidence_bundle.get("red_flags") or []
     flag_codes = {f.get("code") for f in red_flags}
     has_critical_flag = any(f.get("severity") == "critical" for f in red_flags)
-    snap_url = str((evidence_bundle.get("snapshot") or {}).get("url", ""))
-    has_verified_snapshot = bool(re.search(r"/equity/\d+/", snap_url, re.I))
-    score = int(updated.get("conviction_score", 0))
+    snap_obj = evidence_bundle.get("snapshot") or {}
+    snap_url = str(snap_obj.get("url", ""))
+    snap_url_valid = bool(re.search(r"/equity/\d+/", snap_url, re.I))
+    has_verified_snapshot = snap_url_valid and snapshot_parse_ok(snap_obj)
+    score = coerce_conviction_score(updated.get("conviction_score", 0))
+    updated["conviction_score"] = score
     orig_action = str(updated.get("recommended_action", "SKIP"))
     is_v3_label = orig_action in {"PRIORITY_WATCHLIST", "TRACK_WAIT_FOR_ENTRY", "VERIFY_GAP", "PASS", "NO_ACTION"}
 
@@ -288,8 +306,20 @@ def verify_evaluation(
         gate_reasons.append(f"contradictions={len(contradictions)}")
         capped_target = capped_target or ("VERIFY_GAP" if is_v3_label else "ALERT_ONLY")
     if not has_verified_snapshot:
-        gate_reasons.append("missing_verified_snapshot")
+        gate_reasons.append(
+            "snapshot_parse_empty" if snap_url_valid else "missing_verified_snapshot"
+        )
         capped_target = capped_target or ("VERIFY_GAP" if is_v3_label else "ALERT_ONLY")
+    if critic_unavailable:
+        gate_reasons.append("critic_unavailable")
+        if capped_target != "PASS":
+            capped_target = "VERIFY_GAP" if is_v3_label else "ALERT_ONLY"
+    if "ASM_GSM_DATA_UNAVAILABLE" in flag_codes:
+        gate_reasons.append("asm_gsm_data_unavailable")
+        # Keep an explicit critic REJECT (PASS) intact, but block every other state
+        # (including direct TRACK_WAIT_FOR_ENTRY / critic wait) when surveillance is unknown.
+        if capped_target != "PASS":
+            capped_target = "VERIFY_GAP" if is_v3_label else "ALERT_ONLY"
     if has_critical_flag and capped_target is None:
         gate_reasons.append("critical_red_flag")
         capped_target = "VERIFY_GAP" if is_v3_label else "ALERT_ONLY"
@@ -322,6 +352,11 @@ def verify_evaluation(
         elif capped_target is not None:
             updated["recommended_action"] = capped_target
             action_downgraded = True
+    elif orig_action == "TRACK_WAIT_FOR_ENTRY" and capped_target not in (None, "TRACK_WAIT_FOR_ENTRY"):
+        # A direct LLM wait label must not bypass substantive verifier gates.
+        updated["recommended_action"] = capped_target
+        action_downgraded = True
+    updated["verifier_downgraded"] = bool(action_downgraded)
 
     # Purely deterministic volatility/drawdown position sizing (zero LLM guessing)
     final_act = str(updated.get("recommended_action", "SKIP"))
@@ -346,6 +381,7 @@ def verify_evaluation(
         "contradictions": contradictions,
         "discipline_warnings": discipline_warnings,
         "missing_verified_snapshot": not has_verified_snapshot,
+        "snapshot_parse_empty": bool(snap_url_valid and not has_verified_snapshot),
         "critical_red_flag": has_critical_flag,
         "gate_reasons": gate_reasons,
         "action_downgraded": action_downgraded,
@@ -363,6 +399,7 @@ def verify_batch(
     executed_sources: set[str],
     *,
     critic_by_ticker: dict[str, dict[str, Any]] | None = None,
+    critic_unavailable_tickers: set[str] | list[str] | None = None,
     skipped_required_filters: list[str] | None = None,
     min_conviction_for_action: int = 7,
     tolerance: float = 0.1,
@@ -373,6 +410,7 @@ def verify_batch(
     verified_evals: list[dict[str, Any]] = []
     results: list[dict[str, Any]] = []
     critic_map = critic_by_ticker or {}
+    critic_unavailable = {str(t).strip().upper() for t in (critic_unavailable_tickers or set())}
 
     for item in evaluations:
         ticker = str(item.get("ticker", "")).strip().upper()
@@ -394,6 +432,7 @@ def verify_batch(
             evidence_by_ticker[ticker],
             executed_sources,
             critic_result=critic_map.get(ticker),
+            critic_unavailable=ticker in critic_unavailable,
             skipped_required_filters=skipped_required_filters,
             min_conviction_for_action=min_conviction_for_action,
             tolerance=tolerance,

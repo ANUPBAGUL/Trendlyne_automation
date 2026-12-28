@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 
@@ -86,12 +87,16 @@ def _to_float(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        return float(value)
+        f = float(value)
+        return None if (math.isnan(f) or math.isinf(f)) else f
     s = str(value).strip().replace(",", "").replace("₹", "").replace("%", "")
     if not s or s.lower() in ("nan", "none", "-", "--", "na", "n/a"):
         return None
     match = _PCT_RE.search(s)
-    return float(match.group(1)) if match else None
+    if not match:
+        return None
+    f = float(match.group(1))
+    return None if (math.isnan(f) or math.isinf(f)) else f
 
 
 def is_bfsi_company(metrics: dict[str, Any] | None, snapshot: dict[str, Any] | None = None) -> bool:
@@ -116,7 +121,12 @@ def is_bfsi_company(metrics: dict[str, Any] | None, snapshot: dict[str, Any] | N
     return bool(_BFSI_KEYWORDS_RE.search(blob))
 
 
-def compute_market_regime(pulse: dict[str, Any] | None) -> dict[str, Any]:
+def compute_market_regime(
+    pulse: dict[str, Any] | None,
+    *,
+    participants_oi: dict[str, Any] | None = None,
+    equi_sector_breadth: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Classify market stance deterministically from a compact MarketPulse dict.
 
     Returns {stance, score, reasons, data_quality}. Missing fields never fabricate scores.
@@ -302,6 +312,23 @@ def compute_market_regime(pulse: dict[str, Any] | None) -> dict[str, Any]:
         stance = "RISK_OFF"
     else:
         stance = "NEUTRAL"
+
+    # Optional breadth + F&O positioning caution cap (zero impact when absent):
+    # Downgrade RISK_ON -> NEUTRAL if broad equal-weighted breadth < 35% > 50D
+    # AND FII net index futures are heavily short (< -50,000 contracts).
+    poi = participants_oi if participants_oi is not None else (pulse.get("participants_oi") or {})
+    esb = equi_sector_breadth if equi_sector_breadth is not None else (pulse.get("equi_sector_breadth") or {})
+    poi_ok = isinstance(poi, dict) and poi.get("status", "ok") == "ok"
+    esb_ok = isinstance(esb, dict) and esb.get("status", "ok") == "ok"
+    esb_gt50 = _to_float(esb.get("market_avg_gt_sma50_pct")) if esb_ok else None
+    poi_fii = _to_float((poi.get("net_future_index") or {}).get("fii")) if poi_ok else None
+    if stance == "RISK_ON" and esb_gt50 is not None and poi_fii is not None:
+        if esb_gt50 < 35.0 and poi_fii < -50000.0:
+            stance = "NEUTRAL"
+            reasons.append(
+                f"Caution cap: RISK_ON -> NEUTRAL (equi-weighted breadth {esb_gt50:.1f}% > 50D < 35% "
+                f"and FII NetIdx {poi_fii:,.0f} < -50,000)"
+            )
 
     # Explicit 5-regime playbook classification (backwards-compatible alongside stance)
     if tape_1d == "unknown" and structural_trend == "unknown":
@@ -692,20 +719,74 @@ _SECTOR_ALIAS_TO_INDEX: dict[str, tuple[str, ...]] = {
 }
 
 
-# Whitespace-/case-insensitive Trendlyne CSV column aliases so rank_candidates hits 100% of metrics
+# Whitespace-/case-insensitive Trendlyne CSV column aliases so rank_candidates and
+# deterministic guardrails resolve live export headers identically to canonical names.
 _RANK_COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
     "durability score": ("Durability Score", "Trendlyne Durability Score"),
     "valuation score": ("Valuation Score", "Trendlyne Valuation Score"),
     "momentum score": ("Momentum Score", "Trendlyne Momentum Score"),
     "roe annual %": ("ROE Ann %", "ROE Annual %", "ROE %", "Return on Equity %"),
     "roce annual %": ("ROCE Ann %", "ROCE Annual %", "ROCE %"),
-    "net profit yoy growth %": ("PAT YoY Gr FY%", "Net Profit YoY Growth %", "Net Profit YoY %", "Profit Growth YoY %", "Net Profit Ann YoY %"),
-    "revenue yoy growth %": ("Rev Growth Ann YoY %", "Revenue YoY Growth %", "Revenue Growth YoY %", "Sales Growth YoY %", "Total Rev YoY Growth %"),
+    "net profit yoy growth %": (
+        # Annual/FY aliases first: quarterly growth must never be resolved as YoY.
+        "PAT YoY Gr FY%",
+        "Net Profit YoY Growth %",
+        "Net Profit Annual YoY Growth %",
+        "Net Profit Ann YoY Growth %",
+        "Net Profit YoY %",
+        "Profit Growth YoY %",
+        "Net Profit Ann YoY %",
+    ),
+    "net profit annual yoy growth %": (
+        "PAT YoY Gr FY%",
+        "Net Profit Annual YoY Growth %",
+        "Net Profit Ann YoY Growth %",
+        "Net Profit YoY Growth %",
+        "Profit Growth YoY %",
+        "Net Profit Ann YoY %",
+    ),
+    "pat yoy gr qtr%": (
+        "PAT YoY Gr Qtr%",
+        "Net Profit Qtr Growth YoY %",
+        "Net Profit Qtr YoY Growth %",
+    ),
+    "revenue yoy growth %": (
+        "Rev Growth Ann YoY %",
+        "Revenue YoY Growth %",
+        "Revenue Growth Annual YoY %",
+        "Revenue Growth YoY %",
+        "Sales Growth YoY %",
+        "Total Rev YoY Growth %",
+    ),
+    "revenue growth annual yoy %": (
+        "Rev Growth Ann YoY %",
+        "Revenue Growth Annual YoY %",
+        "Revenue YoY Growth %",
+        "Revenue Growth YoY %",
+        "Sales Growth YoY %",
+        "Total Rev YoY Growth %",
+    ),
+    "rev yoy gr qtr%": (
+        "Rev YoY Gr Qtr%",
+        "Rev Growth Qtr YoY %",
+        "Revenue Growth Qtr YoY %",
+        "Revenue YoY Growth Qtr %",
+    ),
     "net profit qoq growth %": ("Net Profit QoQ Growth %", "PAT QoQ Gr %", "Net Profit Qtr YoY %"),
-    "revenue qoq growth %": ("Revenue QoQ Growth %", "Rev Growth QoQ %", "Rev Qtr YoY %"),
+    "revenue qoq growth %": ("Revenue QoQ Growth %", "Rev Growth QoQ %", "Rev Qtr YoY %", "Rev Growth Qtr QoQ %"),
     "day volume multiple of week": ("Day volume multiple of week", "Volume Shock", "Day Vol Multiple"),
     "pe ttm": ("PE TTM", "PE TTM Price to Earnings", "TTM PE"),
     "pbv adjusted": ("PBV Adjusted", "Price to Book Value", "PBV"),
+    "debt to equity": ("Debt to Equity", "Debt/Equity", "Total Debt to Total Equity Annual"),
+    "debt/equity": ("Debt/Equity", "Debt to Equity", "Total Debt to Total Equity Annual"),
+    "total debt to total equity annual": ("Total Debt to Total Equity Annual", "Debt/Equity", "Debt to Equity"),
+    "interest coverage ratio annual": ("Interest Coverage Ratio Annual", "Interest Coverage Ratio"),
+    "interest coverage ratio": ("Interest Coverage Ratio", "Interest Coverage Ratio Annual"),
+    "prom pledge qtr%": ("Prom Pledge Qtr%", "Promoter holding pledge percentage % Qtr"),
+    "promoter holding pledge percentage % qtr": (
+        "Promoter holding pledge percentage % Qtr",
+        "Prom Pledge Qtr%",
+    ),
 }
 
 
@@ -713,12 +794,30 @@ def _lookup_norm_col(row: dict[str, Any], canonical_col: str) -> Any:
     """Resolve column value ignoring repeated spaces/case and matching Trendlyne CSV aliases."""
     norm_row = {" ".join(str(k).split()).lower(): v for k, v in row.items()}
     key_norm = " ".join(canonical_col.split()).lower()
-    if key_norm in norm_row and norm_row[key_norm] is not None:
+
+    def _usable(raw: Any) -> bool:
+        return _to_float(raw) is not None
+
+    if key_norm in norm_row and _usable(norm_row[key_norm]):
         return norm_row[key_norm]
     for alias in _RANK_COLUMN_ALIASES.get(key_norm, ()):
         an = " ".join(alias.split()).lower()
-        if an in norm_row and norm_row[an] is not None:
+        if an in norm_row and _usable(norm_row[an]):
             return norm_row[an]
+    return None
+
+
+def metric_float(row: dict[str, Any] | None, *canonical_cols: str) -> float | None:
+    """Resolve the first present numeric metric across normalized/aliased column names.
+
+    Missing and explicit 0.0 are distinguished: 0.0 is a real value and is returned.
+    """
+    if not isinstance(row, dict):
+        return None
+    for col in canonical_cols:
+        val = _to_float(_lookup_norm_col(row, col))
+        if val is not None:
+            return val
     return None
 
 
@@ -839,6 +938,27 @@ def _extract_rsi_macd(tech_txt: str) -> tuple[float | None, float | None, float 
     return rsi, macd, fall_52w
 
 
+def snapshot_parse_ok(snapshot: dict[str, Any] | None) -> bool:
+    """Return False when a snapshot explicitly failed to extract useful evidence."""
+    if not isinstance(snapshot, dict):
+        return False
+    status = str(snapshot.get("snapshot_status") or "").strip().lower()
+    if status in ("empty", "failed", "unusable"):
+        return False
+    if status == "ok":
+        return True
+    # Legacy snapshots without explicit status: reject only clear all-placeholder payloads.
+    summary_keys = ("dvm_summary", "technicals_summary", "ownership_summary")
+    present = [str(snapshot.get(k) or "").strip().lower() for k in summary_keys if k in snapshot]
+    if present and all(s in ("", "not detected on page text") for s in present):
+        evidence_keys = (
+            "recent_triggers", "upstox_tech", "financials_yoy", "shareholding",
+            "delivery_summary", "consensus_summary", "insider_sast_summary",
+        )
+        return any(snapshot.get(k) for k in evidence_keys)
+    return True
+
+
 def check_red_flags(bundle: dict[str, Any]) -> list[dict[str, str]]:
     """Run deterministic BFSI-aware, YoY-first red-flag checks on a stock evidence bundle.
 
@@ -853,7 +973,8 @@ def check_red_flags(bundle: dict[str, Any]) -> list[dict[str, str]]:
     bfsi = is_bfsi_company(metrics, snapshot)
 
     snap_url = str(snapshot.get("url", ""))
-    if not snap_url or not re.search(r"/equity/\d+/", snap_url, re.I):
+    snap_url_valid = bool(snap_url and re.search(r"/equity/\d+/", snap_url, re.I))
+    if not snap_url_valid:
         flags.append(
             {
                 "code": "MISSING_VERIFIED_SNAPSHOT",
@@ -861,23 +982,35 @@ def check_red_flags(bundle: dict[str, Any]) -> list[dict[str, str]]:
                 "detail": "No verified Trendlyne /equity/<id>/ snapshot available.",
             }
         )
+    elif not snapshot_parse_ok(snapshot):
+        flags.append(
+            {
+                "code": "SNAPSHOT_PARSE_EMPTY",
+                "severity": "critical",
+                "detail": "Snapshot URL was reached but extraction returned no usable DVM/technical/ownership fields (possible DOM drift or partial page).",
+            }
+        )
 
     # YoY-first earnings & revenue checks (avoids false alarms on Indian seasonal QoQ swings)
-    rev_yoy = _to_float(
-        metrics.get("Revenue YoY Growth %")
-        or metrics.get("Revenue Growth Annual YoY %")
-        or metrics.get("Rev YoY Gr Qtr%")
-        or financials.get("revenue_yoy_pct")
+    rev_yoy = metric_float(
+        metrics,
+        "Revenue YoY Growth %",
+        "Revenue Growth Annual YoY %",
+        "Rev YoY Gr Qtr%",
     )
-    np_yoy = _to_float(
-        metrics.get("Net Profit YoY Growth %")
-        or metrics.get("Net Profit Annual YoY Growth %")
-        or metrics.get("PAT YoY Gr Qtr%")
-        or metrics.get("Net Profit Qtr Growth YoY %")
-        or financials.get("pat_yoy_pct")
+    if rev_yoy is None:
+        rev_yoy = _to_float(financials.get("revenue_yoy_pct"))
+    np_yoy = metric_float(
+        metrics,
+        "Net Profit YoY Growth %",
+        "Net Profit Annual YoY Growth %",
+        "PAT YoY Gr Qtr%",
+        "Net Profit Qtr Growth YoY %",
     )
-    rev_qoq = _to_float(metrics.get("Revenue QoQ Growth %"))
-    np_qoq = _to_float(metrics.get("Net Profit QoQ Growth %"))
+    if np_yoy is None:
+        np_yoy = _to_float(financials.get("pat_yoy_pct"))
+    rev_qoq = metric_float(metrics, "Revenue QoQ Growth %")
+    np_qoq = metric_float(metrics, "Net Profit QoQ Growth %")
 
     if rev_yoy is not None and np_yoy is not None:
         if rev_yoy <= -10.0 and np_yoy >= 10.0:
@@ -934,10 +1067,18 @@ def check_red_flags(bundle: dict[str, Any]) -> list[dict[str, str]]:
         )
 
     # Annual-vs-Quarterly deceleration guard (catches SKMEGGPROD / COFORGE stale-annual illusions)
-    ann_rev_yoy = _to_float(metrics.get("Revenue Growth Annual YoY %"))
-    qtr_rev_yoy = _to_float(financials.get("revenue_yoy_pct") or metrics.get("Rev YoY Gr Qtr%"))
-    ann_pat_yoy = _to_float(metrics.get("Net Profit Annual YoY Growth %"))
-    qtr_pat_yoy = _to_float(financials.get("pat_yoy_pct") or metrics.get("PAT YoY Gr Qtr%"))
+    ann_rev_yoy = metric_float(metrics, "Revenue Growth Annual YoY %")
+    if ann_rev_yoy is None:
+        ann_rev_yoy = _to_float(financials.get("annual_revenue_yoy_pct"))
+    qtr_rev_yoy = _to_float(financials.get("revenue_yoy_pct"))
+    if qtr_rev_yoy is None:
+        qtr_rev_yoy = metric_float(metrics, "Rev YoY Gr Qtr%")
+    ann_pat_yoy = metric_float(metrics, "Net Profit Annual YoY Growth %")
+    if ann_pat_yoy is None:
+        ann_pat_yoy = _to_float(financials.get("annual_pat_yoy_pct"))
+    qtr_pat_yoy = _to_float(financials.get("pat_yoy_pct"))
+    if qtr_pat_yoy is None:
+        qtr_pat_yoy = metric_float(metrics, "PAT YoY Gr Qtr%")
     decel_bits: list[str] = []
     if ann_rev_yoy is not None and qtr_rev_yoy is not None and ann_rev_yoy >= 20.0 and qtr_rev_yoy < 0.0:
         decel_bits.append(f"Rev annual {ann_rev_yoy:+.1f}% vs latest Qtr YoY {qtr_rev_yoy:+.1f}%")
@@ -954,8 +1095,8 @@ def check_red_flags(bundle: dict[str, Any]) -> list[dict[str, str]]:
 
     # Non-BFSI balance sheet & cash-flow checks (explicitly excluded for Banks/NBFCs/Insurers)
     if bfsi:
-        pbv = _to_float(metrics.get("PBV Adjusted"))
-        roe = _to_float(metrics.get("ROE Annual %"))
+        pbv = metric_float(metrics, "PBV Adjusted")
+        roe = metric_float(metrics, "ROE Annual %")
         if pbv is not None and roe is not None and roe > 0 and pbv > 3.5 and roe < 14.0:
             flags.append(
                 {
@@ -965,8 +1106,12 @@ def check_red_flags(bundle: dict[str, Any]) -> list[dict[str, str]]:
                 }
             )
     else:
-        cfo = _to_float(financials.get("cfo_annual") or metrics.get("CFO Annual"))
-        pat = _to_float(financials.get("pat_annual") or metrics.get("Net Profit Annual"))
+        cfo = _to_float(financials.get("cfo_annual"))
+        if cfo is None:
+            cfo = metric_float(metrics, "CFO Annual")
+        pat = _to_float(financials.get("pat_annual"))
+        if pat is None:
+            pat = metric_float(metrics, "Net Profit Annual")
         if cfo is not None and pat is not None and pat > 0 and cfo < 0.7 * pat:
             flags.append(
                 {
@@ -975,12 +1120,9 @@ def check_red_flags(bundle: dict[str, Any]) -> list[dict[str, str]]:
                     "detail": f"CFO ({cfo:.1f}) is <70% of PAT ({pat:.1f}).",
                 }
             )
-        de = _to_float(
-            financials.get("debt_to_equity")
-            or metrics.get("Debt to Equity")
-            or metrics.get("Debt/Equity")
-            or metrics.get("Total Debt to Total Equity Annual")
-        )
+        de = _to_float(financials.get("debt_to_equity"))
+        if de is None:
+            de = metric_float(metrics, "Debt to Equity", "Debt/Equity", "Total Debt to Total Equity Annual")
         if de is not None and de >= 1.5:
             flags.append(
                 {
@@ -989,11 +1131,9 @@ def check_red_flags(bundle: dict[str, Any]) -> list[dict[str, str]]:
                     "detail": f"Debt/Equity is elevated ({de:.2f}).",
                 }
             )
-        icr = _to_float(
-            financials.get("interest_coverage")
-            or metrics.get("Interest Coverage Ratio Annual")
-            or metrics.get("Interest Coverage Ratio")
-        )
+        icr = _to_float(financials.get("interest_coverage"))
+        if icr is None:
+            icr = metric_float(metrics, "Interest Coverage Ratio Annual", "Interest Coverage Ratio")
         if icr is not None and icr < 2.5:
             flags.append(
                 {
@@ -1003,7 +1143,7 @@ def check_red_flags(bundle: dict[str, Any]) -> list[dict[str, str]]:
                 }
             )
 
-    mom = _to_float(metrics.get("Momentum Score"))
+    mom = metric_float(metrics, "Momentum Score")
     if mom is not None and mom < 35.0:
         flags.append(
             {
@@ -1014,11 +1154,9 @@ def check_red_flags(bundle: dict[str, Any]) -> list[dict[str, str]]:
         )
 
     # Shareholding & institutional exit checks (also falls back to real Trendlyne CSV pledge column)
-    pledge = _to_float(
-        shareholding.get("promoter_pledge_pct")
-        or metrics.get("Prom Pledge Qtr%")
-        or metrics.get("Promoter holding pledge percentage % Qtr")
-    )
+    pledge = _to_float(shareholding.get("promoter_pledge_pct"))
+    if pledge is None:
+        pledge = metric_float(metrics, "Prom Pledge Qtr%", "Promoter holding pledge percentage % Qtr")
     pledge_delta = _to_float(shareholding.get("promoter_pledge_qoq_change"))
     if pledge is not None and pledge >= 25.0:
         flags.append(
@@ -1049,7 +1187,7 @@ def check_red_flags(bundle: dict[str, Any]) -> list[dict[str, str]]:
         )
 
     # Peer valuation sanity check
-    pe = _to_float(metrics.get("PE TTM"))
+    pe = metric_float(metrics, "PE TTM")
     peer_pe = _to_float(peers.get("median_pe"))
     if pe is not None and peer_pe is not None and peer_pe > 0 and pe > peer_pe * 1.5:
         flags.append(
@@ -1062,8 +1200,8 @@ def check_red_flags(bundle: dict[str, Any]) -> list[dict[str, str]]:
 
     # Cyclical/commodity peak trap guard (motivated by 13.8Y backtest losses: GRAPHITE/HEGAM/PCBL/NMDC)
     if not bfsi and is_cyclical_company(metrics, snapshot):
-        roe_cyc = _to_float(metrics.get("ROE Annual %"))
-        val_cyc = _to_float(metrics.get("Valuation Score"))
+        roe_cyc = metric_float(metrics, "ROE Annual %")
+        val_cyc = metric_float(metrics, "Valuation Score")
         if roe_cyc is not None and roe_cyc >= 25.0 and (
             (pe is not None and 0 < pe <= 12.0) or (val_cyc is not None and val_cyc >= 70.0)
         ):
@@ -1177,6 +1315,7 @@ def check_red_flags(bundle: dict[str, Any]) -> list[dict[str, str]]:
 
     # SEBI/Exchange ASM & GSM surveillance guard (critical protection for under_valued smallcaps!)
     surv = bundle.get("surveillance")
+    surv_status = str(bundle.get("surveillance_status") or "").strip().lower()
     if isinstance(surv, dict) and surv:
         term = str(surv.get("term") or "ASM").strip()
         stage = str(surv.get("stage") or "").strip()
@@ -1186,6 +1325,14 @@ def check_red_flags(bundle: dict[str, Any]) -> list[dict[str, str]]:
                 "code": "ASM_GSM_SURVEILLANCE",
                 "severity": "critical" if is_crit else "warning",
                 "detail": f"Active surveillance list: {term} {stage} (since {surv.get('entry_date') or 'n/a'}). High liquidity/margin risk.",
+            }
+        )
+    elif surv_status and surv_status != "ok":
+        flags.append(
+            {
+                "code": "ASM_GSM_DATA_UNAVAILABLE",
+                "severity": "critical",
+                "detail": f"ASM/GSM surveillance list unavailable ({surv_status}); cannot clear this stock safely.",
             }
         )
 
@@ -1320,9 +1467,9 @@ def classify_quality_and_timing(
     codes = {f["code"] for f in flags}
     critical_codes = {f["code"] for f in flags if f.get("severity") == "critical"}
 
-    dur = _to_float(metrics.get("Durability Score")) or 0.0
-    val = _to_float(metrics.get("Valuation Score")) or 0.0
-    mom = _to_float(metrics.get("Momentum Score")) or 0.0
+    dur = metric_float(metrics, "Durability Score") or 0.0
+    val = metric_float(metrics, "Valuation Score") or 0.0
+    mom = metric_float(metrics, "Momentum Score") or 0.0
 
     # Quality grade A/B/C
     if dur >= 75 and not (critical_codes & {"EARNINGS_QUALITY_LOW", "HIGH_PROMOTER_PLEDGE", "SHARP_PROFIT_DROP"}):

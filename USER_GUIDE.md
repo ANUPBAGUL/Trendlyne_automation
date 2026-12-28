@@ -268,7 +268,7 @@ Get-ScheduledTask -TaskName "TrendlynePlatformScout" | Get-ScheduledTaskInfo
 ```powershell
 python -m pytest -q
 ```
-Expected baseline: **`234 passed, 2 warnings`** (covers `tests/` and `tl_tools/approved/`). Follow [TESTING_STRATEGY.md](TESTING_STRATEGY.md) for any coding changes.
+Expected baseline: **`362 passed, 2 warnings`** (covers `tests/` and `tl_tools/approved/`, workspace + clean clone). Follow [TESTING_STRATEGY.md](TESTING_STRATEGY.md) for any coding changes.
 
 ### One-Click Full Analysis (`http://127.0.0.1:8765`)
 Click **`Run Full Analysis`** at the top of the left sidebar (visible on every tab) after **`16:00 IST`** on trading days. It runs strictly in safe **`dry_run=True` + `report_only=True`** mode (zero Trendlyne watchlist writes):
@@ -285,7 +285,7 @@ Click **`Run Full Analysis`** at the top of the left sidebar (visible on every t
 - **Run Lab**: Custom SSE scans (with unchecked **`Allow Pass 2 backup retry`** opt-in), Single-Stock Deep Research, and Read-Only Sandbox (`delivery`, `consensus`, `insider_sast` included).
 - **Portfolio & Auth**: Editable local `data/portfolio.json` caps, live read-only Upstox token check + masked updater, `exports/*.md` Reports Archive, allowlisted **Windows Task Scheduler** (`TrendlyneBenchTracker`, `TrendlynePlatformScout`), and **Cache Maintenance**.
 - **Curiosity & Tools**: `Verify (AST+pytest)` per staged tool, `tool_smith` reuse-first search, Trendlyne catalog search, Prompt Memory viewer, and **Staging-Only Builders**.
-- **Journal & Edge**: **`Scan Quality Scorecard`** (incl. `Sub-Regime` & `Ablation (PB vs Cmd)`), Open Radar triggers, Journal history, and 30/90/180d reviews vs NIFTY.
+- **Journal & Edge**: **`Scan Quality Scorecard`** (incl. `Sub-Regime`, `Ablation (PB vs Cmd)`, LLM calls/attempts, and reported tokens or honest `n/a`), Open Radar triggers, Journal history, and 30/90/180d reviews vs NIFTY.
 - **Backtest Lab**: Forensic 13.8Y table + verbatim copy-pasteable Twin 1–3 queries.
 - **Guide & Checklist**: Live auto-detected setup checklist, daily/weekly routine, and tab cheat-sheet.
 

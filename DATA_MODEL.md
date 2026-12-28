@@ -161,7 +161,7 @@ Persisted automatically to `data/checkpoints.db` keyed by `thread_id` (e.g., `sc
 
 ## 2026-12-27 Schema Additions (`08fac51` → `382687f`)
 
-- **`scan_quality` (in `data/journal.db`, `tl_tools/core/journal.py`)**: Per-scan telemetry (`thread_id`, `run_date`, `screener`, `regime`, `regime_data_quality`, `missing_signals_count`, `eval_count`, `ltp_populated_pct`, `sector_populated_pct`, `trigger_rule_pct`, `verifier_flags_count`, `critic_downgrades_count`, `discipline_warnings_count`, `pages_used`, `max_pages`, `llm_fallback_used`, `commander_overridden`).
+- **`scan_quality` (in `data/journal.db`, `tl_tools/core/journal.py`)**: Per-scan telemetry (`thread_id`, `run_date`, `screener`, `regime`, `regime_data_quality`, `missing_signals_count`, `eval_count`, `ltp_populated_pct`, `sector_populated_pct`, `trigger_rule_pct`, `verifier_flags_count`, `critic_downgrades_count`, `discipline_warnings_count`, `pages_used`, `max_pages`, `llm_fallback_used`, `commander_overridden`, plus `llm_calls`, `llm_attempts`, `llm_retries`, `llm_timeouts`, `llm_elapsed_ms`, nullable `llm_tokens_total`). Zero-evaluation scans are logged too.
 - **`get_open_radar_triggers()`**: Now returns `trigger_rule_json` alongside `revisit_trigger` for deterministic evaluation.
 - **`market_regime` split (`tl_tools/core/rules.py`)**: Adds derived `tape_1d` (`RISK_ON|NEUTRAL|RISK_OFF|unknown`) and `structural_trend` (`BULLISH|NEUTRAL|BEARISH|unknown`) alongside backwards-compatible `stance` and `score`.
 - **Quant scoring fields on evaluations (`tl_tools/core/scoring.py`)**: `quant_score`, `quant_coverage_pct`, `quant_action`, `quant_components`, `track`.
@@ -171,7 +171,8 @@ Persisted automatically to `data/checkpoints.db` keyed by `thread_id` (e.g., `sc
 ## 2026-12-28 Schema Additions (`9a4e19e` → `683ebf3`)
 
 - **`scan_quality` ablation columns (`data/journal.db`, `tl_tools/core/journal.py`, safe `ALTER TABLE` migration)**: Added `sub_regime`, `playbook_preferred_screener`, and `commander_selected_screener` (raw LLM pick before guardrails) for ongoing LLM-vs-playbook ablation tracking.
-- **`ResearchState` additions (`graph.py`)**: `allow_retry` (default `False`), `playbook_preferred_screener`, `commander_selected_screener`.
+- **`scan_quality` LLM accounting columns (safe `ALTER TABLE` migration)**: Added `llm_calls`, `llm_attempts`, `llm_retries`, `llm_timeouts`, `llm_elapsed_ms`, and nullable `llm_tokens_total` (`NULL` when the provider did not report usage).
+- **`ResearchState` additions (`graph.py`)**: `allow_retry` (default `False`), `playbook_preferred_screener`, `commander_selected_screener`, `llm_usage` (`calls`, `attempts`, `retries`, `timeouts`, `elapsed_ms`, `prompt_tokens`, `completion_tokens`, `total_tokens`, `tokens_reported`, `by_role`).
 - **`market_regime` additions (`tl_tools/core/rules.py`)**: `sub_regime`, `raw_sub_regime`, `hysteresis_pending`, `india_vix`, `mmi_value`.
 - **Candidate & snapshot additions (`tools.py`, `graph.py`, `nse_announcements.py`, `stock_section.py`)**: `exchange_flag` (`"BSE_ONLY"` when `NSE Code` is blank), `source_screeners[]` (cross-screener union provenance), `opportunity_pool` (`"ACTIVE_SETUP"` | `"REVERSAL_WATCH"`), `top_pdf_excerpt`, `delivery_summary`, `consensus_summary`, `consensus_metrics`, `insider_sast_summary`, `insider_signal`, `broker_action_alert`, `discover_alert`.
 - **New `cache.db` keys**:

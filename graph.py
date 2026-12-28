@@ -13,16 +13,18 @@ LLMs (configured in config.MODELS):
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import os
 import re
 import sqlite3
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Literal, TypedDict
 
+from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
@@ -41,6 +43,7 @@ from tl_tools.approved import trendlyne_alpha
 from tl_tools.approved import upstox_data
 from tl_tools.core.atlas import format_semantic_prompt_rules
 from tl_tools.core.cache import TTLCache
+from tl_tools.core.db import open_db
 from tl_tools.core.journal import ResearchJournal
 from tl_tools.core.memory import load_examples_snippet, load_matching_playbook_rules
 from tl_tools.core.rules import (
@@ -50,11 +53,12 @@ from tl_tools.core.rules import (
     compute_market_regime,
     compute_news_reaction_flag,
     format_market_context_brief,
+    metric_float,
     rank_candidates,
     scan_diff,
 )
 from tl_tools.core.scoring import apply_quant_layer
-from tl_tools.core.verifier import verify_batch
+from tl_tools.core.verifier import coerce_conviction_score, verify_batch
 from tl_tools.loader import (
     get_approved_plugin_names,
     run_matching_approved_plugins,
@@ -101,6 +105,7 @@ class ResearchState(TypedDict, total=False):
     needs_retry: bool
     allow_retry: bool
     llm_fallback_used: bool
+    llm_usage: dict[str, Any]
     evaluations: list[dict[str, Any]]
     proposed_actions: list[dict[str, Any]]
     execution_logs: list[str]
@@ -266,10 +271,8 @@ def persist_journal_from_state(
     *,
     journal_store: ResearchJournal | None = None,
 ) -> int:
-    """Persist evaluated stocks from a graph state (Pass 1 + Pass 2 merged) into journal.db."""
+    """Persist evaluated stocks and scan_quality logs from a graph state into journal.db."""
     evals = state_vals.get("evaluations") or []
-    if not evals:
-        return 0
     journal = journal_store if journal_store is not None else ResearchJournal()
     cands_source = state_vals.get("all_candidates") or state_vals.get("filtered_candidates") or []
     snaps_source = state_vals.get("all_snapshots") or state_vals.get("deep_snapshots") or []
@@ -329,6 +332,9 @@ def persist_journal_from_state(
         regime_d = state_vals.get("market_regime") or {}
         ver_res = state_vals.get("verification_results") or []
         logs_list = state_vals.get("execution_logs") or []
+        usage = state_vals.get("llm_usage") or {}
+        if not isinstance(usage, dict):
+            usage = {}
         journal.log_scan_quality(
             {
                 "thread_id": thread_id,
@@ -352,6 +358,12 @@ def persist_journal_from_state(
                 "sub_regime": str(regime_d.get("sub_regime") or ""),
                 "playbook_preferred_screener": str(state_vals.get("playbook_preferred_screener") or ""),
                 "commander_selected_screener": str(state_vals.get("commander_selected_screener") or ""),
+                "llm_calls": int(usage.get("calls") or 0),
+                "llm_attempts": int(usage.get("attempts") or 0),
+                "llm_retries": int(usage.get("retries") or 0),
+                "llm_timeouts": int(usage.get("timeouts") or 0),
+                "llm_elapsed_ms": int(usage.get("elapsed_ms") or 0),
+                "llm_tokens_total": int(usage.get("total_tokens") or 0) if usage.get("tokens_reported") else None,
             }
         )
     except Exception as exc:
@@ -360,8 +372,8 @@ def persist_journal_from_state(
         from tl_tools.core.pit import record_run_snapshots
 
         record_run_snapshots(
-            state_vals.get("deep_snapshots") or [],
-            state_vals.get("filtered_candidates") or [],
+            snaps_source,
+            cands_source,
             state_vals.get("market_regime") or None,
             db_path=journal.db_path.parent / "pit_snapshots.db",
         )
@@ -385,9 +397,103 @@ def _merge_evaluations_by_ticker(
         if not t:
             continue
         prev = merged.get(t)
-        if prev is None or int(item.get("conviction_score", 0)) >= int(prev.get("conviction_score", 0)):
+        if prev is None or coerce_conviction_score(item.get("conviction_score", 0)) >= coerce_conviction_score(prev.get("conviction_score", 0)):
             merged[t] = item
     return list(merged.values())
+
+
+def _recently_seen_tickers(
+    db_path: str | Path | None,
+    *,
+    days: int = 3,
+    now: datetime | None = None,
+    errors_out: list[str] | None = None,
+) -> set[str]:
+    """Return scanner-analyzed tickers within `days`, excluding manual single-stock entries.
+
+    Uses Python datetime parsing (not SQLite UTC/text compare) so date-only and
+    ISO `T` timestamps are handled consistently with local journal timestamps.
+    Supports legacy journals without `thread_id`/`regime` columns.
+    """
+    if not db_path:
+        return set()
+    p = Path(db_path)
+    if not p.is_file():
+        return set()
+    cutoff = (now or datetime.now()) - timedelta(days=days)
+    seen: set[str] = set()
+    try:
+        with open_db(p, row_factory=False) as conn:
+            try:
+                rows = conn.execute(
+                    "SELECT ticker, run_date, COALESCE(thread_id, ''), COALESCE(regime, '') "
+                    "FROM journal_entries ORDER BY id DESC"
+                ).fetchall()
+            except sqlite3.OperationalError:
+                # Legacy schema predating single-stock thread/regime markers.
+                rows = [
+                    (r[0], r[1], "", "")
+                    for r in conn.execute(
+                        "SELECT ticker, run_date FROM journal_entries ORDER BY rowid DESC"
+                    ).fetchall()
+                ]
+    except sqlite3.Error as exc:
+        if errors_out is not None:
+            errors_out.append(f"journal.db freshness query failed ({type(exc).__name__})")
+        return set()
+    for ticker, run_date, thread_id, regime in rows:
+        if not ticker:
+            continue
+        if str(regime).strip().upper() == "MANUAL_SINGLE" or str(thread_id).strip().lower().startswith("single_"):
+            continue
+        raw = str(run_date or "").strip()
+        if not raw:
+            continue
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            try:
+                dt = datetime.strptime(raw[:10], "%Y-%m-%d")
+            except ValueError:
+                continue
+        if dt.tzinfo is not None:
+            dt = dt.astimezone().replace(tzinfo=None)
+        if dt >= cutoff:
+            seen.add(str(ticker).strip().upper())
+    return seen
+
+
+def _compact_metrics_for_critic(metrics: dict[str, Any] | None) -> dict[str, Any]:
+    """Resolve metric aliases so the Critic sees real values from live CSV headers."""
+    m = metrics if isinstance(metrics, dict) else {}
+    compact: dict[str, Any] = {}
+    for label, aliases in (
+        ("Durability Score", ("Durability Score",)),
+        ("Valuation Score", ("Valuation Score",)),
+        ("Momentum Score", ("Momentum Score",)),
+        ("PE TTM", ("PE TTM",)),
+        ("PBV Adjusted", ("PBV Adjusted",)),
+        ("ROE Annual %", ("ROE Annual %",)),
+        ("ROCE Annual %", ("ROCE Annual %",)),
+        ("Market Cap", ("Market Cap", "Market Capitalization")),
+        ("Debt/Equity", ("Debt/Equity", "Debt to Equity")),
+        ("Total Debt to Total Equity Annual", ("Total Debt to Total Equity Annual",)),
+        ("Revenue YoY Growth %", ("Revenue YoY Growth %",)),
+        ("Net Profit YoY Growth %", ("Net Profit YoY Growth %",)),
+        ("Revenue Growth Annual YoY %", ("Revenue Growth Annual YoY %",)),
+        ("Net Profit Annual YoY Growth %", ("Net Profit Annual YoY Growth %",)),
+        ("PAT YoY Gr Qtr%", ("PAT YoY Gr Qtr%",)),
+        ("Rev YoY Gr Qtr%", ("Rev YoY Gr Qtr%",)),
+        ("Prom Pledge Qtr%", ("Prom Pledge Qtr%",)),
+        ("Piotroski Score", ("Piotroski Score",)),
+    ):
+        val = metric_float(m, *aliases)
+        if val is not None:
+            compact[label] = val
+    sector = m.get("Sector") or m.get("Sector Name")
+    if sector not in (None, ""):
+        compact["Sector"] = sector
+    return compact
 
 
 def _select_target_watchlist(action: str, track: str | None = None) -> str:
@@ -405,13 +511,21 @@ def _select_target_watchlist(action: str, track: str | None = None) -> str:
 
 
 def _build_proposed_actions(evals: list[dict[str, Any]], min_score: int) -> list[dict[str, Any]]:
-    """Convert evaluated stocks meeting bar into split-watchlist proposed actions."""
+    """Convert evaluated stocks meeting bar into split-watchlist proposed actions.
+
+    Policy:
+    - Actionable add requires score >= min_conviction_for_action and no verifier downgrade.
+    - TRACK_WAIT_FOR_ENTRY requires score >= min_conviction_for_radar and no verifier downgrade.
+    - Verifier-downgraded picks stay in the report only; they are never proposed.
+    """
+    radar_min_score = int(config.LIMITS.get("min_conviction_for_radar", 5))
     out: list[dict[str, Any]] = []
     for e in evals:
         action = str(e.get("recommended_action", ""))
-        score = int(e.get("conviction_score", 0))
+        score = coerce_conviction_score(e.get("conviction_score", 0))
         track = e.get("track")
-        if action in ("ADD_TO_WATCHLIST", "PRIORITY_WATCHLIST") and score >= min_score:
+        verifier_downgraded = bool(e.get("verifier_downgraded"))
+        if action in ("ADD_TO_WATCHLIST", "PRIORITY_WATCHLIST") and score >= min_score and not verifier_downgraded:
             out.append(
                 {
                     "ticker": str(e["ticker"]).upper(),
@@ -427,7 +541,7 @@ def _build_proposed_actions(evals: list[dict[str, Any]], min_score: int) -> list
                     "revisit_trigger": e.get("revisit_trigger", ""),
                 }
             )
-        elif action == "TRACK_WAIT_FOR_ENTRY":
+        elif action == "TRACK_WAIT_FOR_ENTRY" and score >= radar_min_score and not verifier_downgraded:
             out.append(
                 {
                     "ticker": str(e["ticker"]).upper(),
@@ -446,18 +560,271 @@ def _build_proposed_actions(evals: list[dict[str, Any]], min_score: int) -> list
     return out
 
 
-def invoke_with_backoff(chain, messages, max_retries: int = 2, base_delay_sec: float = 1.0):
-    """Retry transient free-tier rate limits / timeouts with short exponential backoff."""
-    last_exc: Exception | None = None
-    for attempt in range(max_retries + 1):
+def _coerce_token_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
         try:
-            return chain.invoke(messages)
-        except Exception as exc:
-            last_exc = exc
-            if attempt >= max_retries:
-                raise
-            time.sleep(base_delay_sec * (2 ** attempt))
-    raise last_exc  # pragma: no cover
+            f = float(val)
+        except (TypeError, ValueError):
+            return None
+        return int(f) if f == f else None
+
+
+def _parse_usage_tokens(obj: Any) -> tuple[int, int, int] | None:
+    """Parse standard provider token-usage dicts into (prompt, completion, total)."""
+    if not isinstance(obj, dict):
+        return None
+    data = obj
+    for key in ("usage_metadata", "token_usage", "usage"):
+        if isinstance(data.get(key), dict):
+            data = data[key]
+            break
+    p = data.get("prompt_tokens", data.get("input_tokens", data.get("prompt_token_count")))
+    if p is None:
+        p = data.get("input_token_count")
+    c = data.get("completion_tokens", data.get("output_tokens", data.get("candidates_token_count")))
+    if c is None:
+        c = data.get("output_token_count")
+    t = data.get("total_tokens", data.get("total_token_count"))
+    pi, ci, ti = _coerce_token_int(p), _coerce_token_int(c), _coerce_token_int(t)
+    if pi is None and ci is None and ti is None:
+        return None
+    pi = pi or 0
+    ci = ci or 0
+    ti = ti if ti is not None else pi + ci
+    return pi, ci, ti
+
+
+class LLMUsageTracker(BaseCallbackHandler):
+    """LangChain callback that captures provider-reported token usage when available."""
+
+    raise_error = False
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.prompt_tokens = 0
+        self.completion_tokens = 0
+        self.total_tokens = 0
+        self.tokens_reported = False
+        self.events = 0
+        self.usage_events = 0
+        self.error_events = 0
+        self.timeout_events = 0
+        self.error_types: list[str] = []
+
+    def _record(self, usage: tuple[int, int, int]) -> None:
+        p, c, t = usage
+        self.prompt_tokens += p
+        self.completion_tokens += c
+        self.total_tokens += t
+        self.tokens_reported = True
+        self.usage_events += 1
+
+    def on_llm_error(self, error: BaseException, **kwargs: Any) -> None:
+        self.error_events += 1
+        self.error_types.append(type(error).__name__)
+        if _is_timeout_exception(error):
+            self.timeout_events += 1
+
+    def on_llm_end(self, response: Any, **kwargs: Any) -> None:
+        self.events += 1
+        usage = None
+        llm_output = getattr(response, "llm_output", None)
+        if isinstance(llm_output, dict):
+            usage = _parse_usage_tokens(llm_output)
+        if usage is None:
+            direct = getattr(response, "usage_metadata", None)
+            if isinstance(direct, dict):
+                usage = _parse_usage_tokens(direct)
+        if usage is None:
+            for group in getattr(response, "generations", None) or []:
+                gens = group if isinstance(group, (list, tuple)) else [group]
+                for gen in gens:
+                    msg = getattr(gen, "message", None) or gen
+                    for attr in ("usage_metadata", "response_metadata"):
+                        cand = getattr(msg, attr, None)
+                        if isinstance(cand, dict):
+                            usage = _parse_usage_tokens(cand)
+                            if usage is not None:
+                                break
+                    if usage is not None:
+                        break
+                if usage is not None:
+                    break
+        if usage is not None:
+            self._record(usage)
+
+
+def _chain_accepts_config(chain: Any) -> bool:
+    try:
+        sig = inspect.signature(chain.invoke)
+    except (TypeError, ValueError):
+        return False
+    if "config" in sig.parameters:
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+
+
+def _is_timeout_exception(exc: BaseException) -> bool:
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, TimeoutError):
+            return True
+        name = type(cur).__name__.lower()
+        msg = str(cur).lower()
+        if "timeout" in name or "timed out" in msg or "timeout" in msg or "deadline exceeded" in msg:
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def invoke_with_backoff(
+    chain,
+    messages,
+    max_retries: int | None = None,
+    base_delay_sec: float | None = None,
+    *,
+    usage_tracker: LLMUsageTracker | None = None,
+    stats_out: dict[str, Any] | None = None,
+):
+    """Retry transient free-tier rate limits / timeouts with short exponential backoff.
+
+    Always records attempt/retry/timeout/latency accounting into `stats_out` (even on failure).
+    Token counters are populated only when the provider exposes usage metadata via callbacks.
+    """
+    retries_max = max(0, int(config.LIMITS.get("llm_max_retries", 2) if max_retries is None else max_retries))
+    delay_base = float(config.LIMITS.get("llm_backoff_base_sec", 1.0) if base_delay_sec is None else base_delay_sec)
+    stats: dict[str, Any] = {
+        "calls": 0,
+        "attempts": 0,
+        "retries": 0,
+        "timeouts": 0,
+        "success": False,
+        "error_types": [],
+        "elapsed_ms": 0,
+    }
+    started = time.perf_counter()
+    use_config = usage_tracker is not None and _chain_accepts_config(chain)
+    try:
+        for attempt in range(retries_max + 1):
+            stats["attempts"] += 1
+            try:
+                if use_config:
+                    res = chain.invoke(messages, config={"callbacks": [usage_tracker]})
+                else:
+                    res = chain.invoke(messages)
+                stats["success"] = True
+                stats["calls"] = 1
+                return res
+            except Exception as exc:
+                stats["error_types"].append(type(exc).__name__)
+                if _is_timeout_exception(exc):
+                    stats["timeouts"] += 1
+                if attempt >= retries_max:
+                    raise
+                stats["retries"] += 1
+                time.sleep(delay_base * (2 ** attempt))
+    finally:
+        stats["elapsed_ms"] = max(0, int(round((time.perf_counter() - started) * 1000)))
+        if stats_out is not None:
+            stats_out.update(stats)
+
+
+def _merge_llm_usage(
+    base: dict[str, Any] | None,
+    role: str,
+    stats: dict[str, Any],
+    tracker: LLMUsageTracker | None = None,
+) -> dict[str, Any]:
+    """Accumulate per-role LLM call/timeout/latency/token accounting into a compact dict."""
+    roles: dict[str, dict[str, Any]] = {}
+    for name, entry in ((base or {}).get("by_role") or {}).items():
+        if isinstance(entry, dict):
+            roles[str(name)] = dict(entry)
+    prev = roles.get(role) or {}
+    new_calls = int(stats.get("calls") or 0)
+    tracker_timeouts = int(tracker.timeout_events) if tracker else 0
+    tracker_errors = list(tracker.error_types) if tracker else []
+    # Internal provider-fallback errors are invisible to the outer invoke() stats.
+    # Add them only when the outer invoke itself reported no exception (avoids double counting).
+    add_tracker_errors = bool(tracker and new_calls and not stats.get("error_types"))
+    extra_timeouts = tracker_timeouts if add_tracker_errors else 0
+    extra_errors = tracker_errors if add_tracker_errors else []
+    usage_events = int(tracker.usage_events) if tracker else 0
+    tokens_for_role = (
+        (int(tracker.prompt_tokens), int(tracker.completion_tokens), int(tracker.total_tokens))
+        if tracker and tracker.tokens_reported and usage_events > 0
+        else (0, 0, 0)
+    )
+    token_call_inc = 1 if (new_calls > 0 and tracker and tracker.tokens_reported and usage_events > 0) else 0
+    merged_role = {
+        "calls": int(prev.get("calls") or 0) + new_calls,
+        "attempts": int(prev.get("attempts") or 0) + int(stats.get("attempts") or 0),
+        "retries": int(prev.get("retries") or 0) + int(stats.get("retries") or 0),
+        "timeouts": int(prev.get("timeouts") or 0) + int(stats.get("timeouts") or 0) + extra_timeouts,
+        "elapsed_ms": int(prev.get("elapsed_ms") or 0) + int(stats.get("elapsed_ms") or 0),
+        "prompt_tokens": int(prev.get("prompt_tokens") or 0) + tokens_for_role[0],
+        "completion_tokens": int(prev.get("completion_tokens") or 0) + tokens_for_role[1],
+        "total_tokens": int(prev.get("total_tokens") or 0) + tokens_for_role[2],
+        "token_calls": int(prev.get("token_calls") or 0) + token_call_inc,
+        "token_events": int(prev.get("token_events") or 0) + usage_events,
+        "error_types": list(prev.get("error_types") or []) + list(stats.get("error_types") or []) + extra_errors,
+    }
+    roles[role] = merged_role
+    keys = ("calls", "attempts", "retries", "timeouts", "elapsed_ms", "prompt_tokens", "completion_tokens", "total_tokens", "token_calls", "token_events")
+    totals = {k: sum(int(r.get(k) or 0) for r in roles.values()) for k in keys}
+    called_roles = [r for r in roles.values() if int(r.get("calls") or 0) > 0]
+    tokens_reported = bool(called_roles) and all(
+        int(r.get("token_calls") or 0) >= int(r.get("calls") or 0) for r in called_roles
+    )
+    return {
+        **totals,
+        "tokens_reported": tokens_reported,
+        "by_role": roles,
+    }
+
+
+def _llm_usage_log_line(role: str, stats: dict[str, Any], tracker: LLMUsageTracker | None = None) -> str:
+    tok = f"tokens={tracker.total_tokens}" if (tracker and tracker.tokens_reported) else "tokens=n/a"
+    add_tracker_errors = bool(tracker and stats.get("calls") and not stats.get("error_types"))
+    errs_list = list(stats.get("error_types") or []) + (list(tracker.error_types) if add_tracker_errors else [])
+    timeouts = int(stats.get("timeouts") or 0) + (
+        int(tracker.timeout_events) if add_tracker_errors and tracker else 0
+    )
+    errs = ",".join(errs_list)
+    suffix = f" errors={errs}" if errs else ""
+    return (
+        f"[llm] {role}: calls={int(stats.get('calls') or 0)} attempts={int(stats.get('attempts') or 0)} "
+        f"retries={int(stats.get('retries') or 0)} timeouts={timeouts} "
+        f"elapsed_ms={int(stats.get('elapsed_ms') or 0)} {tok}{suffix}"
+    )
+
+
+def _format_llm_usage_markdown(usage: dict[str, Any] | None) -> str:
+    u = usage or {}
+    calls = int(u.get("calls") or 0)
+    if calls <= 0 and int(u.get("attempts") or 0) <= 0:
+        return ""
+    attempts = int(u.get("attempts") or 0)
+    retries = int(u.get("retries") or 0)
+    timeouts = int(u.get("timeouts") or 0)
+    elapsed = int(u.get("elapsed_ms") or 0)
+    if u.get("tokens_reported"):
+        tok = (
+            f"{int(u.get('total_tokens') or 0)} "
+            f"(prompt={int(u.get('prompt_tokens') or 0)}, completion={int(u.get('completion_tokens') or 0)})"
+        )
+    else:
+        tok = f"n/a ({int(u.get('token_calls') or 0)}/{calls} calls reported)"
+    return (
+        f"**LLM Usage**: calls={calls} | attempts={attempts} | retries={retries} | "
+        f"timeouts={timeouts} | elapsed_ms={elapsed} | tokens={tok}"
+    )
 
 
 def _build_gemini_model(model_key: str = "commander"):
@@ -466,9 +833,12 @@ def _build_gemini_model(model_key: str = "commander"):
         return None
     from langchain_google_genai import ChatGoogleGenerativeAI
 
+    timeout = float(config.LIMITS.get("llm_timeout_sec", 30))
     return ChatGoogleGenerativeAI(
         model=config.MODELS[model_key],
         google_api_key=api_key,
+        request_timeout=timeout,
+        retries=0,
     )
 
 
@@ -478,10 +848,13 @@ def _build_groq_model(model_key: str = "analyst"):
         return None
     from langchain_groq import ChatGroq
 
+    timeout = float(config.LIMITS.get("llm_timeout_sec", 30))
     return ChatGroq(
         model=config.MODELS[model_key],
         temperature=0.1,
         groq_api_key=api_key,
+        timeout=timeout,
+        max_retries=0,
     )
 
 
@@ -618,6 +991,74 @@ def choose_stock_sections(screener_key: str, snap: dict[str, Any]) -> tuple[str,
     return ("buy_sell_zone", "delivery")
 
 
+def _plan_finalist_sections(
+    screener_key: str,
+    snapshots: list[dict[str, Any]],
+) -> list[tuple[int, dict[str, Any], list[str]]]:
+    """Plan enrichment for top-2 finalists: fundamentals first, then signal-driven tabs.
+
+    Fundamentals (financials + shareholding) are fetched for both top finalists
+    before signal tabs so safety-critical red flags are populated even when the
+    page budget is tight; all reads still obey the existing page budget cap.
+    """
+    plans: list[tuple[int, dict[str, Any], list[str]]] = []
+    for idx, snap in enumerate(snapshots[:2]):
+        eq_url = str(snap.get("url") or "")
+        if "/equity/" not in eq_url:
+            continue
+        base_secs = list(choose_stock_sections(screener_key, snap))
+        secs = list(dict.fromkeys(["financials", "shareholding", *base_secs]))
+        plans.append((idx, snap, secs))
+    return plans
+
+
+def _apply_section_data_to_snapshot(
+    snap: dict[str, Any],
+    sec: str,
+    sec_data: dict[str, Any],
+) -> tuple[dict[str, Any], bool]:
+    """Attach one successful Trendlyne section payload to a snapshot; returns (snap, enriched)."""
+    if not isinstance(sec_data, dict) or sec_data.get("status") != "ok":
+        return snap, False
+    snap = dict(snap)
+    summary_txt = str(sec_data.get("summary") or "")
+    if sec == "buy_sell_zone":
+        snap["valuation_zone"] = summary_txt[:180]
+    elif sec == "shareholding":
+        snap["ownership_trend"] = summary_txt[:240]
+        sh_metrics = stock_section.shareholding_to_metrics(sec_data)
+        if sh_metrics:
+            merged_sh = dict(snap.get("shareholding") or {})
+            merged_sh.update(sh_metrics)
+            snap["shareholding"] = merged_sh
+    elif sec == "monthly_mf":
+        snap["mf_monthly_note"] = summary_txt[:240]
+    elif sec == "research_reports":
+        snap["broker_targets"] = summary_txt[:240]
+    elif sec == "deals":
+        snap["bulk_deals_note"] = summary_txt[:240]
+    elif sec == "financials":
+        snap["financials_summary"] = summary_txt[:240]
+        fin_metrics = stock_section.financials_to_metrics(sec_data)
+        if fin_metrics:
+            merged_fin = dict(snap.get("financials_yoy") or {})
+            merged_fin.update(fin_metrics)
+            snap["financials_yoy"] = merged_fin
+    elif sec == "delivery":
+        snap["delivery_summary"] = summary_txt[:240]
+    elif sec == "consensus":
+        snap["consensus_summary"] = summary_txt[:240]
+        if sec_data.get("metrics"):
+            snap["consensus_metrics"] = dict(sec_data["metrics"])
+    elif sec == "insider_sast":
+        snap["insider_sast_summary"] = summary_txt[:240]
+        if sec_data.get("signal") and sec_data.get("signal") != "NEUTRAL":
+            snap["insider_signal"] = sec_data["signal"]
+    else:
+        return snap, False
+    return tools._cap_snapshot_dict(snap, max_chars=int(config.LIMITS["max_snapshot_chars"])), True
+
+
 def _extract_screener_rotation_hint(available: list[str], cache_store: TTLCache | None = None) -> tuple[str, str]:
     """Return (last_primary, rotation_suggestion) so Auto mode rotates across saved screeners."""
     last = ""
@@ -707,6 +1148,7 @@ def format_markdown_report(state: ResearchState, execution_logs: list[str] | Non
     proposed = state.get("proposed_actions") or []
     pages_used = state.get("page_loads_used")
     max_pages = state.get("max_page_loads", config.LIMITS.get("max_page_loads", 18))
+    llm_usage_md = _format_llm_usage_markdown(state.get("llm_usage"))
 
     lines = [
         f"**Goal**: {state.get('user_goal', '')}",
@@ -734,6 +1176,8 @@ def format_markdown_report(state: ResearchState, execution_logs: list[str] | Non
         lines.append(f"**Skipped Filters (column missing in CSV)**: `{', '.join(skipped)}`")
     if pages_used is not None:
         lines.append(f"**Page Budget Used**: {pages_used} / {max_pages}")
+    if llm_usage_md:
+        lines.append(llm_usage_md)
     if diff_counts:
         lines.append(
             f"**Scan Diff**: NEW={diff_counts.get('NEW', 0)} | UP={diff_counts.get('SCORE_UP', 0)} | "
@@ -888,6 +1332,7 @@ def build_graph(
     watchlist_fn: Callable[..., str] | None = None,
     alert_fn: Callable[..., str] | None = None,
     market_pulse_fn: Callable[[], dict[str, Any]] | None = None,
+    asm_gsm_fn: Callable[..., dict[str, Any]] | None = None,
     cache_store: TTLCache | None = None,
     journal_store: ResearchJournal | None = None,
     commander_chain=None,
@@ -910,6 +1355,7 @@ def build_graph(
         sources = list(state.get("executed_sources", []))
         pages_used = int(state.get("page_loads_used", 0))
         max_pages = int(state.get("max_page_loads") or config.LIMITS.get("max_page_loads", 18))
+        live_asm = screener_fn is None or asm_gsm_fn is not None
 
         # Avoid opening live Chrome during offline tests that inject screener_fn without market_pulse_fn
         if market_pulse_fn is None and screener_fn is not None:
@@ -1039,23 +1485,36 @@ def build_graph(
                 except Exception as exc:
                     logs.append(f"[global_macro] Skipped ({type(exc).__name__})")
 
-            # Fetch active ASM/GSM surveillance list (1 page/day cached, 0 LLM tokens)
+            # Fetch active ASM/GSM surveillance list (1 page/day cached, 0 LLM tokens).
+            # Missing/unavailable surveillance data is fail-closed (blocks actionable adds later).
             asm_data: dict[str, Any] = {}
-            if screener_fn is None:
+            if live_asm:
+                asm_data = {"status": "unavailable", "reason": "not_fetched", "by_ticker": {}}
                 try:
                     c_store_asm = cache_store if cache_store is not None else TTLCache()
                     if pages_used + 1 <= max_pages or c_store_asm.get(asm_gsm_guard.CACHE_KEY) is not None:
-                        asm_data = asm_gsm_guard.get_asm_gsm_list(cache=c_store_asm)
+                        asm_getter = asm_gsm_fn or asm_gsm_guard.get_asm_gsm_list
+                        asm_data = asm_getter(cache=c_store_asm)
                         if not asm_data.get("cache_hit") and asm_data.get("status") == "ok":
                             pages_used += 1
                         if asm_data.get("status") == "ok":
                             if "asm_gsm" not in sources:
                                 sources.append("asm_gsm")
                             logs.append(f"[asm_gsm] Loaded {asm_data.get('count', 0)} active surveillance ticker(s) (cache_hit={asm_data.get('cache_hit', False)})")
+                        else:
+                            asm_state = str(asm_data.get("status") or "unknown")
+                            logs.append(f"[asm_gsm] UNAVAILABLE (status={asm_state}) - actionable adds blocked by fail-closed guard")
+                            gaps.append(f"ASM/GSM surveillance unavailable: status={asm_state}")
+                    else:
+                        asm_data = {"status": "unavailable", "reason": "page_budget", "by_ticker": {}}
+                        logs.append("[asm_gsm] UNAVAILABLE (page budget) - actionable adds blocked by fail-closed guard")
+                        gaps.append("ASM/GSM surveillance unavailable: page budget")
                 except tools.AuthRequiredError:
                     raise
                 except Exception as exc:
-                    logs.append(f"[asm_gsm] Skipped ({type(exc).__name__})")
+                    asm_data = {"status": "unavailable", "reason": type(exc).__name__, "by_ticker": {}}
+                    logs.append(f"[asm_gsm] UNAVAILABLE ({type(exc).__name__}) - actionable adds blocked by fail-closed guard")
+                    gaps.append(f"ASM/GSM surveillance unavailable: {type(exc).__name__}")
 
             # Fetch official NSE upcoming event calendar (1 GET/6h cached, 0 Trendlyne pages)
             ue_data: dict[str, Any] = {}
@@ -1155,7 +1614,12 @@ def build_graph(
             }
         except tools.AuthRequiredError as exc:
             logs.append(f"[AUTH_PAUSED] Market pulse halted: {exc}")
-            return {"market_pulse": {}, "auth_paused": True, "execution_logs": logs}
+            return {
+                "market_pulse": {},
+                "auth_paused": True,
+                "asm_gsm_data": {"status": "unavailable", "reason": "auth_paused", "by_ticker": {}} if live_asm else {},
+                "execution_logs": logs,
+            }
         except Exception as exc:
             gaps.append(f"Market pulse failed: {type(exc).__name__}")
             logs.append(f"[market_pulse] ERROR: {type(exc).__name__}: {exc}")
@@ -1163,6 +1627,7 @@ def build_graph(
             return {
                 "market_pulse": {"status": "error"},
                 "market_regime": regime,
+                "asm_gsm_data": {"status": "unavailable", "reason": "market_pulse_error", "by_ticker": {}} if live_asm else {},
                 "page_loads_used": pages_used,
                 "max_page_loads": max_pages,
                 "executed_sources": sources,
@@ -1309,8 +1774,18 @@ def build_graph(
                 f"Page budget remaining: {int(state.get('max_page_loads', 18)) - int(state.get('page_loads_used', 0))}"
             )
         )
+        commander_tracker = LLMUsageTracker()
+        commander_stats: dict[str, Any] = {}
         try:
-            decision: CommanderDecision = invoke_with_backoff(chain, [sys_msg, human_msg])
+            decision: CommanderDecision = invoke_with_backoff(
+                chain,
+                [sys_msg, human_msg],
+                usage_tracker=commander_tracker,
+                stats_out=commander_stats,
+            )
+            commander_usage = _merge_llm_usage(
+                state.get("llm_usage") or {}, "commander", commander_stats, commander_tracker
+            )
             raw_llm_choice = decision.selected_screener if decision.selected_screener in available else ""
             chosen = raw_llm_choice or default_screener
             summary = getattr(decision, "plan_summary", "") or decision.reasoning or ""
@@ -1387,10 +1862,15 @@ def build_graph(
                 "active_filters": merged,
                 "needs_retry": False,
                 "llm_fallback_used": False,
+                "llm_usage": commander_usage,
                 "auth_paused": False,
-                "execution_logs": list(state.get("execution_logs", [])) + [log],
+                "execution_logs": list(state.get("execution_logs", []))
+                + [_llm_usage_log_line("commander", commander_stats, commander_tracker), log],
             }
         except Exception as exc:
+            commander_usage = _merge_llm_usage(
+                state.get("llm_usage") or {}, "commander", commander_stats, commander_tracker
+            )
             log = f"[commander] Fallback to '{default_screener}' due to {type(exc).__name__}"
             return {
                 "attempt": 1,
@@ -1402,8 +1882,10 @@ def build_graph(
                 "active_filters": base_filters,
                 "needs_retry": False,
                 "llm_fallback_used": False,
+                "llm_usage": commander_usage,
                 "auth_paused": False,
-                "execution_logs": list(state.get("execution_logs", [])) + [log],
+                "execution_logs": list(state.get("execution_logs", []))
+                + [_llm_usage_log_line("commander", commander_stats, commander_tracker), log],
             }
 
     def screener_node(state: ResearchState) -> dict[str, Any]:
@@ -1432,17 +1914,26 @@ def build_graph(
                         effective_filters[fk] = min(float(effective_filters[fk]), float(fv))
                     elif fk == "max_pe":
                         effective_filters[fk] = max(float(effective_filters[fk]), float(fv))
-        try:
+        def _run_primary_screener_once() -> tuple[list[dict[str, Any]], dict[str, Any]]:
             if screener_fn is None:
-                rows, meta = tools.export_and_filter_screener_with_meta(
+                return tools.export_and_filter_screener_with_meta(
                     url, effective_filters, screener_key=key, max_rows=50
                 )
-            else:
-                result = run_screener(url, effective_filters, screener_key=key)
-                if isinstance(result, tuple) and len(result) == 2:
-                    rows, meta = result
-                else:
-                    rows = result
+            result = run_screener(url, effective_filters, screener_key=key)
+            if isinstance(result, tuple) and len(result) == 2:
+                return result
+            return result, {}
+
+        try:
+            try:
+                rows, meta = _run_primary_screener_once()
+            except tools.AuthRequiredError:
+                raise
+            except Exception as exc:
+                if not _is_timeout_exception(exc):
+                    raise
+                logs.append(f"[screener] retrying after {type(exc).__name__} on '{key}'...")
+                rows, meta = _run_primary_screener_once()
             pages_used += 1
             if "screener" not in sources:
                 sources.append("screener")
@@ -1543,7 +2034,7 @@ def build_graph(
             consensus_map: dict[str, list[str]] = {
                 k: list(v) for k, v in (state.get("plugin_consensus") or {}).items()
             }
-            if ranked and valid_plugin_names:
+            if ranked:
                 track_hint = "swing" if (preset == "swing" or key == "momentum_breakout") else "long_term"
                 c_usage = cache_store if cache_store is not None else (TTLCache() if screener_fn is None else None)
                 plug_out = run_matching_approved_plugins(
@@ -1555,7 +2046,18 @@ def build_graph(
                     approved_dir=approved_dir,
                     cache=c_usage,
                 )
+                disc_errors = plug_out.get("discovery_errors") or []
+                if disc_errors:
+                    err_txt = ", ".join(
+                        f"{d.get('tool')}:{d.get('status')}" for d in disc_errors[:5]
+                    )
+                    gaps.append(f"Approved plugin errors/skipped: {err_txt}")
+                    logs.append(f"[plugins] Discovery errors: {err_txt}")
                 newly_used = plug_out.get("used") or []
+                for p in newly_used:
+                    if p.get("status") != "ok":
+                        perr = "; ".join(str(x) for x in (p.get("errors") or [])[:1])
+                        logs.append(f"[plugins] {p.get('tool')} status={p.get('status')} {perr}".strip())
                 if newly_used:
                     seen_tools = {p.get("tool") for p in plugins_used}
                     for p in newly_used:
@@ -1631,17 +2133,12 @@ def build_graph(
         # Classify all candidates into ACTIVE_SETUP vs REVERSAL_WATCH (risky/oversold kept!)
         # and rotate past recently-analyzed tickers so scans stop repeating the same 5 stocks.
         if snapshot_fn is None and max_snaps > 0 and len(all_pool) > max_snaps:
-            recently_seen: set[str] = set()
-            try:
-                j_path = getattr(journal_store, "db_path", None) if journal_store is not None else config.DATA_DIR / "journal.db"
-                if j_path and Path(j_path).is_file():
-                    with sqlite3.connect(str(j_path)) as jconn:
-                        rows_recent = jconn.execute(
-                            "SELECT DISTINCT UPPER(ticker) FROM journal_entries WHERE run_date >= datetime('now', '-3 days')"
-                        ).fetchall()
-                        recently_seen = {str(r[0]).strip().upper() for r in rows_recent if r and r[0]}
-            except Exception:
-                recently_seen = set()
+            j_path = getattr(journal_store, "db_path", None) if journal_store is not None else config.DATA_DIR / "journal.db"
+            fresh_errors: list[str] = []
+            recently_seen: set[str] = _recently_seen_tickers(j_path, days=3, errors_out=fresh_errors)
+            for ferr in fresh_errors:
+                gaps.append(f"Freshness rotation degraded: {ferr}")
+                logs.append(f"[discovery] {ferr}")
 
             if upstox_data.get_upstox_token():
                 c_pre = cache_store if cache_store is not None else TTLCache()
@@ -1759,6 +2256,9 @@ def build_graph(
                 logs.append(f"[researcher] Browser session error: {type(exc).__name__}: {exc}")
 
             # Enrich snapshots with exact read-only Upstox V3 OHLCV technicals (0 Trendlyne pages!)
+            if not upstox_data.get_upstox_token():
+                gaps.append("Upstox enrichment skipped: UPSTOX_ACCESS_TOKEN not configured.")
+                logs.append("[upstox] Skipped enrichment (token not configured)")
             if upstox_data.get_upstox_token():
                 c_store = cache_store if cache_store is not None else TTLCache()
                 if prefetched_nifty:
@@ -1769,6 +2269,7 @@ def build_graph(
                     )
                 if n_status in ("ok", "cache_hit"):
                     upstox_enriched = 0
+                    upstox_failures: list[str] = []
                     tech_by_ticker: dict[str, dict[str, Any]] = {}
                     for idx, snap in enumerate(snapshots):
                         t = str(snap.get("ticker", "")).strip().upper()
@@ -1781,10 +2282,13 @@ def build_graph(
                             else:
                                 key = upstox_data.resolve_instrument_key(t, isin=isin or None)
                             if not key:
+                                upstox_failures.append(f"{t}:unmapped")
                                 continue
                             sc, sc_status = upstox_data.fetch_daily_candles(key, days=365, cache=c_store)
                             if sc_status in ("ok", "cache_hit") and sc:
                                 tech = upstox_data.compute_technicals_from_candles(sc, nifty_candles)
+                            else:
+                                upstox_failures.append(f"{t}:{sc_status}")
                         if tech is not None:
                             tech_by_ticker[t] = tech
                             if t in pool_tag_by_t:
@@ -1815,12 +2319,28 @@ def build_graph(
                         if "upstox" not in sources:
                             sources.append("upstox")
                         logs.append(f"[upstox] Enriched {upstox_enriched} snapshot(s) with OHLCV technicals & RS vs NIFTY")
+                    if upstox_failures:
+                        fail_txt = ", ".join(upstox_failures[:8])
+                        gaps.append(
+                            f"Upstox technical enrichment incomplete for {len(upstox_failures)} finalist(s): {fail_txt}"
+                        )
+                        logs.append(f"[upstox] Enrichment incomplete ({len(upstox_failures)}): {fail_txt}")
+                        if any("auth_expired" in f for f in upstox_failures):
+                            logs.append("[upstox] AUTH_EXPIRED - refresh UPSTOX_ACCESS_TOKEN")
                     open_radar = state.get("open_radar_triggers") or []
                     if open_radar and tech_by_ticker:
-                        fired_radar = upstox_data.check_radar_price_triggers(open_radar, tech_by_ticker)
+                        radar_errors: list[str] = []
+                        fired_radar = upstox_data.check_radar_price_triggers(
+                            open_radar, tech_by_ticker, errors_out=radar_errors
+                        )
+                        if radar_errors:
+                            r_err_txt = ", ".join(radar_errors[:5])
+                            gaps.append(f"Radar trigger evaluation skipped malformed row(s): {r_err_txt}")
+                            logs.append(f"[upstox] Radar trigger errors: {r_err_txt}")
                         if fired_radar:
                             logs.append(f"[upstox] Fired {len(fired_radar)} Radar trigger(s)")
                 else:
+                    gaps.append(f"Upstox enrichment skipped: NIFTY50 candle status={n_status}")
                     logs.append(f"[upstox] Skipped enrichment (NIFTY status={n_status})")
 
             # Enrich finalists with primary-source BSE/NSE filings & concall/risk alerts (0 Trendlyne pages)
@@ -1853,6 +2373,7 @@ def build_graph(
                         sources.append("filings")
                     logs.append(f"[filings] Enriched {filings_enriched} finalist(s) with BSE/NSE announcements")
             except Exception as exc:
+                gaps.append(f"Filings enrichment failed: {type(exc).__name__}")
                 logs.append(f"[filings] Skipped enrichment ({type(exc).__name__})")
 
             # Zero-token event matching + priced-in / market-reaction check
@@ -1906,62 +2427,53 @@ def build_graph(
                 except Exception:
                     pass
 
-            # Enrich top 1-2 finalists with signal-driven Trendlyne section tabs (strictly within page budget)
-            # On Attempt 1 reserve headroom for a potential Pass 2 screener + snapshots.
-            sec_budget_cap = max_pages - 4 if int(state.get("attempt", 1)) == 1 else max_pages
+            # Enrich top 1-2 finalists: fundamentals first, then signal-driven tabs (strictly within page budget).
+            # Reserve retry headroom only when opt-in Pass 2 retry is actually allowed.
+            reserve_for_retry = 4 if (int(state.get("attempt", 1)) == 1 and bool(state.get("allow_retry", False))) else 0
+            sec_budget_cap = max_pages - reserve_for_retry
             try:
                 c_store = cache_store if cache_store is not None else TTLCache()
                 sec_enriched = 0
                 cur_scr_key = str(state.get("selected_screener") or "quality_growth")
-                for idx, snap in enumerate(snapshots[:2]):
-                    eq_url = str(snap.get("url") or "")
-                    if "/equity/" not in eq_url:
-                        continue
-                    chosen_secs = choose_stock_sections(cur_scr_key, snap)
-                    for sec in chosen_secs:
+                plans = _plan_finalist_sections(cur_scr_key, snapshots)
+                max_rounds = max((len(secs) for _, _, secs in plans), default=0)
+                for round_idx in range(max_rounds):
+                    for idx, _planned_snap, secs in plans:
+                        if round_idx >= len(secs):
+                            continue
                         if pages_used >= sec_budget_cap:
                             break
-                        sec_data = stock_section.fetch_stock_section(eq_url, sec, cache=c_store)
+                        current_snap = snapshots[idx]
+                        sec = secs[round_idx]
+                        eq_url = str(current_snap.get("url") or "")
+                        ticker_label = str(current_snap.get("ticker") or "?")
+                        try:
+                            sec_data = stock_section.fetch_stock_section(eq_url, sec, cache=c_store)
+                        except tools.AuthRequiredError:
+                            raise
+                        except Exception as exc:
+                            gaps.append(f"Section '{sec}' failed for {ticker_label}: {type(exc).__name__}")
+                            logs.append(f"[stock_section] {ticker_label} {sec} failed ({type(exc).__name__})")
+                            continue
                         if not sec_data.get("cache_hit"):
                             pages_used += 1
-                        if sec_data.get("status") == "ok":
-                            summary_txt = str(sec_data.get("summary") or "")
-                            if sec == "buy_sell_zone":
-                                snap["valuation_zone"] = summary_txt[:180]
-                            elif sec == "shareholding":
-                                snap["ownership_trend"] = summary_txt[:240]
-                            elif sec == "monthly_mf":
-                                snap["mf_monthly_note"] = summary_txt[:240]
-                            elif sec == "research_reports":
-                                snap["broker_targets"] = summary_txt[:240]
-                            elif sec == "deals":
-                                snap["bulk_deals_note"] = summary_txt[:240]
-                            elif sec == "financials":
-                                snap["financials_summary"] = summary_txt[:240]
-                                if sec_data.get("metrics"):
-                                    snap["financials_yoy"] = dict(sec_data["metrics"])
-                            elif sec == "delivery":
-                                snap["delivery_summary"] = summary_txt[:240]
-                            elif sec == "consensus":
-                                snap["consensus_summary"] = summary_txt[:240]
-                                if sec_data.get("metrics"):
-                                    snap["consensus_metrics"] = dict(sec_data["metrics"])
-                            elif sec == "insider_sast":
-                                snap["insider_sast_summary"] = summary_txt[:240]
-                                if sec_data.get("signal") and sec_data.get("signal") != "NEUTRAL":
-                                    snap["insider_signal"] = sec_data["signal"]
-                            snapshots[idx] = tools._cap_snapshot_dict(
-                                snap, max_chars=int(config.LIMITS["max_snapshot_chars"])
-                            )
+                        updated_snap, enriched = _apply_section_data_to_snapshot(current_snap, sec, sec_data)
+                        if enriched:
+                            snapshots[idx] = updated_snap
                             if sec not in sources:
                                 sources.append(sec)
                             sec_enriched += 1
+                        elif sec_data.get("status") != "ok":
+                            sec_status = sec_data.get("status", "unknown")
+                            gaps.append(f"Section '{sec}' empty/unavailable for {ticker_label} (status={sec_status})")
+                            logs.append(f"[stock_section] {ticker_label} {sec} not enriched (status={sec_status})")
                 if sec_enriched:
                     logs.append(f"[stock_section] Enriched top finalists ({sec_enriched} dynamic section read(s))")
             except tools.AuthRequiredError as exc:
                 logs.append(f"[AUTH_PAUSED] Stopped during stock_section: {exc}")
                 return {"deep_snapshots": snapshots, "auth_paused": True, "execution_logs": logs, "page_loads_used": pages_used}
             except Exception as exc:
+                gaps.append(f"Stock section enrichment failed: {type(exc).__name__}")
                 logs.append(f"[stock_section] Skipped enrichment ({type(exc).__name__})")
         else:
             for ticker, _stock_name in targets:
@@ -1976,6 +2488,11 @@ def build_graph(
                     gaps.append(f"Snapshot failed for {ticker}: {type(exc).__name__}")
                     logs.append(f"[researcher] Snapshot failed for {ticker}: {type(exc).__name__}: {exc}")
 
+        for snap in snapshots:
+            if str(snap.get("snapshot_status") or "").strip().lower() in ("empty", "failed", "unusable"):
+                snap_tk = str(snap.get("ticker") or "?")
+                gaps.append(f"Snapshot parse empty for {snap_tk}: no usable DVM/technical/ownership fields.")
+                logs.append(f"[researcher] Snapshot parse empty for {snap_tk} - flagged")
         if snapshots and "snapshot" not in sources:
             sources.append("snapshot")
         logs.append(f"[researcher] Collected {len(snapshots)} compact stock snapshots")
@@ -2001,7 +2518,7 @@ def build_graph(
         executed_sources = set(state.get("executed_sources") or ["screener"])
         if "snapshot" in executed_sources or snapshots:
             executed_sources.add("snapshot")
-        executed_sources.update({"rules", "red_flag", "red_flags", "filings", "announcements"})
+        executed_sources.update({"rules", "red_flag", "red_flags"})
 
         if not candidates:
             logs.append("[analyst] No candidates to analyze on this pass")
@@ -2066,11 +2583,14 @@ def build_graph(
                 "metrics": metrics_d,
                 "snapshot": snap_d,
                 "financials": snap_d.get("financials_yoy") or {},
+                "shareholding": snap_d.get("shareholding") or {},
                 "sector_rotation": sec_rot_ctx,
                 "surveillance": asm_gsm_guard.check_ticker_surveillance(t, asm_ctx),
                 "upcoming_events": upcoming_events.get_ticker_upcoming_events(t, ue_ctx, max_days=14),
                 "book_context": book_ctx,
             }
+            if asm_ctx:
+                bundle["surveillance_status"] = asm_gsm_guard.surveillance_status(asm_ctx)
             flags = check_red_flags(bundle)
             bundle["red_flags"] = flags
             bundle["classification"] = classify_quality_and_timing(bundle, flags)
@@ -2079,6 +2599,7 @@ def build_graph(
         chain = analyst_chain if analyst_chain is not None else _get_analyst_chain()
         raw_evals: list[dict[str, Any]] = []
         fallback_used = False
+        llm_usage = dict(state.get("llm_usage") or {})
 
         if chain is None:
             raw_evals = _deterministic_fallback_evaluations(candidates)
@@ -2138,14 +2659,25 @@ def build_graph(
                     f"{wrap_untrusted_data(snapshots)}"
                 )
             )
+            a_tracker = LLMUsageTracker()
+            a_stats: dict[str, Any] = {}
             try:
-                batch: AnalystBatch = invoke_with_backoff(chain, [sys_msg, human_msg])
+                batch: AnalystBatch = invoke_with_backoff(
+                    chain,
+                    [sys_msg, human_msg],
+                    usage_tracker=a_tracker,
+                    stats_out=a_stats,
+                )
                 raw_evals = [item.model_dump() for item in batch.evaluations]
+                logs.append(_llm_usage_log_line("analyst", a_stats, a_tracker))
                 logs.append(f"[analyst] Evaluated {len(raw_evals)} stocks via LLM")
             except Exception as exc:
                 raw_evals = _deterministic_fallback_evaluations(candidates)
                 fallback_used = True
+                logs.append(_llm_usage_log_line("analyst", a_stats, a_tracker))
                 logs.append(f"[analyst] LLM failure ({type(exc).__name__}); using deterministic fallback")
+            if a_stats:
+                llm_usage = _merge_llm_usage(llm_usage, "analyst", a_stats, a_tracker)
 
         for item in raw_evals:
             t = str(item.get("ticker", "")).strip().upper()
@@ -2178,6 +2710,7 @@ def build_graph(
             "raw_evaluations": raw_evals,
             "evidence_bundles": list(evidence_by_ticker.values()),
             "llm_fallback_used": fallback_used,
+            "llm_usage": llm_usage,
             "execution_logs": logs,
         }
 
@@ -2188,6 +2721,7 @@ def build_graph(
         raw_evals = list(state.get("raw_evaluations") or [])
         bundles = list(state.get("evidence_bundles") or [])
         logs = list(state.get("execution_logs", []))
+        gaps = list(state.get("data_gaps", []))
         min_score = int(config.LIMITS["min_conviction_for_action"])
         critic_min = int(config.LIMITS.get("critic_min_score", min_score))
         prior_evals = list(state.get("evaluations", [])) if int(state.get("attempt", 1)) >= 2 else []
@@ -2196,7 +2730,7 @@ def build_graph(
         executed_sources = set(state.get("executed_sources") or ["screener"])
         if "snapshot" in executed_sources or snapshots:
             executed_sources.add("snapshot")
-        executed_sources.update({"rules", "red_flag", "red_flags", "filings", "announcements"})
+        executed_sources.update({"rules", "red_flag", "red_flags"})
 
         evidence_by_ticker = {
             str(b.get("ticker", "")).strip().upper(): b
@@ -2207,18 +2741,38 @@ def build_graph(
         finalists = [
             e
             for e in raw_evals
-            if int(e.get("conviction_score", 0)) >= critic_min
+            if coerce_conviction_score(e.get("conviction_score", 0)) >= critic_min
             and str(e.get("ticker", "")).upper() in evidence_by_ticker
             and not state.get("llm_fallback_used")
         ]
 
         critic_reviews: list[dict[str, Any]] = []
         critic_by_ticker: dict[str, dict[str, Any]] = {}
+        critic_unavailable_tickers: set[str] = set()
+        llm_usage = dict(state.get("llm_usage") or {})
 
         if finalists:
-            # In offline tests where analyst_chain is injected without critic_chain, skip live Critic API call
-            c_chain = critic_chain if critic_chain is not None else (None if analyst_chain is not None else _get_critic_chain())
-            if c_chain is not None:
+            finalist_tickers = {str(e["ticker"]).strip().upper() for e in finalists}
+            # In offline tests where analyst_chain is injected without critic_chain, skip live Critic API call.
+            # Production calls build_graph() with neither chain injected, so chain absence/failure is fail-closed.
+            critic_init_error: str | None = None
+            try:
+                c_chain = critic_chain if critic_chain is not None else (None if analyst_chain is not None else _get_critic_chain())
+            except Exception as exc:
+                c_chain = None
+                critic_init_error = type(exc).__name__
+                critic_unavailable_tickers.update(finalist_tickers)
+                gaps.append(f"Critic chain initialization failed: {critic_init_error}")
+                logs.append(f"[critic] INIT FAILED ({critic_init_error}) - actionable picks capped")
+            if c_chain is None:
+                if critic_init_error is None:
+                    if analyst_chain is None:
+                        critic_unavailable_tickers.update(finalist_tickers)
+                        gaps.append("Critic review unavailable: critic chain is not configured.")
+                        logs.append("[critic] UNAVAILABLE (critic chain not configured) - actionable picks capped")
+                    else:
+                        logs.append("[critic] Skipped (offline injected analyst chain without critic chain)")
+            else:
                 finalist_bundles = {}
                 for e in finalists:
                     tk = str(e["ticker"]).upper()
@@ -2228,31 +2782,7 @@ def build_graph(
                     fin = b.get("financials") or {}
                     sh = b.get("shareholding") or {}
                     ut = snap.get("upstox_tech") or {}
-                    compact_metrics = {
-                        k: m.get(k)
-                        for k in (
-                            "Durability Score",
-                            "Valuation Score",
-                            "Momentum Score",
-                            "PE TTM",
-                            "PBV Adjusted",
-                            "ROE Annual %",
-                            "ROCE Annual %",
-                            "Market Cap",
-                            "Debt/Equity",
-                            "Total Debt to Total Equity Annual",
-                            "Revenue YoY Growth %",
-                            "Net Profit YoY Growth %",
-                            "Revenue Growth Annual YoY %",
-                            "Net Profit Annual YoY Growth %",
-                            "PAT YoY Gr Qtr%",
-                            "Rev YoY Gr Qtr%",
-                            "Prom Pledge Qtr%",
-                            "Piotroski Score",
-                            "Sector",
-                        )
-                        if m.get(k) is not None and m.get(k) != ""
-                    }
+                    compact_metrics = _compact_metrics_for_critic(m)
                     compact_tech = {
                         k: ut.get(k)
                         for k in (
@@ -2316,8 +2846,15 @@ def build_graph(
                         f"Finalists to attack:\n{wrap_untrusted_data(finalist_bundles)}"
                     )
                 )
+                c_tracker = LLMUsageTracker()
+                c_stats: dict[str, Any] = {}
                 try:
-                    c_batch: CriticBatch = invoke_with_backoff(c_chain, [sys_msg, human_msg])
+                    c_batch: CriticBatch = invoke_with_backoff(
+                        c_chain,
+                        [sys_msg, human_msg],
+                        usage_tracker=c_tracker,
+                        stats_out=c_stats,
+                    )
                     for a in c_batch.assessments:
                         d = a.model_dump()
                         t = str(d.get("ticker", "")).strip().upper()
@@ -2325,11 +2862,22 @@ def build_graph(
                             d["ticker"] = t
                             critic_reviews.append(d)
                             critic_by_ticker[t] = d
+                    missing_critic = finalist_tickers - set(critic_by_ticker)
+                    if missing_critic:
+                        critic_unavailable_tickers.update(missing_critic)
+                        gaps.append(f"Critic review missing for finalist(s): {', '.join(sorted(missing_critic))}.")
+                        logs.append(f"[critic] Missing assessments for {len(missing_critic)} finalist(s) - capped")
+                    logs.append(_llm_usage_log_line("critic", c_stats, c_tracker))
                     logs.append(f"[critic] Red-teamed {len(critic_reviews)} finalist(s)")
                 except Exception as exc:
-                    logs.append(f"[critic] Skipped due to {type(exc).__name__}")
+                    critic_unavailable_tickers.update(finalist_tickers)
+                    gaps.append(f"Critic review failed: {type(exc).__name__}")
+                    logs.append(_llm_usage_log_line("critic", c_stats, c_tracker))
+                    logs.append(f"[critic] FAILED ({type(exc).__name__}) - actionable picks capped")
+                if c_stats:
+                    llm_usage = _merge_llm_usage(llm_usage, "critic", c_stats, c_tracker)
         else:
-            logs.append("[critic] Skipped (0 finalists >= bar or fallback mode — 0 tokens)")
+            logs.append("[critic] Skipped (0 finalists >= bar or fallback mode - 0 tokens)")
 
         # Zero-token deterministic hallucination guard + Critic + skipped-required-filter hard caps
         skipped_req = [
@@ -2341,6 +2889,7 @@ def build_graph(
             evidence_by_ticker,
             executed_sources,
             critic_by_ticker=critic_by_ticker,
+            critic_unavailable_tickers=critic_unavailable_tickers,
             skipped_required_filters=skipped_req,
             min_conviction_for_action=min_score,
             market_regime=state.get("market_regime"),
@@ -2369,7 +2918,7 @@ def build_graph(
         high_conv = sum(
             1
             for e in combined_evals
-            if int(e.get("conviction_score", 0)) >= min_score
+            if coerce_conviction_score(e.get("conviction_score", 0)) >= min_score
             and e.get("recommended_action") in ("ADD_TO_WATCHLIST", "PRIORITY_WATCHLIST")
         )
         if (
@@ -2387,6 +2936,8 @@ def build_graph(
             "critic_reviews": critic_reviews,
             "proposed_actions": proposed,
             "verification_results": ver_results,
+            "llm_usage": llm_usage,
+            "data_gaps": gaps,
             "execution_logs": logs,
         }
 
@@ -2409,7 +2960,7 @@ def build_graph(
         high_conviction = sum(
             1
             for e in state.get("evaluations", [])
-            if int(e.get("conviction_score", 0)) >= min_score
+            if coerce_conviction_score(e.get("conviction_score", 0)) >= min_score
             and e.get("recommended_action") in ("ADD_TO_WATCHLIST", "PRIORITY_WATCHLIST")
         )
         next_scr = choose_pass2_screener(
@@ -2571,7 +3122,7 @@ def main() -> int:
         if gate_info.get("changed") is False:
             return 0
 
-    thread_id = args.thread_id or f"scan_{datetime.now():%Y%m%d_%H%M%S}"
+    thread_id = args.thread_id or f"scan_{datetime.now():%Y%m%d_%H%M%S_%f}"
     run_cfg = {"configurable": {"thread_id": thread_id}}
 
     conn = sqlite3.connect(str(config.CHECKPOINTS_DB), check_same_thread=False)

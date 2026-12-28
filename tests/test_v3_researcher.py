@@ -306,9 +306,14 @@ def test_graph_critic_runs_only_for_finalists_and_routes_split_watchlists(tmp_pa
         assert critic.calls == 1
         by_t = {a["ticker"]: a for a in vals["proposed_actions"]}
         assert by_t["AAA"]["watchlist"] == "AI_Swing_Setups"
-        assert by_t["BBB"]["action"] == "TRACK_WAIT_FOR_ENTRY"
-        assert by_t["BBB"]["watchlist"] == "AI_Research_Radar"
-        assert by_t["BBB"]["revisit_trigger"] == "Reclaim 50 DMA"
+        # Critic-downgraded picks are report-only (not proposed to Radar).
+        assert "BBB" not in by_t
+        bbb_eval = next(e for e in vals["evaluations"] if e["ticker"] == "BBB")
+        assert bbb_eval["recommended_action"] == "TRACK_WAIT_FOR_ENTRY"
+        assert bbb_eval["revisit_trigger"] == "Reclaim 50 DMA"
+        assert bbb_eval.get("verifier_downgraded") is True
+        bbb_ver = next(v for v in vals["verification_results"] if v["ticker"] == "BBB")
+        assert "critic_downgrade_to_wait" in bbb_ver["gate_reasons"]
         assert "CCC" not in by_t
     finally:
         conn.close()

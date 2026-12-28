@@ -28,7 +28,11 @@ TOOL_CATALOG: tuple[ToolSpec, ...] = (
     ToolSpec("upstox_technicals", "upstox_technicals(isin)", "OHLCV, DMAs, RSI, MACD, RS, vol", page_cost=0),
     ToolSpec("nse_announcements", "nse_announcements(t, bse)", "Finalist BSE/NSE filings (6h cache)", page_cost=0),
     ToolSpec("market_events", "market_events()", "Insights, rapid results, concalls (2-6h)", page_cost=2),
-    ToolSpec("stock_section", "stock_section(url, sec)", "shareholding|mf|fin|deals|zone|reports|actions", page_cost=1),
+    ToolSpec("stock_section", "stock_section(url, sec)", "shareholding|mf|fin|deals|zone|reports|actions|delivery|consensus|insider_sast", page_cost=1),
+    ToolSpec("trendlyne_alpha", "trendlyne_alpha(feed)", "OI, industry results, brokers, alerts (4-24h)", page_cost=1),
+    ToolSpec("asm_gsm_guard", "asm_gsm_guard()", "Active ASM/GSM surveillance list (24h cache)", page_cost=1),
+    ToolSpec("upcoming_events", "upcoming_events()", "NSE event calendar (6h cache)", page_cost=0),
+    ToolSpec("global_macro", "global_macro()", "USDINR, Brent, US10Y, DXY, Gold, S&P (1h)", page_cost=0),
     ToolSpec("superstars_feed", "superstars_feed()", "Superstar buys/sells (7d cache)", page_cost=1),
     ToolSpec("check_red_flags", "check_red_flags()", "BFSI/YoY pledge, drops, knife, priced-in", page_cost=0),
 )

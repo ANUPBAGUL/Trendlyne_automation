@@ -36,9 +36,9 @@ def test_single_stock_research_deterministic_and_marks_bench_audited(tmp_path: P
         use_llm=False,
         snapshot_fn=lambda t: {"ticker": t, "url": "https://trendlyne.com/equity/1/TESTCO/testco/", "stock_name": "Test Co"},
         section_fn=lambda u, sec: (
-            {"metrics": {"revenue_yoy_pct": -18.0, "pat_yoy_pct": 22.0}}
+            {"status": "ok", "summary": "Quarterly revenue declined", "metrics": {"revenue_yoy_pct": -18.0, "pat_yoy_pct": 22.0}}
             if sec == "financials"
-            else ({"latest_pct": {"promoter": 52.0, "fii": 18.0}} if sec == "shareholding" else {})
+            else ({"status": "ok", "summary": "Promoter holding 52%", "latest_pct": {"promoter": 52.0, "fii": 18.0}} if sec == "shareholding" else {})
         ),
         filings_fn=lambda t: {"announcements": [], "risk_alerts": []},
         upstox_fn=lambda k: (_fake_candles(), "ok"),

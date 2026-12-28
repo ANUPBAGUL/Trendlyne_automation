@@ -15,7 +15,7 @@ from platform_scout import (
     run_scout,
     select_fresh_hypotheses,
 )
-from screener_builder import FULL_PARAM_CATALOG_PATH, load_param_catalog, validate_spec_params
+from screener_builder import load_param_catalog, validate_spec_params
 from tl_tools.core.journal import ResearchJournal
 
 
@@ -118,10 +118,13 @@ def test_run_scout_offline_writes_memo_and_stages_valid_draft_without_promoting(
     assert staged_name not in res2["fresh_hypotheses"]
 
 
-def test_research_library_params_all_exist_in_full_basic_catalog():
-    fws = load_research_library()
+def test_research_library_params_all_exist_in_full_basic_catalog(data_fixture_dir):
+    fws = load_research_library(data_fixture_dir / "research_library.json")
     assert len(fws) >= 6
-    full_cat = load_param_catalog(max_tier="Basic Plan", catalog_path=FULL_PARAM_CATALOG_PATH)
+    full_cat = load_param_catalog(
+        max_tier="Basic Plan",
+        catalog_path=data_fixture_dir / "trendlyne_params_india_full.json",
+    )
     assert len(full_cat) >= 1000
     for fw in fws:
         for p in fw.get("candidate_params", []):

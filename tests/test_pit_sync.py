@@ -139,7 +139,7 @@ def test_sync_diff_screener_schema_drift_and_watchlist_diff(tmp_path: Path):
 
 
 def test_ui_atlas_and_sync_diff_endpoints():
-    client = TestClient(ui_server.app)
+    client = TestClient(ui_server.app, base_url="http://127.0.0.1:8765")
     r1 = client.get("/api/atlas")
     assert r1.status_code == 200
     d1 = r1.json()

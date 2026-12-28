@@ -7,6 +7,7 @@ returns until >= `min_required` real matured 30/90/180d reviews exist. Never fak
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -20,36 +21,68 @@ DEFAULT_REVIEWS_PATH = config.DATA_DIR / "journal_reviews.json"
 DEFAULT_SHADOW_LOG = config.DATA_DIR / "shadow_runs.jsonl"
 
 
-def _load_reviews(reviews_path: Path) -> list[dict[str, Any]]:
+def _load_reviews_checked(reviews_path: Path) -> tuple[list[dict[str, Any]], list[str]]:
     if not reviews_path.is_file():
-        return []
+        return [], []
+    errors: list[str] = []
     try:
         raw = json.loads(reviews_path.read_text(encoding="utf-8"))
-        if isinstance(raw, list):
-            return [r for r in raw if isinstance(r, dict)]
-        if isinstance(raw, dict):
-            items = raw.get("reviews") or raw.get("items") or []
-            return [r for r in items if isinstance(r, dict)]
-    except Exception:
-        return []
-    return []
+    except Exception as exc:
+        return [], [f"{reviews_path.name}: invalid JSON ({type(exc).__name__})"]
+    if isinstance(raw, list):
+        items = raw
+    elif isinstance(raw, dict):
+        if "reviews" in raw:
+            items = raw.get("reviews")
+        elif "items" in raw:
+            items = raw.get("items")
+        else:
+            items = []
+        if not isinstance(items, list):
+            return [], [f"{reviews_path.name}: expected list of reviews"]
+    else:
+        return [], [f"{reviews_path.name}: expected JSON list or object"]
+    out = [r for r in items if isinstance(r, dict)]
+    dropped = len(items) - len(out)
+    if dropped:
+        errors.append(f"{reviews_path.name}: skipped {dropped} non-object review row(s)")
+    return out, errors
 
 
-def _load_shadow_runs(shadow_log: Path) -> list[dict[str, Any]]:
+def _load_reviews(reviews_path: Path) -> list[dict[str, Any]]:
+    return _load_reviews_checked(reviews_path)[0]
+
+
+def _load_shadow_runs_checked(shadow_log: Path) -> tuple[list[dict[str, Any]], list[str]]:
     if not shadow_log.is_file():
-        return []
+        return [], []
+    try:
+        text = shadow_log.read_text(encoding="utf-8")
+    except Exception as exc:
+        return [], [f"{shadow_log.name}: read failed ({type(exc).__name__})"]
     out: list[dict[str, Any]] = []
-    for line in shadow_log.read_text(encoding="utf-8").splitlines():
+    errors: list[str] = []
+    skipped = 0
+    for idx, line in enumerate(text.splitlines(), start=1):
         line = line.strip()
         if not line:
             continue
         try:
             obj = json.loads(line)
-            if isinstance(obj, dict):
-                out.append(obj)
         except Exception:
+            skipped += 1
             continue
-    return out
+        if isinstance(obj, dict):
+            out.append(obj)
+        else:
+            skipped += 1
+    if skipped:
+        errors.append(f"{shadow_log.name}: skipped {skipped} invalid/non-object line(s)")
+    return out, errors
+
+
+def _load_shadow_runs(shadow_log: Path) -> list[dict[str, Any]]:
+    return _load_shadow_runs_checked(shadow_log)[0]
 
 
 def compute_attribution_scorecard(
@@ -64,9 +97,18 @@ def compute_attribution_scorecard(
     rpath = Path(reviews_path) if reviews_path is not None else DEFAULT_REVIEWS_PATH
     slog = Path(shadow_log) if shadow_log is not None else DEFAULT_SHADOW_LOG
 
-    reviews = _load_reviews(rpath)
-    matured = [r for r in reviews if isinstance(r.get("excess_return_pct"), (int, float))]
-    shadow_runs = _load_shadow_runs(slog)
+    errors: list[str] = []
+    reviews, review_errors = _load_reviews_checked(rpath)
+    errors.extend(review_errors)
+    matured = [
+        r
+        for r in reviews
+        if isinstance(r.get("excess_return_pct"), (int, float))
+        and not isinstance(r.get("excess_return_pct"), bool)
+        and math.isfinite(float(r.get("excess_return_pct")))
+    ]
+    shadow_runs, shadow_errors = _load_shadow_runs_checked(slog)
+    errors.extend(shadow_errors)
 
     by_action_counts: Counter[str] = Counter()
     by_regime_counts: Counter[str] = Counter()
@@ -74,39 +116,42 @@ def compute_attribution_scorecard(
     total_journal_entries = 0
 
     if jdb.is_file():
-        with open_db(jdb) as conn:
-            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-            if "journal_entries" in tables:
-                rows = conn.execute("SELECT action, regime FROM journal_entries").fetchall()
-                total_journal_entries = len(rows)
-                for r in rows:
-                    by_action_counts[str(r["action"] or "UNKNOWN")] += 1
-                    by_regime_counts[str(r["regime"] or "UNKNOWN")] += 1
-            if "scan_quality" in tables:
-                sq_cols = {r[1] for r in conn.execute("PRAGMA table_info(scan_quality)").fetchall()}
-                if {"playbook_preferred_screener", "commander_selected_screener"}.issubset(sq_cols):
-                    sq_rows = conn.execute(
-                        "SELECT thread_id, run_date, sub_regime, regime, playbook_preferred_screener, commander_selected_screener "
-                        "FROM scan_quality ORDER BY id DESC LIMIT 100"
-                    ).fetchall()
-                    ablation["total_scans"] = len(sq_rows)
-                    for r in sq_rows:
-                        pb = str(r["playbook_preferred_screener"] or "").strip()
-                        cmd = str(r["commander_selected_screener"] or "").strip()
-                        if not pb or not cmd:
-                            ablation["unknown_count"] += 1
-                        elif pb == cmd:
-                            ablation["agreed_count"] += 1
-                        else:
-                            ablation["diverged_count"] += 1
-                            if len(ablation["recent_divergences"]) < 8:
-                                ablation["recent_divergences"].append({
-                                    "thread_id": r["thread_id"],
-                                    "run_date": r["run_date"],
-                                    "sub_regime": r["sub_regime"] or r["regime"],
-                                    "playbook": pb,
-                                    "commander": cmd,
-                                })
+        try:
+            with open_db(jdb) as conn:
+                tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                if "journal_entries" in tables:
+                    rows = conn.execute("SELECT action, regime FROM journal_entries").fetchall()
+                    total_journal_entries = len(rows)
+                    for r in rows:
+                        by_action_counts[str(r["action"] or "UNKNOWN")] += 1
+                        by_regime_counts[str(r["regime"] or "UNKNOWN")] += 1
+                if "scan_quality" in tables:
+                    sq_cols = {r[1] for r in conn.execute("PRAGMA table_info(scan_quality)").fetchall()}
+                    if {"playbook_preferred_screener", "commander_selected_screener"}.issubset(sq_cols):
+                        sq_rows = conn.execute(
+                            "SELECT thread_id, run_date, sub_regime, regime, playbook_preferred_screener, commander_selected_screener "
+                            "FROM scan_quality ORDER BY id DESC LIMIT 100"
+                        ).fetchall()
+                        ablation["total_scans"] = len(sq_rows)
+                        for r in sq_rows:
+                            pb = str(r["playbook_preferred_screener"] or "").strip()
+                            cmd = str(r["commander_selected_screener"] or "").strip()
+                            if not pb or not cmd:
+                                ablation["unknown_count"] += 1
+                            elif pb == cmd:
+                                ablation["agreed_count"] += 1
+                            else:
+                                ablation["diverged_count"] += 1
+                                if len(ablation["recent_divergences"]) < 8:
+                                    ablation["recent_divergences"].append({
+                                        "thread_id": r["thread_id"],
+                                        "run_date": r["run_date"],
+                                        "sub_regime": r["sub_regime"] or r["regime"],
+                                        "playbook": pb,
+                                        "commander": cmd,
+                                    })
+        except Exception as exc:
+            errors.append(f"{jdb.name}: {type(exc).__name__}: {exc}")
 
     # Honest excess-return aggregation by bucket ONLY when real matured reviews exist
     def _bucket_stats(key_fn) -> list[dict[str, Any]]:
@@ -132,6 +177,7 @@ def compute_attribution_scorecard(
 
     matured_n = len(matured)
     return {
+        "errors": errors,
         "maturity": {
             "status": "READY" if matured_n >= min_required_for_edge else "INSUFFICIENT_MATURED_DATA",
             "matured_reviews_count": matured_n,
