@@ -1663,6 +1663,7 @@ async function renderLabView() {
   const pMode = el("select", {}, [
     "filings", "upstox", "snapshot", "buy_sell_zone", "shareholding",
     "monthly_mf", "financials", "deals", "research_reports", "corporate_actions",
+    "delivery", "consensus", "insider_sast",
   ].map((m) => el("option", { value: m, text: m })));
   const pOut = el("pre", { class: "drawer-pre", style: "max-height:220px;background:var(--bg-soft);border-radius:9px;margin-top:10px;", text: "Probe result appears here." });
   const pBtn = el("button", {
@@ -2617,7 +2618,8 @@ async function renderJournalView() {
       stb.appendChild(el("tr", { class: hasIssue ? "row-warn" : "" }, [
         el("td", { class: "mono", text: String(q.run_date || "").slice(0, 16).replace("T", " ") }),
         el("td", { class: "mono", text: q.screener || "" }),
-        el("td", { text: q.regime || "UNKNOWN" }),
+        el("td", { class: "mono", style: "font-size:11.5px;", text: q.sub_regime ? `${q.regime || "?"} / ${q.sub_regime}` : (q.regime || "UNKNOWN") }),
+        el("td", { class: "mono", style: "font-size:11px;", text: (q.playbook_preferred_screener || q.commander_selected_screener) ? `${q.playbook_preferred_screener || "—"} vs ${q.commander_selected_screener || "—"}` : "—" }),
         el("td", { class: "mono", text: `${q.ltp_populated_pct ?? "?"}%` }),
         el("td", { class: "mono", text: `${q.sector_populated_pct ?? "?"}%` }),
         el("td", { class: "mono", text: `${q.trigger_rule_pct ?? "?"}%` }),
@@ -2629,7 +2631,7 @@ async function renderJournalView() {
       ]));
     }
     host.appendChild(el("div", { class: "table-wrap" }, el("table", {}, [
-      el("thead", {}, el("tr", {}, ["Date", "Screener", "Regime", "LTP%", "Sector%", "Trig%", "Flags", "Crit Down", "Disc Warn", "Pages", "LLM"].map((h) => el("th", { text: h })))),
+      el("thead", {}, el("tr", {}, ["Date", "Screener", "Regime", "Ablation (PB vs Cmd)", "LTP%", "Sector%", "Trig%", "Flags", "Crit Down", "Disc Warn", "Pages", "LLM"].map((h) => el("th", { text: h })))),
       stb,
     ])));
   }

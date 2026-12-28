@@ -442,6 +442,12 @@ def parse_group_insider_rows(table_rows: list[list[str]], *, max_items: int = 20
         if len(row) < 10:
             continue
         stock = str(row[0] or "").strip()
+        stock = re.sub(
+            r"\s+(?:52\s+WEEK\s+(?:LOW|HIGH)|10-?YEAR\s+(?:LOW|HIGH)|ALL\s+TIME\s+(?:LOW|HIGH)|RESULTS|NEW|HOT)$",
+            "",
+            stock,
+            flags=re.I,
+        ).strip()
         if not stock or stock.upper() == "STOCK":
             continue
         total_rows += 1

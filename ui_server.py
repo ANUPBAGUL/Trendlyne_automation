@@ -122,6 +122,9 @@ class SandboxProbeRequest(BaseModel):
         "deals",
         "research_reports",
         "corporate_actions",
+        "delivery",
+        "consensus",
+        "insider_sast",
     ] = "filings"
 
 
