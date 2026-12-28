@@ -1328,10 +1328,15 @@ def api_start_run(req: StartRunRequest):
     ev_queue: queue.Queue[dict[str, Any] | None] = queue.Queue()
     _ACTIVE_STREAMS[thread_id] = {"queue": ev_queue, "status": "running", "started_at": time.time()}
 
+    from tl_tools.core.validation import compute_forward_validation_gate
+
+    _fwd_gate = compute_forward_validation_gate(REVIEWS_JSON_PATH)
+    _effective_dry_run = bool(req.dry_run) or bool(_fwd_gate.get("paper_only", True))
+
     def _worker():
         conn = None
         try:
-            ev_queue.put({"event": "started", "thread_id": thread_id, "goal": req.goal, "dry_run": req.dry_run})
+            ev_queue.put({"event": "started", "thread_id": thread_id, "goal": req.goal, "dry_run": _effective_dry_run})
             conn, saver = _open_checkpoints()
             app_g = graph.build_graph(checkpointer=saver)
             init_state: dict[str, Any] = {
@@ -1347,9 +1352,17 @@ def api_start_run(req: StartRunRequest):
                 "allow_retry": bool(req.allow_retry),
                 "evaluations": [],
                 "proposed_actions": [],
-                "execution_logs": [],
+                "execution_logs": (
+                    [
+                        "[paper_gate] PAPER_ONLY_FORWARD_VALIDATION "
+                        f"matured_30d={_fwd_gate.get('matured_30d_actionable', 0)}/{_fwd_gate.get('min_matured_30d', 30)}; "
+                        "dry_run forced True."
+                    ]
+                    if (_fwd_gate.get("paper_only") and not req.dry_run)
+                    else []
+                ),
                 "auth_paused": False,
-                "dry_run": req.dry_run,
+                "dry_run": _effective_dry_run,
                 "max_page_loads": req.max_page_loads,
             }
             cfg = {"configurable": {"thread_id": thread_id}}
@@ -1665,6 +1678,17 @@ def api_run_decision(thread_id: str, req: DecisionRequest):
                     graph.persist_journal_from_state(thread_id, st.values or {}, "declined", journal_store=j_store)
             return {"status": "declined", "thread_id": thread_id, "message": rep_msg}
 
+        from tl_tools.core.validation import compute_forward_validation_gate
+
+        _dec_gate = compute_forward_validation_gate(REVIEWS_JSON_PATH)
+        if _dec_gate.get("paper_only", True) and not bool((st.values or {}).get("dry_run", True)):
+            _logs = list((st.values or {}).get("execution_logs") or [])
+            _logs.append(
+                "[paper_gate] PAPER_ONLY_FORWARD_VALIDATION "
+                f"matured_30d={_dec_gate.get('matured_30d_actionable', 0)}/{_dec_gate.get('min_matured_30d', 30)}; "
+                "forced dry_run=True before executor."
+            )
+            app_g.update_state(cfg, {"dry_run": True, "execution_logs": _logs})
         app_g.invoke(None, config=cfg)
         final_st = app_g.get_state(cfg)
         if JOURNAL_DB.is_file():
@@ -1738,20 +1762,20 @@ def api_run_journal_review(req: ConfirmRequest | None = None):
     if not (req or ConfirmRequest()).confirm:
         raise HTTPException(status_code=400, detail="Explicit confirmation required (confirm=true).")
     j = ResearchJournal(JOURNAL_DB)
-    all_entries = j.list_due_reviews(horizon_days=30)
-    nifty, status = upstox_data.fetch_daily_candles(upstox_data.NIFTY50_KEY, days=450)
-    rows: list[dict[str, Any]] = []
-    for h in journal_review.DEFAULT_HORIZONS:
-        rows.extend(
-            journal_review.compute_review_rows(
-                all_entries,
-                h,
-                candle_fetcher=lambda k: upstox_data.fetch_daily_candles(k, days=450)[0],
-                nifty_candles=nifty,
-            )
-        )
-    out_path = journal_review.save_reviews_summary(rows, out_path=REVIEWS_JSON_PATH)
-    return {"status": status, "saved": str(out_path), "summary": journal_review.summarize_reviews_by_track(rows)}
+    out = journal_review.run_reviews(journal=j, save=True)
+    if out.get("summary_path") and out.get("summary_path") != str(REVIEWS_JSON_PATH):
+        # Keep tests/custom REVIEWS_JSON_PATH consistent with runtime destination
+        try:
+            journal_review.save_reviews_summary(out.get("rows") or [], out_path=REVIEWS_JSON_PATH)
+        except Exception:
+            pass
+    return {
+        "status": out.get("token_status", "unknown"),
+        "saved": out.get("summary_path", ""),
+        "summary": journal_review.summarize_reviews_by_track(out.get("rows") or []),
+        "report_path": out.get("report_path", ""),
+        "errors": list(out.get("errors") or []),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1787,6 +1811,7 @@ def api_get_backtests():
                     {
                         **data,
                         "blockers": clean_blockers,
+                        "benchmark": data.get("benchmark") or {},
                         "results": _annotate_bias(data.get("results") or []),
                         "screeners": sorted(config.SCREENERS.keys()),
                         "freqs": list(backtest_lab.FREQ_VALUES.keys()),
@@ -1804,6 +1829,7 @@ def api_get_backtests():
             "updated_at": local["updated_at"],
             "results": _annotate_bias(local["results"]),
             "blockers": clean_blockers,
+            "benchmark": local.get("benchmark") or {},
             "screeners": sorted(config.SCREENERS.keys()),
             "freqs": list(backtest_lab.FREQ_VALUES.keys()),
             "groups": list(backtest_lab.GROUP_VALUES.keys()),
@@ -1846,6 +1872,27 @@ def api_fetch_backtests_live(req: ConfirmRequest | None = None):
         )
     finally:
         _RUN_LOCK.release()
+
+
+@app.post("/api/backtests/refresh-benchmark")
+def api_refresh_backtest_benchmark(req: ConfirmRequest | None = None):
+    """Refresh cached live NIFTY 500 index candles (read-only Upstox GET) and re-analyze local CSVs."""
+    if not (req or ConfirmRequest()).confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required (confirm=true).")
+    from tl_tools.core import benchmark
+
+    cache_info = benchmark.refresh_nifty500_benchmark()
+    local = backtest_lab.analyze_local(save_outputs=True)
+    return _safe_json(
+        {
+            "benchmark_status": cache_info.get("status"),
+            "benchmark_candles": len(cache_info.get("candles") or []),
+            "updated_at": local.get("updated_at"),
+            "benchmark": local.get("benchmark") or {},
+            "results": local.get("results") or [],
+            "report_path": local.get("report_path", ""),
+        }
+    )
 
 
 @app.post("/api/backtests/run")
@@ -2515,9 +2562,39 @@ def api_get_attribution():
     """Read-only honest Feature, Screener, Regime & Shadow Attribution Scorecard."""
     from tl_tools.core.attribution import compute_attribution_scorecard
 
-    res = compute_attribution_scorecard(journal_db=JOURNAL_DB)
+    res = compute_attribution_scorecard(journal_db=JOURNAL_DB, reviews_path=REVIEWS_JSON_PATH)
     res["errors"] = list(res.get("errors") or [])
     return _safe_json(res)
+
+
+@app.get("/api/validation")
+def api_get_validation():
+    """Read-only forward validation scorecard (expectancy, R:R, calibration, cohorts, paper gate)."""
+    from tl_tools.core.validation import compute_validation_scorecard
+
+    res = compute_validation_scorecard(journal_db=JOURNAL_DB, reviews_path=REVIEWS_JSON_PATH)
+    res["errors"] = list(res.get("errors") or [])
+    return _safe_json(res)
+
+
+@app.post("/api/validation/refresh")
+def api_refresh_validation(req: ConfirmRequest | None = None):
+    """Recompute matured review outcomes using read-only Upstox daily candles (confirm=true)."""
+    if not (req or ConfirmRequest()).confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required (confirm=true).")
+    import journal_review
+
+    out = journal_review.run_reviews(save=True)
+    return _safe_json(
+        {
+            "status": out.get("status", "ok"),
+            "token_status": out.get("token_status", ""),
+            "rows": len(out.get("rows") or []),
+            "summary_path": out.get("summary_path", ""),
+            "report_path": out.get("report_path", ""),
+            "errors": list(out.get("errors") or []),
+        }
+    )
 
 
 @app.get("/api/memory")

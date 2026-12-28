@@ -1345,6 +1345,14 @@ async function renderBacktestsView() {
       document.createTextNode("Rows marked SURVIVORSHIP BIAS reflect surviving smallcaps only. Use All NSE 12M #600194 as the honest reference."),
     ]));
   }
+  const bmMeta = data.benchmark || {};
+  host.appendChild(el("div", { class: "card", style: "margin-top:10px;" }, [
+    el("div", { class: "between", style: "flex-wrap:wrap;gap:8px;" }, [
+      el("strong", { text: "Live Benchmark & Walk-Forward Robustness Gate" }),
+      el("span", { class: "badge sky", text: `Source: ${(bmMeta.sources || ["static_fallback"]).join(", ")} (not official TRI)` }),
+    ]),
+    el("div", { class: "muted", style: "font-size:12px;margin-top:4px;", text: bmMeta.note || "NIFTY 500 price index + dividend-yield proxy; robustness gate flags ex-top-5% collapse, microcap liquidity, high drawdown and survivorship-unverified CSVs." }),
+  ]));
 
   const refreshBtn = el("button", {
     class: "ghost-btn",
@@ -2702,6 +2710,41 @@ async function renderJournalView() {
   }).catch((e) => {
     clear(attrCard);
     attrCard.appendChild(el("div", { class: "muted", style: "font-size:12px;", text: `Attribution unavailable: ${e.message}` }));
+  });
+
+  const valCard = el("div", { class: "card stack", style: "margin-top:14px;" }, [
+    el("div", { class: "muted", style: "font-size:12px;", text: "Loading Forward Validation Scorecard..." }),
+  ]);
+  host.appendChild(valCard);
+  api("/api/validation").then((v) => {
+    clear(valCard);
+    const mat = v.maturity || {};
+    const ts = v.trade_stats || {};
+    const pf = v.portfolio || {};
+    const gate = v.forward_gate || {};
+    valCard.appendChild(el("div", { class: "between", style: "flex-wrap:wrap;gap:8px;" }, [
+      el("div", { style: "font-weight:700;font-size:14px;", text: "Forward Validation Scorecard & Paper-Mode Gate" }),
+      el("span", { class: `badge ${mat.status === "READY" ? "green" : "amber"}`, text: `${mat.status || "INSUFFICIENT_MATURED_DATA"} (${mat.matured_reviews_count ?? 0}/${mat.min_required_for_edge ?? 30})` }),
+    ]));
+    valCard.appendChild(el("div", { class: "badges-row", style: "margin-top:4px;" }, [
+      el("span", { class: `badge ${gate.paper_only ? "amber" : "green"}`, text: gate.paper_only ? `PAPER MODE: ${gate.matured_30d_actionable ?? 0}/${gate.min_matured_30d ?? 30} matured 30d signals` : "LIVE GATE MET (explicit approval still required)" }),
+      el("span", { class: "badge", text: `Expectancy ${ts.expectancy_pct == null ? "n/a" : `${ts.expectancy_pct}%`} • Hit ${ts.hit_rate_pct == null ? "n/a" : `${ts.hit_rate_pct}%`}` }),
+      el("span", { class: "badge", text: `AvgWin/Loss ${ts.avg_win_pct == null ? "n/a" : `${ts.avg_win_pct}%`}/${ts.avg_loss_pct == null ? "n/a" : `${ts.avg_loss_pct}%`}` }),
+      el("span", { class: "badge", text: `MAE/MFE ${ts.avg_mae_pct == null ? "n/a" : `${ts.avg_mae_pct}%`}/${ts.avg_mfe_pct == null ? "n/a" : `${ts.avg_mfe_pct}%`}` }),
+      el("span", { class: "badge", text: `R:R plan ${ts.planned_rr_avg == null ? "n/a" : ts.planned_rr_avg} vs realized ${ts.realized_rr_avg == null ? "n/a" : ts.realized_rr_avg}` }),
+      el("span", { class: "badge", text: `Portfolio CAGR ${pf.cagr_pct == null ? "n/a" : `${pf.cagr_pct}%`} • Sharpe ${pf.sharpe_ratio == null ? "n/a" : pf.sharpe_ratio} • Sortino ${pf.sortino_ratio == null ? "n/a" : pf.sortino_ratio} • Calmar ${pf.calmar_ratio == null ? "n/a" : pf.calmar_ratio} • MaxDD ${pf.max_drawdown_pct == null ? "n/a" : `${pf.max_drawdown_pct}%`} • WorstM ${pf.worst_month_pct == null ? "n/a" : `${pf.worst_month_pct}%`}` }),
+      el("span", { class: "badge", text: `Benchmark NIFTY 500 (proxy) excess ${pf.excess_cagr_pct == null ? "n/a" : `${pf.excess_cagr_pct}%`}` }),
+      el("span", { class: "badge", text: `Calibration Brier ${v.calibration?.brier == null ? "n/a" : v.calibration.brier} ECE ${v.calibration?.ece == null ? "n/a" : v.calibration.ece}` }),
+      el("span", { class: "badge", text: `Downgrade lift ${v.downgrade_calibration?.downgraded?.lift_pp == null ? "n/a" : `${v.downgrade_calibration.downgraded.lift_pp}pp`}` }),
+      el("span", { class: "badge", text: `Approved vs declined/skipped ${v.cohorts?.selection_lift_vs_declined_skipped_pct == null ? "n/a" : `${v.cohorts.selection_lift_vs_declined_skipped_pct}pp`}` }),
+    ]));
+    valCard.appendChild(el("div", { class: "muted", style: "font-size:12px;", text: "Honest gate: paper/report-only until ≥30 matured 30d actionable reviews; approved/declined/skipped cohorts are observational; benchmark is NIFTY 500 price index (not official TRI)." }));
+    if ((v.errors || []).length) {
+      valCard.appendChild(el("div", { class: "muted", style: "font-size:12px;color:#b45309;", text: `Validation data errors: ${v.errors.join(" | ")}` }));
+    }
+  }).catch((e) => {
+    clear(valCard);
+    valCard.appendChild(el("div", { class: "muted", style: "font-size:12px;", text: `Validation unavailable: ${e.message}` }));
   });
 
   const sqRows = data.scan_quality || [];

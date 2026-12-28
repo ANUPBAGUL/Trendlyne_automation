@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -55,8 +56,27 @@ class ResearchJournal:
                 """
             )
             cols = {r[1] for r in conn.execute("PRAGMA table_info(journal_entries)").fetchall()}
-            if "trigger_rule_json" not in cols:
-                conn.execute("ALTER TABLE journal_entries ADD COLUMN trigger_rule_json TEXT DEFAULT ''")
+            extra_cols = {
+                "trigger_rule_json": "TEXT DEFAULT ''",
+                "screener": "TEXT DEFAULT ''",
+                "entry_zone": "TEXT DEFAULT ''",
+                "invalidation_price": "REAL",
+                "target_price": "REAL",
+                "risk_pct": "REAL",
+                "reward_pct": "REAL",
+                "rr_ratio": "REAL",
+                "quant_score": "INTEGER",
+                "quant_action": "TEXT DEFAULT ''",
+                "size_tier": "TEXT DEFAULT ''",
+                "suggested_weight_pct": "REAL",
+                "llm_action": "TEXT DEFAULT ''",
+                "verifier_downgraded": "INTEGER DEFAULT 0",
+                "gate_reasons_json": "TEXT DEFAULT '[]'",
+                "red_flags_json": "TEXT DEFAULT '[]'",
+            }
+            for col_name, col_def in extra_cols.items():
+                if col_name not in cols:
+                    conn.execute(f"ALTER TABLE journal_entries ADD COLUMN {col_name} {col_def}")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_journal_thread ON journal_entries(thread_id)"
             )
@@ -196,6 +216,11 @@ class ResearchJournal:
                     "DELETE FROM journal_entries WHERE thread_id = ? AND ticker = ?",
                     (thread_id, ticker),
                 )
+            def _json_field(val: object, default: str = "[]") -> str:
+                if isinstance(val, (list, dict)):
+                    return json.dumps(val, ensure_ascii=False)
+                return str(val) if val not in (None, "") else default
+
             for e in entries:
                 norm_ticker = str(e.get("ticker", "")).upper()
                 conn.execute(
@@ -204,8 +229,12 @@ class ResearchJournal:
                         thread_id, run_date, ticker, stock_name, sector, is_bfsi,
                         track, regime, ltp_at_call, quality_grade, entry_timing,
                         conviction_score, action, thesis, biggest_risk, revisit_trigger,
-                        trigger_rule_json, critic_verdict, critic_is_value_trap, user_decision
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        trigger_rule_json, critic_verdict, critic_is_value_trap, user_decision,
+                        screener, entry_zone, invalidation_price, target_price, risk_pct,
+                        reward_pct, rr_ratio, quant_score, quant_action, size_tier,
+                        suggested_weight_pct, llm_action, verifier_downgraded,
+                        gate_reasons_json, red_flags_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         thread_id,
@@ -228,6 +257,21 @@ class ResearchJournal:
                         str(e.get("critic_verdict", "")),
                         1 if e.get("critic_is_value_trap") else 0,
                         str(e.get("user_decision", "pending")),
+                        str(e.get("screener", "")),
+                        str(e.get("entry_zone", "")),
+                        e.get("invalidation_price"),
+                        e.get("target_price"),
+                        e.get("risk_pct"),
+                        e.get("reward_pct"),
+                        e.get("rr_ratio"),
+                        e.get("quant_score"),
+                        str(e.get("quant_action", "")),
+                        str(e.get("size_tier", "")),
+                        e.get("suggested_weight_pct"),
+                        str(e.get("llm_action", "")),
+                        1 if e.get("verifier_downgraded") else 0,
+                        _json_field(e.get("gate_reasons"), "[]") if not isinstance(e.get("gate_reasons_json"), str) or not e.get("gate_reasons_json") else str(e.get("gate_reasons_json")),
+                        _json_field(e.get("red_flags"), "[]") if not isinstance(e.get("red_flags_json"), str) or not e.get("red_flags_json") else str(e.get("red_flags_json")),
                     ),
                 )
             conn.commit()

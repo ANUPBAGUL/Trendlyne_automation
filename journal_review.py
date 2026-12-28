@@ -18,7 +18,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 import config
-from tl_tools.approved.upstox_data import NIFTY50_KEY, fetch_daily_candles, resolve_instrument_key
+from tl_tools.approved.upstox_data import NIFTY500_KEY, fetch_daily_candles, resolve_instrument_key
+from tl_tools.core import validation
 from tl_tools.core.journal import ResearchJournal
 from tl_tools.core.net import prefer_ipv4_if_enabled
 
@@ -41,8 +42,9 @@ def compute_review_rows(
     nifty_candles: list[dict[str, Any]],
     as_of: datetime | None = None,
     isin_map: dict[str, str] | None = None,
+    benchmark_key: str = "NIFTY500",
 ) -> list[dict[str, Any]]:
-    """Compute realized stock vs NIFTY returns for journal entries mature at horizon_days."""
+    """Compute realized stock vs NIFTY 500 (price) returns + MAE/MFE for matured entries."""
     ref = as_of or datetime.now()
     rows: list[dict[str, Any]] = []
     isin_lookup = isin_map or {}
@@ -81,20 +83,55 @@ def compute_review_rows(
         if stock_ret is not None and nifty_ret is not None:
             excess_ret = round(stock_ret - nifty_ret, 2)
 
+        mae_info = validation.compute_mae_mfe(
+            stock_candles,
+            entry_date=run_dt_str,
+            entry_px=float(entry_px) if entry_px else 0.0,
+            exit_date=target_dt,
+        ) if entry_px else {"mae_pct": None, "mfe_pct": None, "mae_basis": "", "days_to_mae": None, "days_to_mfe": None}
+        planned_rr = e.get("rr_ratio")
+        risk_pct = e.get("risk_pct")
+        invalidation = e.get("invalidation_price")
+        if risk_pct is None and entry_px and invalidation and 0 < float(invalidation) < float(entry_px):
+            risk_pct = round(((float(entry_px) - float(invalidation)) / float(entry_px)) * 100.0, 3)
+        realized_rr = None
+        if stock_ret is not None and risk_pct and float(risk_pct) > 0:
+            realized_rr = round(stock_ret / float(risk_pct), 2)
+
         rows.append(
             {
+                "thread_id": e.get("thread_id", ""),
                 "horizon_days": horizon_days,
                 "run_date": run_dt_str,
                 "ticker": ticker,
+                "screener": e.get("screener", ""),
                 "track": e.get("track", ""),
                 "action": e.get("action", ""),
                 "quality_grade": e.get("quality_grade", ""),
                 "entry_timing": e.get("entry_timing", ""),
                 "regime": e.get("regime", ""),
                 "user_decision": e.get("user_decision", ""),
+                "conviction_score": e.get("conviction_score"),
+                "quant_score": e.get("quant_score"),
+                "critic_is_value_trap": bool(e.get("critic_is_value_trap", False)),
+                "verifier_downgraded": bool(e.get("verifier_downgraded", False)),
+                "gate_reasons": e.get("gate_reasons") or [],
+                "entry_px": entry_px,
+                "exit_px": exit_px,
                 "stock_ret_pct": stock_ret,
+                "benchmark_key": benchmark_key,
+                "benchmark_ret_pct": nifty_ret,
                 "nifty_ret_pct": nifty_ret,
+                "nifty500_ret_pct": nifty_ret if benchmark_key == "NIFTY500" else None,
                 "excess_ret_pct": excess_ret,
+                "excess_return_pct": excess_ret,
+                "mae_pct": mae_info.get("mae_pct"),
+                "mfe_pct": mae_info.get("mfe_pct"),
+                "mae_basis": mae_info.get("mae_basis", ""),
+                "days_to_mae": mae_info.get("days_to_mae"),
+                "days_to_mfe": mae_info.get("days_to_mfe"),
+                "planned_rr": planned_rr,
+                "realized_rr": realized_rr,
                 "revisit_trigger": e.get("revisit_trigger", ""),
                 "biggest_risk": e.get("biggest_risk", ""),
             }
@@ -108,6 +145,7 @@ def render_review_markdown(rows: list[dict[str, Any]], token_status: str) -> str
         "",
         f"Generated: {datetime.now():%Y-%m-%d %H:%M:%S}",
         f"**Upstox Data Status**: `{token_status}`",
+        "**Benchmark**: NIFTY 500 price index (Upstox; not official TRI; no dividend adjustment)",
         "",
     ]
     if not rows:
@@ -156,8 +194,85 @@ def save_reviews_summary(rows: list[dict[str, Any]], out_path: Path | None = Non
     fp = out_path or DEFAULT_REVIEWS_JSON
     fp.parent.mkdir(parents=True, exist_ok=True)
     summary = summarize_reviews_by_track(rows)
+    # Embed detail rows so attribution & validation scorecards can see real matured reviews.
+    # Keep legacy summary keys unchanged for Scout/UI compatibility.
+    clean_rows: list[dict[str, Any]] = []
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        item = dict(r)
+        if item.get("excess_return_pct") is None and item.get("excess_ret_pct") is not None:
+            item["excess_return_pct"] = item.get("excess_ret_pct")
+        if item.get("excess_ret_pct") is None and item.get("excess_return_pct") is not None:
+            item["excess_ret_pct"] = item.get("excess_return_pct")
+        clean_rows.append(item)
+    summary["reviews"] = clean_rows[-5000:]
     fp.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
     return fp
+
+
+def run_reviews(
+    horizons: list[int] | None = None,
+    *,
+    journal: ResearchJournal | None = None,
+    fetch_candles: Any = None,
+    as_of: datetime | None = None,
+    save: bool = True,
+    cache: Any = None,
+) -> dict[str, Any]:
+    """Reusable multi-horizon review pipeline (pure local + read-only Upstox)."""
+    hz = sorted(int(x) for x in (horizons or DEFAULT_HORIZONS))
+    j = journal if journal is not None else ResearchJournal()
+    errors: list[str] = []
+    all_entries = j.list_due_reviews(horizon_days=min(hz))
+    try:
+        if fetch_candles is not None:
+            nifty_candles, status = fetch_candles(NIFTY500_KEY)
+        else:
+            nifty_candles, status = fetch_daily_candles(NIFTY500_KEY, days=900, cache=cache)
+    except Exception as exc:
+        nifty_candles, status = [], f"error:{type(exc).__name__}"
+        errors.append(f"benchmark fetch: {type(exc).__name__}")
+    if status in ("no_token", "auth_expired"):
+        errors.append(f"Upstox benchmark status={status}")
+
+    def _fetch(key: str) -> list[dict[str, Any]]:
+        try:
+            if fetch_candles is not None:
+                candles, _ = fetch_candles(key)
+            else:
+                candles, _ = fetch_daily_candles(key, days=900, cache=cache)
+            return candles or []
+        except Exception as exc:
+            errors.append(f"candle fetch {key}: {type(exc).__name__}")
+            return []
+
+    all_rows: list[dict[str, Any]] = []
+    if nifty_candles:
+        for h in hz:
+            all_rows.extend(
+                compute_review_rows(
+                    all_entries, h, candle_fetcher=_fetch, nifty_candles=nifty_candles, as_of=as_of
+                )
+            )
+    md = render_review_markdown(all_rows, token_status=status)
+    report_path = ""
+    summary_path = ""
+    if save:
+        out_path = config.EXPORTS_DIR / f"journal_review_{datetime.now():%Y%m%d_%H%M%S}.md"
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(md, encoding="utf-8")
+        report_path = str(out_path)
+        summary_path = str(save_reviews_summary(all_rows))
+    return {
+        "status": "ok" if nifty_candles else "unavailable",
+        "token_status": status,
+        "rows": all_rows,
+        "markdown": md,
+        "report_path": report_path,
+        "summary_path": summary_path,
+        "errors": errors,
+    }
 
 
 def main() -> int:
@@ -170,25 +285,14 @@ def main() -> int:
     parser.add_argument("--horizons", nargs="+", type=int, default=list(DEFAULT_HORIZONS))
     args = parser.parse_args()
 
-    journal = ResearchJournal()
-    all_entries = journal.list_due_reviews(horizon_days=min(args.horizons))
-    nifty_candles, status = fetch_daily_candles(NIFTY50_KEY, days=450)
-
-    def _fetch(key: str) -> list[dict[str, Any]]:
-        candles, _ = fetch_daily_candles(key, days=450)
-        return candles
-
-    all_rows: list[dict[str, Any]] = []
-    for h in sorted(args.horizons):
-        all_rows.extend(compute_review_rows(all_entries, h, candle_fetcher=_fetch, nifty_candles=nifty_candles))
-
-    md = render_review_markdown(all_rows, token_status=status)
-    out_path = config.EXPORTS_DIR / f"journal_review_{datetime.now():%Y%m%d_%H%M%S}.md"
-    out_path.write_text(md, encoding="utf-8")
-    json_path = save_reviews_summary(all_rows)
-    print(md)
-    print(f"[journal_review] Saved: {out_path}")
-    print(f"[journal_review] Summary JSON (for Scout): {json_path}")
+    out = run_reviews(args.horizons, save=True)
+    print(out["markdown"])
+    if out["report_path"]:
+        print(f"[journal_review] Saved: {out['report_path']}")
+    if out["summary_path"]:
+        print(f"[journal_review] Summary JSON (for Scout): {out['summary_path']}")
+    for err in out.get("errors") or []:
+        print(f"[journal_review] warning: {err}")
     return 0
 
 

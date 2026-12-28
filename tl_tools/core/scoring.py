@@ -10,9 +10,144 @@ Honesty contract:
 from __future__ import annotations
 
 import re
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from tl_tools.core.rules import _to_float
+
+_IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def compute_partial_exit_plan(entry: float | None, stop: float | None, target: float | None) -> dict[str, Any]:
+    """Deterministic R-multiple partial-exit / runner plan from entry/stop/target."""
+    e, s, t = _to_float(entry), _to_float(stop), _to_float(target)
+    if e is None or s is None or t is None or e <= 0 or s <= 0 or t <= 0 or not (s < e < t):
+        return {"tiers": [], "runner": None, "reason": "invalid_levels"}
+    risk = e - s
+    r_mult = (t - e) / risk if risk > 0 else 0.0
+    if r_mult < 1.0:
+        return {
+            "tiers": [],
+            "runner": {"remaining_pct": 100.0, "exit": "target", "trailing": "none"},
+            "target_r_multiple": round(r_mult, 2),
+            "reason": "target_below_1R",
+        }
+    if r_mult < 1.5:
+        return {
+            "tiers": [
+                {"level": "TP1", "price": round(e + risk, 2), "at_r": 1.0, "trim_pct": 50.0, "stop_after": round(e, 2)}
+            ],
+            "runner": {"remaining_pct": 50.0, "exit": "target", "trailing": "BE stop after TP1"},
+            "target_r_multiple": round(r_mult, 2),
+            "reason": "single_scale_out",
+        }
+    tp2_r = 2.0 if r_mult >= 2.0 else 1.5
+    tp2_px = min(e + tp2_r * risk, t)
+    return {
+        "tiers": [
+            {"level": "TP1", "price": round(e + risk, 2), "at_r": 1.0, "trim_pct": 33.33, "stop_after": round(e, 2)},
+            {
+                "level": "TP2",
+                "price": round(tp2_px, 2),
+                "at_r": round((tp2_px - e) / risk, 2),
+                "trim_pct": 33.33,
+                "stop_after": round(e + risk, 2),
+            },
+        ],
+        "runner": {
+            "remaining_pct": 33.34,
+            "exit": "target",
+            "trailing": "max(TP1, peak_since_entry - 1R) after TP2",
+        },
+        "target_r_multiple": round(r_mult, 2),
+        "reason": "two_stage_scale_out",
+    }
+
+
+def evaluate_entry_discipline(
+    bundle: dict[str, Any],
+    plan: dict[str, Any],
+    *,
+    now_ist: datetime | None = None,
+) -> dict[str, Any]:
+    """Deterministic entry-timing/order-construction guard (LIMIT only, no chasing)."""
+    b = bundle if isinstance(bundle, dict) else {}
+    p = plan if isinstance(plan, dict) else {}
+    snap = b.get("snapshot") or {}
+    ut = snap.get("upstox_tech") or {}
+    ltp = _to_float(ut.get("ltp") if ut.get("ltp") is not None else snap.get("ltp"))
+    rsi = _to_float(ut.get("rsi_14"))
+    pct50 = _to_float(ut.get("pct_vs_dma50"))
+    ret1w = _to_float(ut.get("ret_1w_pct"))
+    atr = _to_float(ut.get("atr_14_pct"))
+    now = now_ist or datetime.now(_IST)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=_IST)
+    else:
+        now = now.astimezone(_IST)
+    minutes = now.hour * 60 + now.minute
+    in_session = now.weekday() < 5 and (9 * 60 + 30) <= minutes <= (15 * 60 + 15)
+    session_phase = "IN_SESSION" if in_session else "OUTSIDE_SESSION"
+    next_window = now
+    if not in_session:
+        nxt = now.replace(hour=9, minute=30, second=0, microsecond=0)
+        if now.weekday() < 5 and minutes < 9 * 60 + 30:
+            next_window = nxt
+        else:
+            next_window = nxt + timedelta(days=1)
+            while next_window.weekday() >= 5:
+                next_window += timedelta(days=1)
+
+    zone = str(p.get("entry_zone") or "")
+    zone_nums: list[float] = []
+    for m in _ZONE_NUM_RE.finditer(zone):
+        try:
+            v = float(m.group(1).replace(",", ""))
+            if v > 0:
+                zone_nums.append(v)
+        except ValueError:
+            continue
+    zone_hi = max(zone_nums) if zone_nums else None
+    reasons: list[str] = []
+    status = "ALLOW"
+    events = b.get("upcoming_events") or []
+    if isinstance(events, list) and any(
+        isinstance(ev, dict) and ev.get("is_binary") and ev.get("days_away") is not None and int(ev.get("days_away")) <= 1
+        for ev in events
+    ):
+        status = "WAIT_EVENT_CLEAR"
+        reasons.append("binary_event_within_1d")
+    if status == "ALLOW" and (
+        (rsi is not None and rsi >= 72.0)
+        or (pct50 is not None and pct50 >= 12.0)
+        or (ret1w is not None and ret1w >= 10.0)
+    ):
+        status = "NO_CHASE"
+        reasons.append(f"extended:rsi={rsi},pct50={pct50},ret1w={ret1w}")
+    if status == "ALLOW" and ltp is not None and zone_hi is not None and ltp > zone_hi * 1.015:
+        status = "WAIT_ENTRY_ZONE_BREACHED"
+        reasons.append(f"ltp {ltp:.2f} > zone_hi {zone_hi:.2f} +1.5%")
+    trg = p.get("trigger_rule") if isinstance(p.get("trigger_rule"), dict) else {}
+    if status == "ALLOW" and str(trg.get("kind") or "") == "vol_ratio_above" and bool(ut.get("volume_partial")):
+        status = "WAIT_EOD_CONFIRMATION"
+        reasons.append("partial_intraday_volume_bar")
+    if status == "ALLOW" and not in_session:
+        status = "PLAN_FOR_NEXT_SESSION"
+        reasons.append("market_closed_plan_limit_for_next_session")
+
+    limit_price = round(min(ltp, zone_hi), 2) if (ltp is not None and zone_hi is not None) else (round(ltp, 2) if ltp is not None else None)
+    band_pct = round(min((atr or 1.5) * 0.5, 1.5), 2)
+    return {
+        "status": status,
+        "order_type": "LIMIT",
+        "limit_price": limit_price,
+        "limit_band_pct": band_pct,
+        "session_phase": session_phase,
+        "next_window_ist": next_window.isoformat(timespec="minutes") if not in_session else None,
+        "max_participation_pct_of_adv": 5.0,
+        "reasons": reasons,
+        "note": "LIMIT orders only; avoid chasing >1.5% above entry-zone upper; size <=5% of 20d ADV.",
+    }
 
 _BREAKOUT_QUAL_RE = re.compile(r"\b(?:reclaim|breakout|break\s+above|above|cross(?:es)?|trigger)\b", re.I)
 _ZONE_NUM_RE = re.compile(r"(?<!\d)(\d{1,6}(?:,\d{3})*(?:\.\d+)?)(?!\s*%|\s*x|\s*(?:dma|sma|ema|rsi)\b)", re.I)
@@ -519,7 +654,7 @@ def compute_trade_plan(
     rr_ref = pullback_ref if (pullback_ref is not None and 0 < pullback_ref < ltp) else ltp
     risk_pct, reward_pct, rr_ratio = _compute_rr(rr_ref, invalidation_price, target_price)
 
-    return {
+    plan_out = {
         "entry_zone": entry_zone,
         "invalidation_price": invalidation_price,
         "revisit_trigger": revisit_trigger,
@@ -531,6 +666,9 @@ def compute_trade_plan(
         "rr_ratio": rr_ratio,
         "pullback_entry": round(pullback_ref, 2) if (pullback_ref is not None and 0 < pullback_ref < ltp) else None,
     }
+    plan_out["partial_exits"] = compute_partial_exit_plan(rr_ref, invalidation_price, target_price)
+    plan_out["entry_discipline"] = evaluate_entry_discipline(bundle, plan_out)
+    return plan_out
 
 
 def _needs_entry_zone_fix(entry_zone: str, ltp: float | None) -> bool:
@@ -666,4 +804,7 @@ def apply_quant_layer(
         if item.get("rr_ratio") is None:
             item["rr_ratio"] = rr_ratio
 
+    eff_entry = rr_base if rr_base is not None else ltp
+    item["partial_exits"] = compute_partial_exit_plan(eff_entry, _to_float(item.get("invalidation_price")), _to_float(item.get("target_price")))
+    item["entry_discipline"] = evaluate_entry_discipline(bundle, {**plan, "entry_zone": str(item.get("entry_zone") or plan.get("entry_zone") or "")})
     return item

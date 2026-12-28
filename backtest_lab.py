@@ -30,6 +30,7 @@ from typing import Any
 
 import config
 import tools
+from tl_tools.core import benchmark, costs
 from tl_tools.core.net import prefer_ipv4_if_enabled
 
 FREQ_VALUES: dict[str, tuple[str, float]] = {
@@ -217,19 +218,51 @@ def analyze_backtest_csv(
     csv_path: Path,
     *,
     label: str | None = None,
-    benchmark_cagr_pct: float = DEFAULT_BENCHMARK_CAGR_PCT,
+    benchmark_cagr_pct: float | None = None,
+    benchmark_lookup: Any = None,
 ) -> dict[str, Any]:
     """Compute honest friction-adjusted forensic metrics from a downloaded backtest CSV.
 
-    ``benchmark_cagr_pct`` defaults to 13.5%, an approximate Nifty 500 TRI reference
-    (not live-fetched). Post-tax figures use simplified India equity delivery tax timing:
-    20% STCG taxed on positive gains each period (hold < 12M), or 12.5% LTCG deferred on
-    terminal gain (hold >= 12M), matched to a 10Y deferred 12.5% LTCG benchmark reference.
+    Benchmark precedence:
+    1. explicit ``benchmark_cagr_pct`` (explicit override),
+    2. ``benchmark_lookup(start_date, end_date) -> benchmark meta dict`` (live/cached
+       NIFTY 500 price + dividend proxy; ``is_tri=False`` always),
+    3. static 13.5% fallback with explicit ``benchmark_source=static_fallback`` warning.
+
+    Post-tax figures use simplified India equity delivery tax timing: 20% STCG taxed on
+    positive gains each period (hold < 12M), or 12.5% LTCG deferred on terminal gain
+    (hold >= 12M), matched to a 10Y deferred 12.5% LTCG benchmark reference.
     """
     periods = parse_backtest_csv(csv_path)
     name = label or csv_path.stem
     if not periods:
         return {"label": name, "csv": str(csv_path), "periods": 0, "verdict": "EMPTY"}
+
+    first_start = str(periods[0].get("start") or "")
+    last_end = str(periods[-1].get("end") or "")
+    bench_meta: dict[str, Any] | None = None
+    if benchmark_cagr_pct is not None:
+        bench_meta = {
+            "cagr_pct": float(benchmark_cagr_pct),
+            "is_tri": False,
+            "tri_basis": "explicit_override",
+            "source": "explicit_override",
+            "warning": "Benchmark CAGR passed explicitly by caller.",
+            "window_start": first_start,
+            "window_end": last_end,
+        }
+    elif callable(benchmark_lookup):
+        try:
+            looked = benchmark_lookup(first_start, last_end)
+            if isinstance(looked, dict) and looked.get("cagr_pct") is not None:
+                bench_meta = looked
+        except Exception:
+            bench_meta = None
+    if bench_meta is None:
+        bench_meta = benchmark.resolve_nifty500_benchmark(
+            [], first_start, last_end, static_fallback_pct=DEFAULT_BENCHMARK_CAGR_PCT
+        )
+    benchmark_cagr_pct = float(bench_meta["cagr_pct"])
 
     ppy = _infer_periods_per_year(periods)
     freq_label = {1.0: "12M", 2.0: "6M", 4.0: "3M", 12.0: "1M", 52.0: "1W"}.get(ppy, f"{ppy:.0f}/yr")
@@ -325,6 +358,27 @@ def analyze_backtest_csv(
     if not cautions and net_1pct_cagr >= 15.0:
         verdict = "ROBUST_CANDIDATE"
 
+    # Walk-forward robustness gate: explicit reject/unverified verdict separate from legacy headline verdict
+    gate_reasons: list[str] = []
+    if ex_top5 <= 0.0 or "OUTLIER_DRIVEN" in cautions:
+        gate_reasons.append("EX_TOP5_EDGE_COLLAPSE")
+    if "MICROCAP_LIQUIDITY" in cautions:
+        gate_reasons.append("MICROCAP_LIQUIDITY")
+    if "LAGGED_BENCHMARK" in cautions:
+        gate_reasons.append("LAGGED_BENCHMARK_NET")
+    if max_dd >= 60.0:
+        gate_reasons.append("HIGH_DRAWDOWN")
+    gate_reasons.append("SURVIVORSHIP_UNVERIFIED")
+    hard = [r for r in gate_reasons if r != "SURVIVORSHIP_UNVERIFIED"]
+    robustness_gate = {
+        "verdict": "REJECT" if hard else "UNVERIFIED",
+        "accepted": False,
+        "reasons": gate_reasons,
+        "note": "Trendlyne backtest CSV lacks point-in-time delisted universe; full walk-forward gate requires tl_tools.core.walkforward with PIT candles.",
+    }
+    # Round-trip statutory+DP charge for a realistic ₹1,00,000 order at ₹100/share
+    delivery_rt_cost_pct = costs.round_trip_cost_pct(100.0, 100.0, 1000.0)
+
     return {
         "label": name,
         "csv": str(csv_path),
@@ -341,6 +395,12 @@ def analyze_backtest_csv(
         "est_post_tax_cagr_pct": est_post_tax_cagr,
         "benchmark_cagr_pct": benchmark_cagr_pct,
         "benchmark_post_tax_10y_cagr_pct": benchmark_post_tax_10y,
+        "benchmark_source": str(bench_meta.get("source") or "static_fallback"),
+        "benchmark_is_tri": bool(bench_meta.get("is_tri", False)),
+        "benchmark_tri_basis": str(bench_meta.get("tri_basis") or "static_assumption"),
+        "benchmark_warning": str(bench_meta.get("warning") or ""),
+        "benchmark_window_start": str(bench_meta.get("window_start") or first_start),
+        "benchmark_window_end": str(bench_meta.get("window_end") or last_end),
         "est_excess_post_tax_vs_bm_pct": est_excess_post_tax_vs_bm,
         "calmar_ratio": calmar_ratio,
         "final_nav": final_nav,
@@ -361,6 +421,13 @@ def analyze_backtest_csv(
         "top_repeats": repeats,
         "cautions": cautions,
         "verdict": verdict,
+        "robustness_gate": robustness_gate,
+        "delivery_rt_cost_pct": delivery_rt_cost_pct,
+        "cost_model_note": (
+            "Net 1%/2% RT are flat sensitivity cases. Statutory NSE delivery round-trip charges "
+            f"~{delivery_rt_cost_pct:.3f}% of entry turnover (see tl_tools/core/costs.py for exact legs); "
+            "spread/impact slippage and liquidity caps are modeled explicitly in tl_tools/core/walkforward.py."
+        ),
     }
 
 
@@ -393,12 +460,16 @@ def render_lab_markdown(results: list[dict[str, Any]], *, blockers: dict[str, st
             )
         bm_rates = {r.get("benchmark_cagr_pct", DEFAULT_BENCHMARK_CAGR_PCT) for r in results if r.get("periods", 0) > 0}
         bm_ref = f"{next(iter(bm_rates)):.1f}%" if len(bm_rates) == 1 else f"{DEFAULT_BENCHMARK_CAGR_PCT:.1f}%"
+        sources = sorted({str(r.get("benchmark_source") or "static_fallback") for r in results if r.get("periods", 0) > 0})
+        warnings = sorted({str(r.get("benchmark_warning") or "") for r in results if r.get("periods", 0) > 0 and r.get("benchmark_warning")})
+        src_txt = ", ".join(sources) if sources else "static_fallback"
+        warn_txt = f" Warning: {' | '.join(warnings)}" if warnings else ""
         lines.append("")
         lines.append(
             f"_Note: `Post-Tax` uses `Net 1% RT` with simplified India equity tax timing "
             f"(20% STCG on positive gains each period if est. hold < 12M; 12.5% LTCG deferred on terminal gain if >= 12M); "
-            f"`vs BM` compares against an approximate {bm_ref} Nifty 500 TRI reference (not live-fetched) "
-            f"held 10Y with deferred 12.5% LTCG._"
+            f"`vs BM` compares against a {bm_ref} Nifty 500 TRI reference (source: `{src_txt}`, "
+            f"never silently labeled official TRI) held 10Y with deferred 12.5% LTCG.{warn_txt}_"
         )
         lines.append("")
         lines.append("## Regime & Liquidity Notes")
@@ -413,6 +484,17 @@ def render_lab_markdown(results: list[dict[str, Any]], *, blockers: dict[str, st
                 f"Cash={r['cash_periods']}/{r['periods']} | 1-stock={r['single_stock_periods']}/{r['periods']} | "
                 f"Repeats: {', '.join(r['top_repeats'][:4])}"
             )
+    if results:
+        lines.extend(["", "## Robustness Gate (Walk-Forward Rules)", ""])
+        for r in sorted(results, key=lambda x: x.get("net_cagr_1pct_rt", -999.0), reverse=True):
+            g = r.get("robustness_gate") or {}
+            if r.get("periods", 0) == 0 or not g:
+                continue
+            lines.append(
+                f"- **{r['label']}**: `{g.get('verdict', 'UNVERIFIED')}` — "
+                f"{', '.join(g.get('reasons') or []) or 'no issues'} "
+                f"(delivery RT statutory cost ~{r.get('delivery_rt_cost_pct', 'n/a')}%)"
+            )
     if blockers:
         lines.extend(["", "## Screeners With Non-Backtestable Trendlyne Fields", ""])
         for key, msg in sorted(blockers.items()):
@@ -420,14 +502,30 @@ def render_lab_markdown(results: list[dict[str, Any]], *, blockers: dict[str, st
     return "\n".join(lines) + "\n"
 
 
-def analyze_local(exports_dir: Path | None = None, *, save_outputs: bool = True) -> dict[str, Any]:
+def analyze_local(
+    exports_dir: Path | None = None,
+    *,
+    save_outputs: bool = True,
+    benchmark_lookup: Any = None,
+) -> dict[str, Any]:
     target_dir = exports_dir or config.EXPORTS_DIR
     files = sorted(target_dir.glob("backtest_*.csv"))
-    results = [analyze_backtest_csv(p) for p in files]
+
+    def _default_lookup(start: str, end: str) -> dict[str, Any]:
+        # Offline-safe: reads data/nifty500_benchmark.json cache only (never fetches network).
+        return benchmark.get_nifty500_benchmark(start, end, allow_network=False)
+
+    lookup = benchmark_lookup if callable(benchmark_lookup) else _default_lookup
+    results = [analyze_backtest_csv(p, benchmark_lookup=lookup) for p in files]
+    bm_sources = sorted({str(r.get("benchmark_source") or "static_fallback") for r in results if r.get("periods", 0) > 0})
     payload = {
         "updated_at": datetime.now().isoformat(timespec="seconds"),
         "results": results,
         "blockers": {},
+        "benchmark": {
+            "sources": bm_sources or ["static_fallback"],
+            "note": "Live/cached benchmark uses Upstox NIFTY 500 price index + 1.1% dividend-yield proxy; not official TRI.",
+        },
     }
     md = render_lab_markdown(results)
     if save_outputs:
@@ -493,6 +591,7 @@ def fetch_all_live(*, exports_dir: Path | None = None) -> dict[str, Any]:
                 "updated_at": payload["updated_at"],
                 "results": payload["results"],
                 "blockers": blockers,
+                "benchmark": payload.get("benchmark") or {},
             },
             indent=2,
         ),
@@ -563,9 +662,17 @@ def main(argv: list[str] | None = None) -> int:
     group.add_argument("--run", dest="run_key", help="Submit one polite backtest run for a screener key")
     parser.add_argument("--freq", choices=sorted(FREQ_VALUES), default="12M")
     parser.add_argument("--group", choices=sorted(GROUP_VALUES), default="NSE")
+    parser.add_argument(
+        "--refresh-benchmark",
+        action="store_true",
+        help="Refresh cached NIFTY 500 live index candles (read-only Upstox GET) before analyzing",
+    )
     args = parser.parse_args(argv)
 
     if args.analyze_local:
+        if args.refresh_benchmark:
+            b = benchmark.refresh_nifty500_benchmark()
+            print(f"[backtest_lab] Benchmark cache: status={b.get('status')} candles={len(b.get('candles') or [])}")
         out = analyze_local()
         print(out["markdown"])
         print(f"[backtest_lab] Saved: {out['report_path']}")

@@ -236,6 +236,53 @@ class PITStore:
         }
 
 
+def open_pit_store_if_exists(db_path: Path | str | None = None) -> PITStore | None:
+    """Open an existing PIT DB read-mostly without creating a new DB from a read path."""
+    fp = Path(db_path) if db_path is not None else DEFAULT_PIT_DB
+    if not fp.is_file():
+        return None
+    return PITStore(fp)
+
+
+def latest_numeric_by_ticker(
+    store: PITStore | None,
+    feature: str,
+    field: str,
+    tickers: list[str],
+    *,
+    as_of: str | None = None,
+) -> dict[str, float]:
+    """Latest finite numeric field per ticker from PIT history (payload[field] or payload['metrics'][field])."""
+    if store is None:
+        return {}
+    out: dict[str, float] = {}
+    for tk in tickers:
+        clean = str(tk or "").strip().upper()
+        if not clean:
+            continue
+        try:
+            hist = store.get_history(clean, feature, as_of=as_of, limit=1)
+        except Exception:
+            continue
+        if not hist:
+            continue
+        payload = hist[0].get("payload") if isinstance(hist[0], dict) else None
+        if not isinstance(payload, dict):
+            continue
+        raw = payload.get(field)
+        if raw is None and isinstance(payload.get("metrics"), dict):
+            raw = payload["metrics"].get(field)
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            val = float(str(raw).replace(",", "").replace("%", "").strip())
+        except (TypeError, ValueError):
+            continue
+        if val == val and abs(val) != float("inf"):
+            out[clean] = val
+    return out
+
+
 def _pick_keys(row: dict[str, Any], max_keys: int = 24) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for k, v in (row or {}).items():

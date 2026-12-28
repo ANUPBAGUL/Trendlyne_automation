@@ -26,7 +26,7 @@ import bench_tracker
 import config
 import graph
 import tools
-from tl_tools.approved import asm_gsm_guard, nse_announcements, stock_section, upcoming_events, upstox_data
+from tl_tools.approved import asm_gsm_guard, nse_announcements, nse_corporate_actions, stock_section, upcoming_events, upstox_data
 from tl_tools.core.cache import TTLCache
 from tl_tools.core.journal import ResearchJournal
 from tl_tools.core.net import prefer_ipv4_if_enabled
@@ -275,6 +275,13 @@ def research_single_stock(
             warnings.append("Upstox token expired (refresh UPSTOX_ACCESS_TOKEN in .env).")
         elif s_candles:
             upstox_tech = upstox_data.compute_technicals_from_candles(s_candles, n_candles)
+            if upstox_tech.get("corp_action_suspect"):
+                try:
+                    upstox_tech = nse_corporate_actions.verify_technical_corp_action(
+                        upstox_tech, sym, cache=cache
+                    )
+                except Exception as exc:
+                    warnings.append(f"Corporate-action verification skipped ({type(exc).__name__})")
             snapshot["upstox_tech"] = upstox_tech
             if upstox_tech.get("rs_vs_nifty_1m") is not None:
                 snapshot["rs_vs_nifty_1m"] = upstox_tech["rs_vs_nifty_1m"]
@@ -379,7 +386,15 @@ def research_single_stock(
     try:
         from tl_tools.core.portfolio import get_ticker_portfolio_context, load_portfolio
 
-        book_ctx.update(get_ticker_portfolio_context(sym, sec_key, load_portfolio()))
+        book_ctx.update(
+            get_ticker_portfolio_context(
+                sym,
+                sec_key,
+                load_portfolio(),
+                regime=active_regime,
+                market_pulse=(cache.get("market_pulse:latest") if live_mode else None),
+            )
+        )
     except Exception:
         pass
 

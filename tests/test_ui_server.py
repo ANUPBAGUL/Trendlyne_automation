@@ -59,6 +59,27 @@ def test_read_only_views_return_expected_schemas():
     assert isinstance(runs.json()["runs"], list)
 
 
+def test_validation_backtest_gate_endpoints_and_confirm_guards():
+    v = client.get("/api/validation")
+    assert v.status_code == 200
+    j = v.json()
+    assert j["maturity"]["status"] in ("READY", "INSUFFICIENT_MATURED_DATA")
+    assert "forward_gate" in j and "paper_mode" in j["maturity"]
+    assert j["errors"] == []
+
+    bt = client.get("/api/backtests")
+    assert bt.status_code == 200
+    bj = bt.json()
+    assert "benchmark" in bj
+    assert isinstance(bj.get("results"), list)
+
+    assert client.post("/api/validation/refresh", json={"confirm": False}).status_code == 400
+    assert client.post("/api/backtests/refresh-benchmark", json={"confirm": False}).status_code == 400
+    js = client.get("/static/app.js").text
+    assert "Forward Validation Scorecard" in js
+    assert "Robustness Gate" in js
+
+
 def test_format_markdown_report_symbol_and_ui_filters():
     assert hasattr(ui_server.graph, "format_markdown_report")
     assert callable(ui_server.graph.format_markdown_report)

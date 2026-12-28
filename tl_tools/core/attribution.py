@@ -100,13 +100,19 @@ def compute_attribution_scorecard(
     errors: list[str] = []
     reviews, review_errors = _load_reviews_checked(rpath)
     errors.extend(review_errors)
+    def _excess_val(row: dict[str, Any]) -> Any:
+        out = row.get("excess_return_pct")
+        return out if out is not None else row.get("excess_ret_pct")
+
     matured = [
         r
         for r in reviews
-        if isinstance(r.get("excess_return_pct"), (int, float))
-        and not isinstance(r.get("excess_return_pct"), bool)
-        and math.isfinite(float(r.get("excess_return_pct")))
+        if isinstance(_excess_val(r), (int, float))
+        and not isinstance(_excess_val(r), bool)
+        and math.isfinite(float(_excess_val(r)))
     ]
+    for _r in matured:
+        _r["excess_return_pct"] = float(_excess_val(_r))
     shadow_runs, shadow_errors = _load_shadow_runs_checked(slog)
     errors.extend(shadow_errors)
 

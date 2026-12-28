@@ -416,6 +416,7 @@ def verify_evaluation(
         "critical_red_flag": has_critical_flag,
         "gate_reasons": gate_reasons,
         "action_downgraded": action_downgraded,
+        "original_action": orig_action,
         "final_action": updated["recommended_action"],
         "size_tier": updated["size_tier"],
         "size_tier_cap": updated["size_tier_cap"],

@@ -6,6 +6,8 @@ import math
 import re
 from typing import Any
 
+from tl_tools.core.portfolio import evaluate_portfolio_kill_switch
+
 # Factor weights for rank_candidates (missing columns simply skipped & weights re-normalized)
 RANK_PRESETS: dict[str, dict[str, tuple[str, float, bool]]] = {
     # metric_key: (column_name, weight, higher_is_better)
@@ -1580,11 +1582,26 @@ def check_red_flags(bundle: dict[str, Any]) -> list[dict[str, str]]:
     # Unadjusted split/bonus price discontinuity guard (blocks false levels/R:R)
     if ut.get("corp_action_suspect"):
         jump_txt = f" ({ut.get('corp_action_jump_pct')}% on {ut.get('corp_action_date')})" if ut.get("corp_action_jump_pct") else ""
+        ca_status = str(ut.get("corp_action_status") or "").upper()
+        if ut.get("corp_action_verified") or ca_status == "VERIFIED":
+            ca_type = str(ut.get("corp_action_type") or "CORPORATE ACTION")
+            ca_ratio = str(ut.get("corp_action_ratio") or "")
+            detail = (
+                f"Verified corporate action ({ca_type} {ca_ratio} on {ut.get('corp_action_date')}); "
+                "raw OHLCV is unadjusted so price levels are suspended until adjusted."
+            )
+        elif ca_status == "UNVERIFIED_MARKET_MOVE":
+            detail = (
+                f"Large price discontinuity{jump_txt} not matched to any NSE corporate action; "
+                "could be a genuine crash/unadjusted data; verify before acting."
+            )
+        else:
+            detail = f"Suspected unadjusted split/bonus price discontinuity{jump_txt}; verify corporate-action adjustment before acting."
         flags.append(
             {
                 "code": "CORP_ACTION_SUSPECT",
                 "severity": "critical",
-                "detail": f"Suspected unadjusted split/bonus price discontinuity{jump_txt}; verify corporate-action adjustment before acting.",
+                "detail": detail,
             }
         )
 
@@ -1607,6 +1624,24 @@ def check_red_flags(bundle: dict[str, Any]) -> list[dict[str, str]]:
 
     # Portfolio / Bench sector crowding guard (real rupee exposure beats watchlist count)
     book = bundle.get("book_context") or {}
+    ks = book.get("kill_switch") or {}
+    ks_level = str(ks.get("level") or "").upper()
+    if ks_level == "RED":
+        flags.append(
+            {
+                "code": "PORTFOLIO_KILL_SWITCH",
+                "severity": "critical",
+                "detail": "Portfolio kill-switch RED (" + ", ".join(str(x) for x in (ks.get("reasons") or [])) + "); block new entries and reduce risk.",
+            }
+        )
+    elif ks_level == "AMBER":
+        flags.append(
+            {
+                "code": "PORTFOLIO_RISK_REDUCED",
+                "severity": "warning",
+                "detail": "Portfolio kill-switch AMBER (" + ", ".join(str(x) for x in (ks.get("reasons") or [])) + "); size capped to HALF.",
+            }
+        )
     crowded_n = int(book.get("sector_bench_count") or 0)
     real_sec_wt = _to_float(book.get("sector_weight_pct"))
     max_sec_wt = _to_float(book.get("max_sector_weight_pct"))
@@ -1895,9 +1930,27 @@ def compute_position_sizing_cap(
         crit_codes = sorted({str(f.get("code") or "") for f in flags if f.get("severity") == "critical"})
         reasons.append(f"critical_flag:{','.join(crit_codes)}")
 
+    book = (bundle or {}).get("book_context") or {}
+    ks = book.get("kill_switch") or {}
+    ks_level = str(ks.get("level") or "").upper()
+    if ks_level == "RED":
+        max_tier = "NONE"
+        reasons.append("kill_switch_red:" + ",".join(str(x) for x in (ks.get("reasons") or [])))
+    elif ks_level == "AMBER":
+        max_tier = cap_size_tier(max_tier, "HALF")
+        reasons.append("kill_switch_amber")
+
     if stance == "RISK_OFF":
         max_tier = cap_size_tier(max_tier, "HALF")
         reasons.append("regime:RISK_OFF")
+
+    # Entry discipline: extended/chasing setups are capped to HALF unless already stricter
+    ut_sz = ((bundle or {}).get("snapshot") or {}).get("upstox_tech") or {}
+    rsi_sz = _to_float(ut_sz.get("rsi_14"))
+    pct50_sz = _to_float(ut_sz.get("pct_vs_dma50"))
+    if (rsi_sz is not None and rsi_sz >= 75.0) or (pct50_sz is not None and pct50_sz >= 18.0):
+        max_tier = cap_size_tier(max_tier, "HALF")
+        reasons.append("extended_entry:cap_HALF")
 
     if "ASM_GSM_SURVEILLANCE" in by_code and by_code["ASM_GSM_SURVEILLANCE"] != "critical":
         max_tier = cap_size_tier(max_tier, "STARTER")
@@ -1962,10 +2015,26 @@ def compute_deterministic_position_plan(
             reasons.append(f"portfolio_drawdown>=5%({dd_pct:.1f}%)")
 
     hard_blocks: list[str] = []
+    ks_eval = book.get("kill_switch") or evaluate_portfolio_kill_switch(
+        {"current_drawdown_pct": dd_pct, "configured": pf_configured}, regime
+    )
+    ks_level = str(ks_eval.get("level") or "").upper()
+    if ks_level == "RED":
+        hard_blocks.append("kill_switch_red")
+        reasons.extend(f"kill_switch_reason:{r}" for r in (ks_eval.get("reasons") or []))
     if pf_configured:
         sec_room = _to_float(book.get("sector_room_pct"))
         if sec_room is not None and sec_room <= 0.0:
             hard_blocks.append("sector_cap_full")
+        cluster_room = _to_float(book.get("cluster_room_pct"))
+        if cluster_room is not None and cluster_room <= 0.0:
+            hard_blocks.append("correlation_cluster_cap_full")
+        gross_room = _to_float(book.get("gross_room_pct"))
+        if gross_room is not None and gross_room <= 0.0:
+            hard_blocks.append("gross_exposure_cap_full")
+        heat_room = _to_float(book.get("heat_room_pct"))
+        if heat_room is not None and heat_room <= 0.0:
+            hard_blocks.append("portfolio_heat_full")
         dep_cash = _to_float(book.get("deployable_cash_pct"))
         if dep_cash is not None and dep_cash <= 0.0:
             hard_blocks.append("cash_floor_reached")
@@ -2046,6 +2115,10 @@ def compute_deterministic_position_plan(
         mult *= 0.85
         basis_bits.append("macro HEADWIND 0.85x")
         reasons.append("macro:HEADWIND")
+    if atr_pct is not None and atr_pct > 4.0:
+        atr_scale = max(0.6, 4.0 / atr_pct)
+        mult *= atr_scale
+        basis_bits.append(f"ATR {atr_pct:.1f}% {atr_scale:.2f}x")
     if dd_pct is not None:
         if dd_pct >= 10.0:
             mult *= 0.5
@@ -2070,8 +2143,25 @@ def compute_deterministic_position_plan(
 
     wt = round(max(0.5, min(max_single_weight_pct, raw_wt * mult)), 1)
 
-    # Apply real portfolio headroom clamps (sector, deployable cash, existing single-stock weight)
+    # Apply real portfolio headroom clamps (cluster/gross/heat + sector, cash, single weight)
     if pf_configured:
+        cluster_room = _to_float(book.get("cluster_room_pct"))
+        if cluster_room is not None and wt > cluster_room:
+            wt = round(max(0.0, cluster_room), 1)
+            reasons.append(f"cluster_room<={wt:.1f}%")
+            basis_bits.append(f"cluster room {wt:.1f}%")
+        gross_room = _to_float(book.get("gross_room_pct"))
+        if gross_room is not None and wt > gross_room:
+            wt = round(max(0.0, gross_room), 1)
+            reasons.append(f"gross_room<={wt:.1f}%")
+            basis_bits.append(f"gross room {wt:.1f}%")
+        heat_room = _to_float(book.get("heat_room_pct"))
+        if heat_room is not None and heat_room >= 0.0:
+            max_wt_heat = heat_room / (eff_stop / 100.0) if eff_stop > 0 else 0.0
+            if wt > max_wt_heat:
+                wt = round(max(0.0, max_wt_heat), 1)
+                reasons.append(f"heat_room<={wt:.1f}%")
+                basis_bits.append(f"heat room {heat_room:.2f}%")
         sec_room = _to_float(book.get("sector_room_pct"))
         if sec_room is not None and wt > sec_room:
             wt = round(max(0.0, sec_room), 1)
@@ -2090,6 +2180,8 @@ def compute_deterministic_position_plan(
                     wt = stock_room
                     reasons.append(f"single_weight_room<={wt:.1f}%")
                     basis_bits.append(f"single room {wt:.1f}%")
+    if wt < 0.5:
+        wt = 0.0
 
     if wt <= 0.0:
         raw_tier = "NONE"
@@ -2114,4 +2206,10 @@ def compute_deterministic_position_plan(
         "stop_distance_pct": round(stop_dist_pct, 1),
         "sizing_basis": " | ".join(basis_bits),
         "reasons": reasons,
+        "kill_switch_level": str((book.get("kill_switch") or {}).get("level") or "GREEN"),
+        "cluster": str(book.get("cluster") or ""),
+        "cluster_room_pct": _to_float(book.get("cluster_room_pct")),
+        "gross_room_pct": _to_float(book.get("gross_room_pct")),
+        "heat_room_pct": _to_float(book.get("heat_room_pct")),
+        "new_trade_heat_pct": round(wt * eff_stop / 100.0, 3),
     }

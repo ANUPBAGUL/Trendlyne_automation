@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,162 @@ DEFAULT_MAX_SINGLE_WEIGHT_PCT = 10.0
 DEFAULT_MAX_SECTOR_WEIGHT_PCT = 25.0
 DEFAULT_MAX_POSITIONS = 15
 DEFAULT_MIN_CASH_PCT = 10.0
+DEFAULT_MAX_CLUSTER_WEIGHT_PCT = 35.0
+DEFAULT_MAX_PORTFOLIO_HEAT_PCT = 4.0
+
+_CLUSTER_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("BFSI", ("bank", "banking", "banks", "nbfc", "insurance", "housing finance", "amc", "asset management", "broking", "brokerage", "microfinance", "financial services", "finance", "capital markets")),
+    ("IT", ("software", "information technology", "it services", "it consulting", "technology", "tech", "saas", "internet")),
+    ("PHARMA", ("pharma", "pharmaceutical", "pharmaceuticals", "healthcare", "hospital", "diagnostic", "biotech", "life sciences")),
+    ("AUTO", ("auto", "automobile", "automobiles", "auto ancillary", "auto components", "tyre", "tires", "commercial vehicle")),
+    ("METALS", ("metal", "metals", "mining", "steel", "iron", "aluminium", "aluminum", "copper", "zinc", "coal", "graphite")),
+    ("ENERGY", ("oil", "gas", "refinery", "petrochemical", "energy", "power", "utilities")),
+    ("CHEMICALS", ("chemical", "chemicals", "fertilizer", "fertiliser", "agrochemical")),
+    ("REALTY", ("realty", "real estate", "property")),
+    ("TELECOM", ("telecom", "telecommunication")),
+    ("CONSUMER", ("fmcg", "consumer", "retail", "food", "beverage", "textile", "apparel", "hotel", "media", "tobacco")),
+    ("CAPITAL_GOODS", ("capital goods", "engineering", "machinery", "defence", "defense", "infrastructure", "construction", "cement")),
+)
+
+
+def sector_cluster(sector: str) -> str:
+    """Deterministic static correlation-proxy cluster for a sector/industry label."""
+    raw = re.sub(r"[^a-z0-9 ]+", " ", str(sector or "").lower())
+    txt = re.sub(r"\s+", " ", raw).strip()
+    if not txt:
+        return "UNKNOWN"
+    if txt in ("it", "it services"):
+        return "IT"
+    for cluster, keywords in _CLUSTER_KEYWORDS:
+        for kw in keywords:
+            if re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", txt):
+                return cluster
+    return "OTHER"
+
+
+def evaluate_portfolio_kill_switch(
+    portfolio: dict[str, Any] | None,
+    regime: dict[str, Any] | None = None,
+    market_pulse: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Deterministic GREEN/AMBER/RED portfolio drawdown & regime kill-switch."""
+    p = portfolio if isinstance(portfolio, dict) else {}
+    r = regime if isinstance(regime, dict) else {}
+    mp = market_pulse if isinstance(market_pulse, dict) else {}
+    dd_raw = p.get("current_drawdown_pct")
+    if dd_raw is None:
+        dd_raw = p.get("drawdown_pct")
+    try:
+        dd = float(dd_raw) if dd_raw is not None and not isinstance(dd_raw, bool) else None
+    except (TypeError, ValueError):
+        dd = None
+    if dd is not None:
+        dd = max(0.0, min(100.0, abs(dd)))
+    stance = str(r.get("stance") or "").strip().upper()
+    sub = str(r.get("sub_regime") or "").strip().upper()
+    vix_raw = r.get("india_vix") if r.get("india_vix") is not None else mp.get("india_vix")
+    try:
+        vix = float(vix_raw) if vix_raw is not None and not isinstance(vix_raw, bool) else None
+    except (TypeError, ValueError):
+        vix = None
+    mmi_raw = r.get("mmi_value")
+    try:
+        mmi = float(mmi_raw) if mmi_raw is not None and not isinstance(mmi_raw, bool) else None
+    except (TypeError, ValueError):
+        mmi = None
+
+    red: list[str] = []
+    amber: list[str] = []
+    if dd is not None:
+        if dd >= 15.0:
+            red.append(f"drawdown>={dd:.1f}%")
+        elif dd >= 10.0:
+            amber.append(f"drawdown>={dd:.1f}%")
+        elif dd >= 5.0:
+            amber.append(f"drawdown>={dd:.1f}%")
+    if dd is not None and dd >= 10.0 and stance == "RISK_OFF":
+        red.append("drawdown>=10%+RISK_OFF")
+    if sub == "BEAR_DEFENSIVE" and vix is not None and vix >= 22.0:
+        red.append(f"BEAR_DEFENSIVE+VIX>={vix:.1f}")
+    if vix is not None and vix >= 30.0:
+        red.append(f"VIX>={vix:.1f}")
+    if stance == "RISK_OFF":
+        amber.append("regime:RISK_OFF")
+    if sub == "BEAR_DEFENSIVE":
+        amber.append("regime:BEAR_DEFENSIVE")
+    if vix is not None and 22.0 <= vix < 30.0:
+        amber.append(f"VIX>={vix:.1f}")
+    if mmi is not None and mmi >= 85.0:
+        amber.append(f"MMI>={mmi:.0f}")
+    level = "RED" if red else ("AMBER" if amber else "GREEN")
+    reasons = red if red else amber
+    return {
+        "level": level,
+        "allow_new_entries": level != "RED",
+        "max_size_tier": "NONE" if level == "RED" else ("HALF" if level == "AMBER" else "FULL"),
+        "reasons": reasons,
+        "drawdown_pct": dd,
+        "regime_stance": stance or "NEUTRAL",
+        "sub_regime": sub,
+        "vix": vix,
+        "mmi_value": mmi,
+    }
+
+
+def cluster_by_return_correlation(
+    tickers: list[str],
+    returns_by_ticker: dict[str, list[float]],
+    *,
+    threshold: float = 0.70,
+    min_overlap: int = 40,
+) -> dict[str, Any]:
+    """Optional realized-return correlation clustering (honest when history is short)."""
+    clean = sorted({str(t).strip().upper() for t in tickers if str(t).strip()})
+    parent = {t: t for t in clean}
+
+    def _find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: str, b: str) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[max(ra, rb)] = min(ra, rb)
+
+    paired = 0
+    out_pairs: list[dict[str, Any]] = []
+    for i, a in enumerate(clean):
+        ra = [float(x) for x in (returns_by_ticker.get(a) or [])]
+        for b in clean[i + 1 :]:
+            rb = [float(x) for x in (returns_by_ticker.get(b) or [])]
+            n = min(len(ra), len(rb))
+            if n < min_overlap:
+                continue
+            a_tail, b_tail = ra[-n:], rb[-n:]
+            ma, mb = sum(a_tail) / n, sum(b_tail) / n
+            va = sum((x - ma) ** 2 for x in a_tail)
+            vb = sum((x - mb) ** 2 for x in b_tail)
+            if va <= 0 or vb <= 0:
+                continue
+            cov = sum((a_tail[k] - ma) * (b_tail[k] - mb) for k in range(n))
+            rho = cov / ((va ** 0.5) * (vb ** 0.5))
+            paired += 1
+            if abs(rho) >= threshold:
+                _union(a, b)
+                out_pairs.append({"a": a, "b": b, "rho": round(rho, 3)})
+    groups: dict[str, list[str]] = {}
+    for t in clean:
+        groups.setdefault(_find(t), []).append(t)
+    clusters = {t: _find(t) for t in clean}
+    return {
+        "status": "OK" if paired > 0 else "INSUFFICIENT_HISTORY",
+        "clusters": clusters,
+        "groups": {k: v for k, v in sorted(groups.items())},
+        "pairs_evaluated": paired,
+        "merged_pairs": out_pairs,
+    }
 
 
 def _opt_float(val: Any) -> float | None:
@@ -54,11 +211,16 @@ def _empty_portfolio(path: Path, errors: list[str] | None = None) -> dict[str, A
         "max_sector_weight_pct": DEFAULT_MAX_SECTOR_WEIGHT_PCT,
         "max_positions": DEFAULT_MAX_POSITIONS,
         "min_cash_pct": DEFAULT_MIN_CASH_PCT,
+        "max_correlation_cluster_pct": DEFAULT_MAX_CLUSTER_WEIGHT_PCT,
+        "max_portfolio_heat_pct": DEFAULT_MAX_PORTFOLIO_HEAT_PCT,
         "holdings": [],
         "held_count": 0,
         "held_tickers": [],
         "holding_weights_pct": {},
         "sector_weights_pct": {},
+        "cluster_weights_pct": {},
+        "open_heat_pct": None,
+        "heat_incomplete": True,
         "errors": list(errors or []),
     }
 
@@ -104,6 +266,14 @@ def load_portfolio(path: Path | str | None = None) -> dict[str, Any]:
     if min_cash is None or not (0.0 <= min_cash <= 95.0):
         min_cash = DEFAULT_MIN_CASH_PCT
 
+    max_cluster = _opt_float(raw.get("max_correlation_cluster_pct"))
+    if max_cluster is None or not (5.0 <= max_cluster <= 100.0):
+        max_cluster = DEFAULT_MAX_CLUSTER_WEIGHT_PCT
+
+    max_heat = _opt_float(raw.get("max_portfolio_heat_pct"))
+    if max_heat is None or not (0.5 <= max_heat <= 20.0):
+        max_heat = DEFAULT_MAX_PORTFOLIO_HEAT_PCT
+
     drawdown = _opt_float(raw.get("current_drawdown_pct"))
     if drawdown is not None:
         drawdown = max(0.0, min(100.0, abs(drawdown)))
@@ -115,9 +285,13 @@ def load_portfolio(path: Path | str | None = None) -> dict[str, Any]:
     holdings: list[dict[str, Any]] = []
     holding_weights: dict[str, float] = {}
     sector_weights: dict[str, float] = {}
+    cluster_weights: dict[str, float] = {}
     held_tickers: list[str] = []
     all_weights_known = True
     invested_sum = 0.0
+    heat_sum = 0.0
+    positive_weight_holdings = 0
+    heat_complete = True
 
     for item in raw_holdings:
         if not isinstance(item, dict):
@@ -126,15 +300,29 @@ def load_portfolio(path: Path | str | None = None) -> dict[str, Any]:
         if not tk:
             continue
         sec = str(item.get("sector") or "").strip().upper()
+        cluster = str(item.get("correlation_group") or "").strip().upper() or sector_cluster(sec)
         wt = _opt_float(item.get("weight_pct"))
         val_inr = _opt_float(item.get("value_inr"))
         if wt is None and val_inr is not None and total_cap is not None and total_cap > 0:
             wt = round((val_inr / total_cap) * 100.0, 2)
+        avg_price = _opt_float(item.get("avg_price"))
+        stop_price = _opt_float(item.get("stop_price"))
+        risk_h = _opt_float(item.get("risk_pct"))
+        if risk_h is None and avg_price and stop_price and 0 < stop_price < avg_price:
+            risk_h = ((avg_price - stop_price) / avg_price) * 100.0
         if wt is not None and wt >= 0:
             holding_weights[tk] = round(holding_weights.get(tk, 0.0) + wt, 2)
             invested_sum += wt
             if sec:
                 sector_weights[sec] = round(sector_weights.get(sec, 0.0) + wt, 2)
+            if cluster:
+                cluster_weights[cluster] = round(cluster_weights.get(cluster, 0.0) + wt, 2)
+            if wt > 0:
+                positive_weight_holdings += 1
+                if risk_h is None or not (0.0 < risk_h <= 100.0):
+                    heat_complete = False
+                else:
+                    heat_sum += wt * risk_h / 100.0
         else:
             all_weights_known = False
         if tk not in held_tickers:
@@ -143,12 +331,16 @@ def load_portfolio(path: Path | str | None = None) -> dict[str, Any]:
             {
                 "ticker": tk,
                 "sector": sec,
+                "correlation_group": cluster,
                 "weight_pct": round(wt, 2) if wt is not None else None,
-                "avg_price": _opt_float(item.get("avg_price")),
+                "avg_price": avg_price,
                 "qty": _opt_float(item.get("qty")),
                 "value_inr": val_inr,
+                "risk_pct": round(risk_h, 3) if risk_h is not None else None,
             }
         )
+    open_heat = round(heat_sum, 2) if (positive_weight_holdings > 0 and heat_complete) else None
+    heat_incomplete = positive_weight_holdings > 0 and not heat_complete
 
     invested_pct: float | None = None
     if holdings and all_weights_known:
@@ -181,11 +373,16 @@ def load_portfolio(path: Path | str | None = None) -> dict[str, Any]:
         "max_sector_weight_pct": max_sector,
         "max_positions": max_pos,
         "min_cash_pct": min_cash,
+        "max_correlation_cluster_pct": max_cluster,
+        "max_portfolio_heat_pct": max_heat,
         "holdings": holdings,
         "held_count": len(held_tickers),
         "held_tickers": held_tickers,
         "holding_weights_pct": holding_weights,
         "sector_weights_pct": sector_weights,
+        "cluster_weights_pct": cluster_weights,
+        "open_heat_pct": open_heat,
+        "heat_incomplete": heat_incomplete,
         "errors": errors,
     }
 
@@ -194,6 +391,9 @@ def get_ticker_portfolio_context(
     ticker: str,
     sector: str = "",
     portfolio: dict[str, Any] | None = None,
+    *,
+    regime: dict[str, Any] | None = None,
+    market_pulse: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build per-ticker real exposure context merged into `bundle['book_context']`."""
     p = portfolio if portfolio is not None else load_portfolio()
@@ -211,6 +411,44 @@ def get_ticker_portfolio_context(
         sec_wt = round(float((p.get("sector_weights_pct") or {}).get(sec, 0.0)), 2)
         sec_room = round(max(0.0, max_sec - sec_wt), 2)
 
+    cluster = sector_cluster(sec) if sec else "UNKNOWN"
+    max_cluster = float(p.get("max_correlation_cluster_pct") or DEFAULT_MAX_CLUSTER_WEIGHT_PCT)
+    cluster_wt: float | None = None
+    cluster_room: float | None = None
+    if configured and sec:
+        cluster_wt = round(float((p.get("cluster_weights_pct") or {}).get(cluster, 0.0)), 2)
+        cluster_room = round(max(0.0, max_cluster - cluster_wt), 2)
+
+    dd = p.get("current_drawdown_pct")
+    invested = p.get("invested_pct")
+    sub = str((regime or {}).get("sub_regime") or "").strip().upper()
+    stance = str((regime or {}).get("stance") or "NEUTRAL").strip().upper()
+    gross_base = {
+        "BULL_EXPANSION": 95.0,
+        "BULL_PULLBACK": 80.0,
+        "EARLY_RECOVERY": 70.0,
+        "SIDEWAYS_CHOP": 70.0,
+        "BEAR_DEFENSIVE": 40.0,
+        "UNKNOWN": 60.0,
+    }.get(sub, 90.0)
+    min_cash = float(p.get("min_cash_pct") or DEFAULT_MIN_CASH_PCT)
+    max_gross = min(100.0 - min_cash, gross_base)
+    if stance == "RISK_OFF":
+        max_gross = min(max_gross, 55.0)
+    ks = evaluate_portfolio_kill_switch(p, regime, market_pulse)
+    if ks["level"] == "RED":
+        max_gross = 0.0
+    gross_room: float | None = None
+    if configured and isinstance(invested, (int, float)) and invested is not None:
+        gross_room = round(max(0.0, max_gross - float(invested)), 2)
+
+    max_heat = float(p.get("max_portfolio_heat_pct") or DEFAULT_MAX_PORTFOLIO_HEAT_PCT)
+    open_heat = p.get("open_heat_pct")
+    heat_room: float | None = None
+    if configured and isinstance(open_heat, (int, float)):
+        heat_room = round(max(0.0, max_heat - float(open_heat)), 2)
+    heat_incomplete = bool(p.get("heat_incomplete", False)) or (configured and open_heat is None)
+
     return {
         "portfolio_configured": configured,
         "already_held": already_held,
@@ -220,12 +458,24 @@ def get_ticker_portfolio_context(
         "sector_weight_pct": sec_wt,
         "max_sector_weight_pct": max_sec,
         "sector_room_pct": sec_room,
+        "cluster": cluster,
+        "cluster_weight_pct": cluster_wt,
+        "max_cluster_weight_pct": max_cluster,
+        "cluster_room_pct": cluster_room,
         "cash_pct": p.get("cash_pct"),
-        "min_cash_pct": float(p.get("min_cash_pct") or DEFAULT_MIN_CASH_PCT),
+        "min_cash_pct": min_cash,
         "deployable_cash_pct": p.get("deployable_cash_pct"),
-        "drawdown_pct": p.get("current_drawdown_pct"),
+        "invested_pct": invested,
+        "max_gross_exposure_pct": round(max_gross, 1),
+        "gross_room_pct": gross_room,
+        "drawdown_pct": dd,
         "risk_per_trade_pct": float(p.get("risk_per_trade_pct") or DEFAULT_RISK_PER_TRADE_PCT),
         "max_single_weight_pct": float(p.get("max_single_weight_pct") or DEFAULT_MAX_SINGLE_WEIGHT_PCT),
+        "open_heat_pct": open_heat,
+        "max_portfolio_heat_pct": max_heat,
+        "heat_room_pct": heat_room,
+        "heat_incomplete": heat_incomplete,
+        "kill_switch": ks,
     }
 
 
