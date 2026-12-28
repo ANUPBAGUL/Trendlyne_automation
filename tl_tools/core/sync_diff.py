@@ -44,6 +44,10 @@ _COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
     "roce annual %": ("roce ann %", "roce %"),
     "promoter holding pledge percentage % qtr": ("prom pledge qtr%", "promoter pledge % qtr"),
     "current price": ("ltp", "close", "last price"),
+    "is stock in pe sell zone": ("pe sell zone",),
+    "is stock in pe buy zone": ("pe buy zone",),
+    "is stock in pbv sell zone": ("pbv sell zone",),
+    "is stock in pbv buy zone": ("pbv buy zone",),
 }
 
 
