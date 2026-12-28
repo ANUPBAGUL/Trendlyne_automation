@@ -187,7 +187,10 @@ async def _loopback_origin_guard(request: Request, call_next):
             host = (parsed.hostname or "").lower()
             if parsed.scheme not in ("http", "https") or host not in _ALLOWED_ORIGIN_HOSTS:
                 return JSONResponse(status_code=403, content={"detail": "Cross-origin mutation blocked."})
-    return await call_next(request)
+    response = await call_next(request)
+    if request.url.path == "/" or request.url.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 def _check_cdp_status() -> dict[str, Any]:
