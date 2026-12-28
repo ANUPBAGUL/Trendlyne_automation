@@ -2278,6 +2278,9 @@ def _print_approval_table(state: dict[str, Any]) -> None:
 
 
 def main() -> int:
+    from tl_tools.core.net import prefer_ipv4_if_enabled
+
+    prefer_ipv4_if_enabled()
     parser = argparse.ArgumentParser(description="Trendlyne Multi-Agent Research Graph")
     parser.add_argument(
         "--goal",

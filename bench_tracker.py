@@ -1119,6 +1119,9 @@ def _detect_current_regime() -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from tl_tools.core.net import prefer_ipv4_if_enabled
+
+    prefer_ipv4_if_enabled()
     parser = argparse.ArgumentParser(description="Persistent Stock Lifecycle Tracker (0 LLM tokens)")
     parser.add_argument("--sync", action="store_true", help="Auto-enroll A/B vetted picks from journal.db")
     parser.add_argument("--backfill-rules", action="store_true", help="Infer structured trigger_rule JSON on legacy blank rows")

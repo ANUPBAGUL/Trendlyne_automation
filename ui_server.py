@@ -2557,7 +2557,9 @@ def api_cache_clear(req: CacheClearRequest):
 
 def main() -> None:
     import uvicorn
+    from tl_tools.core.net import prefer_ipv4_if_enabled
 
+    prefer_ipv4_if_enabled()
     parser = argparse.ArgumentParser(description="Run local Trendlyne Research Desk UI server")
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()

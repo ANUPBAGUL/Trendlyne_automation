@@ -328,5 +328,21 @@ def test_pipeline_run_full_handles_offline_cdp_and_releases_lock(monkeypatch):
     assert not ui_server._RUN_LOCK.locked()
 
 
+def test_prefer_ipv4_respects_opt_out(monkeypatch):
+    import socket
+    import urllib3.util.connection as uconn
+    from tl_tools.core.net import prefer_ipv4_if_enabled
+
+    orig = uconn.allowed_gai_family
+    try:
+        monkeypatch.setenv("TL_ALLOW_IPV6", "1")
+        assert prefer_ipv4_if_enabled() is False
+        monkeypatch.delenv("TL_ALLOW_IPV6", raising=False)
+        assert prefer_ipv4_if_enabled() is True
+        assert uconn.allowed_gai_family() == socket.AF_INET
+    finally:
+        uconn.allowed_gai_family = orig
+
+
 
 
