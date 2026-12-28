@@ -152,3 +152,44 @@ def test_ui_atlas_and_sync_diff_endpoints():
     d2 = r2.json()
     assert d2["errors"] == []
     assert isinstance(d2["bench_tickers"], list)
+
+
+def test_record_run_snapshots_captures_flat_graph_keys_and_spec_aliases(tmp_path: Path):
+    db = tmp_path / "pit.db"
+    res = record_run_snapshots(
+        deep_snapshots=[
+            {
+                "ticker": "HDFCBANK",
+                "sector": "Banking",
+                "upstox_tech": {"as_of": "2026-12-24", "ltp": 1750.0},
+                "delivery_summary": "Latest delivery 64.2% vs 1M avg 58.1%",
+                "consensus_summary": "Strong Buy, upside +14.2%",
+                "consensus_metrics": {"upside_pct": 14.2, "target_price": 1998.0},
+                "insider_sast_summary": "Net promoter buy 2.1 Cr",
+                "insider_signal": "BUY",
+                "valuation_zone": "PE BUY ZONE",
+                "top_pdf_excerpt": "Management reaffirmed stable NIM guidance.",
+            }
+        ],
+        db_path=db,
+        knowledge_time="2026-12-28T16:15:00",
+    )
+    # 1 upstox_tech + 1 snapshot_core + 5 flat sections = 7
+    assert res["inserted"] == 7
+    store = PITStore(db)
+    assert store.get_history("HDFCBANK", "delivery")[0]["payload"]["summary"].startswith("Latest delivery")
+    assert store.get_history("HDFCBANK", "consensus")[0]["payload"]["upside_pct"] == 14.2
+    assert store.get_history("HDFCBANK", "insider_sast")[0]["payload"]["signal"] == "BUY"
+    assert store.get_history("HDFCBANK", "buy_sell_zone")[0]["payload"]["zone"] == "PE BUY ZONE"
+    assert "NIM guidance" in store.get_history("HDFCBANK", "qualitative_filings")[0]["payload"]["top_pdf_excerpt"]
+
+    # Alias mapping: lt_compounders spec matches quality_growth CSV
+    sp_dir = tmp_path / "specs"
+    ex_dir = tmp_path / "exports"
+    sp_dir.mkdir()
+    ex_dir.mkdir()
+    (sp_dir / "lt_compounders.json").write_text(json.dumps({"name": "lt_compounders", "required_columns": ["Stock"]}), encoding="utf-8")
+    (ex_dir / "quality_growth_20261228_160000.csv").write_text("Stock\nTCS\n", encoding="utf-8")
+    sd = check_screener_schema_drift(exports_dir=ex_dir, specs_dir=sp_dir)
+    assert sd["synced_count"] == 1
+    assert sd["unspecified_exports"] == []

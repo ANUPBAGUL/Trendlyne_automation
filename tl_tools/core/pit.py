@@ -327,6 +327,51 @@ def record_run_snapshots(
             val = snap.get(sec)
             if isinstance(val, dict) and val:
                 _rec(tk, sec, _pick_keys(val, max_keys=20), vt=str(val.get("as_of") or vt))
+        # Also capture graph.py's actual flat snapshot keys (live Track A format)
+        flat_sections: list[tuple[str, dict[str, Any]]] = []
+        if snap.get("delivery_summary"):
+            flat_sections.append(("delivery", {"summary": str(snap["delivery_summary"])[:240]}))
+        if snap.get("consensus_summary") or isinstance(snap.get("consensus_metrics"), dict):
+            p_cons: dict[str, Any] = {}
+            if snap.get("consensus_summary"):
+                p_cons["summary"] = str(snap["consensus_summary"])[:240]
+            if isinstance(snap.get("consensus_metrics"), dict):
+                p_cons.update(_pick_keys(snap["consensus_metrics"], max_keys=16))
+            flat_sections.append(("consensus", p_cons))
+        if snap.get("insider_sast_summary") or snap.get("insider_signal"):
+            p_ins: dict[str, Any] = {}
+            if snap.get("insider_sast_summary"):
+                p_ins["summary"] = str(snap["insider_sast_summary"])[:240]
+            if snap.get("insider_signal"):
+                p_ins["signal"] = str(snap["insider_signal"])
+            flat_sections.append(("insider_sast", p_ins))
+        if snap.get("valuation_zone"):
+            flat_sections.append(("buy_sell_zone", {"zone": str(snap["valuation_zone"])[:180]}))
+        if snap.get("ownership_trend"):
+            flat_sections.append(("shareholding", {"summary": str(snap["ownership_trend"])[:240]}))
+        if snap.get("mf_monthly_note"):
+            flat_sections.append(("monthly_mf", {"summary": str(snap["mf_monthly_note"])[:240]}))
+        if snap.get("bulk_deals_note"):
+            flat_sections.append(("deals", {"summary": str(snap["bulk_deals_note"])[:240]}))
+        if snap.get("financials_summary") or isinstance(snap.get("financials_yoy"), dict):
+            p_fin: dict[str, Any] = {}
+            if snap.get("financials_summary"):
+                p_fin["summary"] = str(snap["financials_summary"])[:240]
+            if isinstance(snap.get("financials_yoy"), dict):
+                p_fin.update(_pick_keys(snap["financials_yoy"], max_keys=16))
+            flat_sections.append(("financials", p_fin))
+        if snap.get("filings_summary") or snap.get("top_pdf_excerpt") or snap.get("discover_alert"):
+            p_qual: dict[str, Any] = {}
+            if snap.get("filings_summary"):
+                p_qual["filings_summary"] = str(snap["filings_summary"])[:300]
+            if snap.get("top_pdf_excerpt"):
+                p_qual["top_pdf_excerpt"] = str(snap["top_pdf_excerpt"])[:400]
+            if snap.get("discover_alert"):
+                p_qual["discover_alert"] = str(snap["discover_alert"])[:240]
+            flat_sections.append(("qualitative_filings", p_qual))
+        for feat_name, payload_d in flat_sections:
+            if payload_d and not isinstance(snap.get(feat_name), dict):
+                _rec(tk, feat_name, payload_d, vt=vt)
     return counts
 
 

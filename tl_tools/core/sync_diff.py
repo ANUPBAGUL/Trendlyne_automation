@@ -50,6 +50,14 @@ _COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
     "is stock in pbv buy zone": ("pbv buy zone",),
 }
 
+# Saved screener spec names that map to config.SCREENERS export CSV prefixes
+_SPEC_EXPORT_PREFIX_ALIASES: dict[str, tuple[str, ...]] = {
+    "lt_compounders": ("quality_growth",),
+    "lt_bfsi_quality": ("backup_value",),
+    "swing_breakouts": ("momentum_breakout",),
+    "smart_money_accumulation": ("smart_money",),
+}
+
 
 def _norm_col(name: str) -> str:
     return re.sub(r"\s+", " ", str(name or "").replace("\ufeff", "").strip().lower())
@@ -114,7 +122,11 @@ def check_screener_schema_drift(
             name = str(spec.get("name") or sp_path.stem).strip()
             key = name.lower()
             req_cols = [str(c).strip() for c in (spec.get("required_columns") or []) if str(c).strip()]
-            csv_path = newest_by_prefix.get(key)
+            matched_key = key if key in newest_by_prefix else next(
+                (al for al in _SPEC_EXPORT_PREFIX_ALIASES.get(key, ()) if al in newest_by_prefix),
+                key,
+            )
+            csv_path = newest_by_prefix.get(matched_key)
             if csv_path is None:
                 items.append({
                     "name": name,
@@ -125,7 +137,7 @@ def check_screener_schema_drift(
                     "missing_columns": [],
                 })
                 continue
-            matched_prefixes.add(key)
+            matched_prefixes.add(matched_key)
             try:
                 headers = _read_csv_headers(csv_path)
             except Exception as exc:
