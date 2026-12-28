@@ -429,8 +429,27 @@ def compute_technicals_from_candles(
         if ret_3m is not None and b_3m is not None:
             rs_3m = round(ret_3m - b_3m, 2)
 
+    # Detect unadjusted split/bonus price discontinuity in last 60 sessions (e.g., 3:1 split -> -66.7%)
+    corp_action_suspect = False
+    corp_action_date = ""
+    corp_action_jump_pct = 0.0
+    ca_start = max(1, len(candles) - 60)
+    for i in range(ca_start, len(candles)):
+        prev_c = closes[i - 1]
+        if prev_c <= 0:
+            continue
+        open_jump = ((opens[i] - prev_c) / prev_c) * 100.0
+        close_jump = ((closes[i] - prev_c) / prev_c) * 100.0
+        worst_jump = open_jump if abs(open_jump) >= abs(close_jump) else close_jump
+        if abs(worst_jump) >= 35.0 and abs(worst_jump) > abs(corp_action_jump_pct):
+            corp_action_suspect = True
+            corp_action_date = str(candles[i].get("date") or "")[:10]
+            corp_action_jump_pct = round(worst_jump, 2)
+
     # Swing setup classification
-    if rsi_14 is not None and macd is not None and rsi_14 < 35.0 and macd < 0 and (fall_from_52w or 0) >= 20.0:
+    if corp_action_suspect:
+        swing_signal = "CORP_ACTION_SUSPECT"
+    elif rsi_14 is not None and macd is not None and rsi_14 < 35.0 and macd < 0 and (fall_from_52w or 0) >= 20.0:
         swing_signal = "FALLING_KNIFE"
     elif pct_vs_dma50 is not None and pct_vs_dma50 >= 18.0:
         swing_signal = "EXTENDED"
@@ -442,6 +461,8 @@ def compute_technicals_from_candles(
         swing_signal = "CONSOLIDATION"
 
     parts = []
+    if corp_action_suspect:
+        parts.append(f"CORP_ACTION_SUSPECT ({corp_action_jump_pct:+.1f}% on {corp_action_date})")
     if fall_from_52w is not None:
         parts.append(f"{fall_from_52w:.2f}% Fall from 52W High")
     if dma_50 is not None:
@@ -490,6 +511,9 @@ def compute_technicals_from_candles(
         "rs_vs_nifty_1m": rs_1m,
         "rs_vs_nifty_3m": rs_3m,
         "swing_signal": swing_signal,
+        "corp_action_suspect": corp_action_suspect,
+        "corp_action_date": corp_action_date,
+        "corp_action_jump_pct": corp_action_jump_pct,
         "technicals_summary": " | ".join(parts),
     }
 

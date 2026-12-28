@@ -821,15 +821,97 @@ def metric_float(row: dict[str, Any] | None, *canonical_cols: str) -> float | No
     return None
 
 
+def _match_sector_code(sec_txt: str, sec_code: str) -> bool:
+    code = sec_code.strip().upper()
+    if not sec_txt or not code:
+        return False
+    aliases = _SECTOR_ALIAS_TO_INDEX.get(code, ())
+    if aliases and any(a in sec_txt for a in aliases):
+        return True
+    phrase = re.escape(code.replace("_", " "))
+    return bool(re.search(rf"\b{phrase}\b", sec_txt, re.I))
+
+
+def match_industry_entry(sec_txt: str, entries: list[dict[str, Any]] | None) -> dict[str, Any] | None:
+    """Match a normalized stock sector/industry string against Trendlyne industry_results entries."""
+    txt = str(sec_txt or "").lower().strip()
+    if not txt or not entries:
+        return None
+    txt_tokens = set(re.findall(r"[a-z0-9]+", txt))
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        ind = str(item.get("industry") or "").lower().strip()
+        if not ind:
+            continue
+        if ind in txt or (len(txt) >= 4 and txt in ind):
+            return item
+        ind_tokens = {t for t in re.findall(r"[a-z0-9]+", ind) if len(t) >= 4 and t not in ("and", "other", "misc", "products", "services")}
+        if ind_tokens and any(t in txt_tokens for t in ind_tokens):
+            return item
+    return None
+
+
+def match_insider_stock(
+    ticker: str,
+    stock_name: str,
+    group_insider: dict[str, Any] | None,
+) -> tuple[bool, bool]:
+    """Return (promoter_buy_match, promoter_disposal_match) from group_insider payload."""
+    if not isinstance(group_insider, dict) or not group_insider:
+        return False, False
+    tk_u = str(ticker or "").strip().upper()
+    name_clean = re.sub(r"\b(ltd|limited|india|industries|corp|corporation|co|inc)\b", "", str(stock_name or ""), flags=re.I)
+    name_clean = re.sub(r"\s+", " ", name_clean).strip().lower()
+
+    def _hits(entries: Any) -> bool:
+        for it in entries or []:
+            if not isinstance(it, dict):
+                continue
+            raw_st = str(it.get("stock") or it.get("ticker") or "").strip()
+            if not raw_st:
+                continue
+            if tk_u and (raw_st.upper() == tk_u or re.search(rf"\({re.escape(tk_u)}\)", raw_st, re.I)):
+                return True
+            st_clean = re.sub(r"\b(ltd|limited|india|industries|corp|corporation|co|inc)\b", "", raw_st, flags=re.I)
+            st_clean = re.sub(r"\s+", " ", st_clean).strip().lower()
+            if name_clean and len(name_clean) >= 4 and (st_clean == name_clean or name_clean in st_clean or st_clean in name_clean):
+                return True
+        return False
+
+    return _hits(group_insider.get("promoter_market_buys")), _hits(group_insider.get("promoter_disposals"))
+
+
 def rank_candidates(
     rows: list[dict[str, Any]],
     preset: str = "quality",
     top_n: int | None = None,
+    sector_rotation: list[dict[str, Any]] | None = None,
+    rapid_results_tickers: set[str] | None = None,
+    consensus_upside_by_ticker: dict[str, float] | None = None,
+    *,
+    industry_results: dict[str, Any] | None = None,
+    group_insider: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Deterministically score & sort rows using min-max normalized factor weights."""
     if not rows:
         return []
     weights = RANK_PRESETS.get(preset, RANK_PRESETS["quality"])
+
+    top_sector_items = [
+        s for s in (sector_rotation or [])[:3]
+        if isinstance(s, dict) and (_to_float(s.get("ret_1m_pct")) or 0.0) > 0.0
+    ]
+    bot_sector_items = [
+        s for s in (sector_rotation or [])[-3:]
+        if isinstance(s, dict) and _to_float(s.get("ret_1m_pct")) is not None and float(_to_float(s.get("ret_1m_pct"))) < -2.0
+    ] if sector_rotation else []
+    rr_set = {str(t).strip().upper() for t in (rapid_results_tickers or set()) if str(t).strip()}
+    cu_map = {
+        str(k).strip().upper(): _to_float(v)
+        for k, v in (consensus_upside_by_ticker or {}).items()
+        if str(k).strip()
+    }
 
     col_vals: dict[str, list[float | None]] = {}
     col_bounds: dict[str, tuple[float, float]] = {}
@@ -862,9 +944,66 @@ def rank_candidates(
             weighted_sum += norm * weight
             total_w += weight
 
+        base_score = (weighted_sum / total_w) * 100.0 if total_w > 0 else 0.0
+        bonus = 0.0
+        bonus_tags: list[str] = []
+
+        if top_sector_items or bot_sector_items:
+            sec_txt = " ".join(
+                str(row.get(k) or "")
+                for k in ("Sector", "Sector Name", "Industry", "Industry Name", "sector", "industry")
+                if row.get(k)
+            ).lower().strip()
+            matched_top = next((s for s in top_sector_items if _match_sector_code(sec_txt, str(s.get("sector") or ""))), None)
+            if matched_top is not None:
+                bonus += 4.0
+                bonus_tags.append(f"sector_lead:{matched_top.get('sector')}")
+            else:
+                matched_bot = next((s for s in bot_sector_items if _match_sector_code(sec_txt, str(s.get("sector") or ""))), None)
+                if matched_bot is not None:
+                    bonus -= 3.0
+                    bonus_tags.append(f"sector_lag:{matched_bot.get('sector')}")
+
+        ticker = str(row.get("ticker") or "").strip().upper()
+        if ticker and ticker in rr_set:
+            bonus += 3.0
+            bonus_tags.append("rapid_results")
+        if ticker and cu_map.get(ticker) is not None and float(cu_map[ticker]) >= 15.0:
+            bonus += 2.0
+            bonus_tags.append("consensus_upside")
+
+        if isinstance(industry_results, dict):
+            sec_txt_ind = " ".join(
+                str(row.get(k) or "")
+                for k in ("Sector", "Sector Name", "Industry", "Industry Name", "sector", "industry")
+                if row.get(k)
+            ).lower().strip()
+            if sec_txt_ind:
+                top_ind = match_industry_entry(sec_txt_ind, industry_results.get("top") or [])
+                if top_ind is not None:
+                    bonus += 3.0
+                    bonus_tags.append(f"ind_top:{str(top_ind.get('industry') or '')[:18]}")
+                else:
+                    weak_ind = match_industry_entry(sec_txt_ind, industry_results.get("weak") or [])
+                    if weak_ind is not None:
+                        bonus -= 3.0
+                        bonus_tags.append(f"ind_weak:{str(weak_ind.get('industry') or '')[:18]}")
+
+        if isinstance(group_insider, dict):
+            st_name = str(row.get("stock_name") or row.get("Stock") or row.get("Stock Name") or row.get("Name") or "")
+            gi_buy, gi_sell = match_insider_stock(ticker, st_name, group_insider)
+            if gi_buy:
+                bonus += 2.0
+                bonus_tags.append("group_insider_buy")
+            if gi_sell:
+                bonus -= 3.0
+                bonus_tags.append("group_insider_sell")
+
         item = dict(row)
-        item["rank_score"] = round((weighted_sum / total_w) * 100.0, 2) if total_w > 0 else 0.0
+        item["rank_score"] = round(base_score + bonus, 2)
         item["rank_preset"] = preset if preset in RANK_PRESETS else "quality"
+        if bonus_tags:
+            item["rank_bonus_tags"] = bonus_tags
         scored.append(item)
 
     scored.sort(key=lambda r: (float(r.get("rank_score", 0.0)), str(r.get("ticker", ""))), reverse=True)
@@ -1453,12 +1592,69 @@ def check_red_flags(bundle: dict[str, Any]) -> list[dict[str, str]]:
             }
         )
 
+    # Governance risk alerts from Discover feed (auditor/FDA warning = critical; CFO/CEO/MD resignation = warning)
+    disc_risks = bundle.get("discover_risk_alerts") or []
+    if disc_risks:
+        alert_texts: list[str] = []
+        for a in disc_risks:
+            if isinstance(a, str) and a.strip():
+                alert_texts.append(a.strip())
+            elif isinstance(a, dict):
+                txt = str(a.get("headline") or a.get("detail") or a.get("text") or a.get("summary") or "").strip()
+                if txt:
+                    alert_texts.append(txt)
+        if alert_texts:
+            blob = " | ".join(alert_texts)
+            is_crit_gov = bool(
+                re.search(r"\b(?:auditor|fda|usfda|warning\s+letter|qualified\s+opinion|sebi\s+notice)\b", blob, re.I)
+            )
+            flags.append(
+                {
+                    "code": "GOVERNANCE_RISK",
+                    "severity": "critical" if is_crit_gov else "warning",
+                    "detail": f"Governance alert: {blob[:140]}",
+                }
+            )
+
+    # Promoter selling guard (shareholding QoQ <= -0.5pp or recent insider_sast market disposal/sell)
+    prom_reasons: list[str] = []
+    prom_qoq = _to_float(shareholding.get("promoter_qoq_change"))
+    if prom_qoq is None and isinstance(shareholding.get("qoq_change_pct"), dict):
+        prom_qoq = _to_float(shareholding["qoq_change_pct"].get("promoter"))
+    if prom_qoq is not None and prom_qoq <= -0.5:
+        prom_reasons.append(f"promoter holding {prom_qoq:+.2f}pp QoQ")
+
+    ins_sast = bundle.get("insider_sast") if isinstance(bundle.get("insider_sast"), dict) else (snapshot.get("insider_sast") if isinstance(snapshot.get("insider_sast"), dict) else {})
+    ins_sig = str(ins_sast.get("signal") or snapshot.get("insider_signal") or "").strip().upper()
+    has_ins_sell = ins_sig == "PROMOTER_DISPOSAL" or int(ins_sast.get("promoter_disposals") or 0) > 0
+    if not has_ins_sell:
+        for it in ins_sast.get("items") or []:
+            if not isinstance(it, dict):
+                continue
+            cat = str(it.get("category") or "").lower()
+            act = str(it.get("action") or "").lower()
+            if ("promoter" in cat or not cat) and any(w in act for w in ("dispos", "sell", "sale")):
+                has_ins_sell = True
+                break
+    if has_ins_sell:
+        prom_reasons.append("recent insider/SAST promoter disposal")
+    if prom_reasons:
+        flags.append(
+            {
+                "code": "PROMOTER_SELLING",
+                "severity": "warning",
+                "detail": f"Promoter selling signal ({'; '.join(prom_reasons)}).",
+            }
+        )
+
     return flags
 
 
 def classify_quality_and_timing(
     bundle: dict[str, Any],
     red_flags: list[dict[str, str]] | None = None,
+    *,
+    preferred_track: str | None = None,
 ) -> dict[str, Any]:
     """Decouple business quality, entry timing, and best-fit track (long_term vs swing)."""
     metrics = bundle.get("metrics") or {}
@@ -1495,8 +1691,11 @@ def classify_quality_and_timing(
     else:
         entry_timing = "READY"
 
-    # Suggest natural strategy track
-    if entry_timing == "READY" and mom >= 60.0:
+    # Suggest natural strategy track (explicit preferred_track overrides heuristic)
+    pref = str(preferred_track or "").strip().lower()
+    if pref in ("long_term", "swing"):
+        track = pref
+    elif entry_timing == "READY" and mom >= 60.0:
         track = "swing"
     elif quality_grade == "A" and val >= 50.0:
         track = "long_term"
@@ -1783,6 +1982,11 @@ def compute_deterministic_position_plan(
         mult *= 0.75
         basis_bits.append(f"MMI {mmi_val:.0f}>=75 0.75x")
         reasons.append(f"sentiment:MMI>={mmi_val:.0f}")
+    gm_stance = str((regime or {}).get("global_macro_stance") or "").strip().upper()
+    if gm_stance == "HEADWIND":
+        mult *= 0.85
+        basis_bits.append("macro HEADWIND 0.85x")
+        reasons.append("macro:HEADWIND")
     if dd_pct is not None:
         if dd_pct >= 10.0:
             mult *= 0.5

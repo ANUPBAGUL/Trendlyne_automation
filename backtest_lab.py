@@ -52,6 +52,9 @@ GROUP_VALUES: dict[str, str] = {
 }
 
 DEFAULT_RESULTS_JSON = config.DATA_DIR / "backtest_results.json"
+DEFAULT_BENCHMARK_CAGR_PCT = 13.5  # Approximate Nifty 500 TRI reference (not live-fetched)
+STCG_TAX_RATE = 0.20
+LTCG_TAX_RATE = 0.125
 
 
 def _safe_float(val: Any) -> float | None:
@@ -165,8 +168,31 @@ def _cagr_from_periods(periods: list[dict[str, Any]], ppy: float, rt_cost: float
     return round(cagr, 2), round(nav, 2)
 
 
-def analyze_backtest_csv(csv_path: Path, *, label: str | None = None) -> dict[str, Any]:
-    """Compute honest friction-adjusted forensic metrics from a downloaded backtest CSV."""
+def _compute_benchmark_post_tax_10y_cagr_pct(benchmark_cagr_pct: float) -> float:
+    """Annualized post-tax CAGR of holding a benchmark 10Y with deferred 12.5% LTCG."""
+    bm = benchmark_cagr_pct / 100.0
+    if bm <= -1.0:
+        return -100.0
+    bm_growth_10y = (1.0 + bm) ** 10 - 1.0
+    net_multiple = 1.0 + bm_growth_10y * (1.0 - LTCG_TAX_RATE)
+    if net_multiple <= 0.0:
+        return -100.0
+    return round(((net_multiple ** 0.1) - 1.0) * 100.0, 2)
+
+
+def analyze_backtest_csv(
+    csv_path: Path,
+    *,
+    label: str | None = None,
+    benchmark_cagr_pct: float = DEFAULT_BENCHMARK_CAGR_PCT,
+) -> dict[str, Any]:
+    """Compute honest friction-adjusted forensic metrics from a downloaded backtest CSV.
+
+    ``benchmark_cagr_pct`` defaults to 13.5%, an approximate Nifty 500 TRI reference
+    (not live-fetched). Post-tax figures use simplified India equity delivery drag:
+    20% STCG (hold < 12M) or 12.5% LTCG (hold >= 12M) on ``net_cagr_1pct_rt``, versus
+    a 10Y deferred 12.5% LTCG exit on the benchmark reference.
+    """
     periods = parse_backtest_csv(csv_path)
     name = label or csv_path.stem
     if not periods:
@@ -201,6 +227,12 @@ def analyze_backtest_csv(csv_path: Path, *, label: str | None = None) -> dict[st
     net_1pct_cagr, _ = _cagr_from_periods(periods, ppy, rt_cost=0.01, turnovers=turnovers)
     net_2pct_cagr, _ = _cagr_from_periods(periods, ppy, rt_cost=0.02, turnovers=turnovers)
     max_dd = _max_drawdown_pct(nav_curve)
+
+    tax_rate = STCG_TAX_RATE if tax_bucket == "STCG" else LTCG_TAX_RATE
+    est_post_tax_cagr = round(net_1pct_cagr * (1.0 - tax_rate), 2)
+    benchmark_post_tax_10y = _compute_benchmark_post_tax_10y_cagr_pct(benchmark_cagr_pct)
+    est_excess_post_tax_vs_bm = round(est_post_tax_cagr - benchmark_post_tax_10y, 2)
+    calmar_ratio = round(net_1pct_cagr / max_dd, 2) if max_dd > 0 else None
 
     all_trades = [t for p in periods for t in p["trades"]]
     chgs = [float(t["chg_pct"]) for t in all_trades]
@@ -246,7 +278,12 @@ def analyze_backtest_csv(csv_path: Path, *, label: str | None = None) -> dict[st
         cautions.append("MICROCAP_LIQUIDITY")
     if max_dd >= 60.0:
         cautions.append("HIGH_DRAWDOWN")
-    verdict = "ROBUST_WITH_CAUTION" if not cautions else "+".join(cautions[:2])
+    if est_excess_post_tax_vs_bm < 0:
+        cautions.append("LAGGED_BENCHMARK")
+    verdict_parts = list(cautions[:2])
+    if "LAGGED_BENCHMARK" in cautions and "LAGGED_BENCHMARK" not in verdict_parts:
+        verdict_parts.append("LAGGED_BENCHMARK")
+    verdict = "ROBUST_WITH_CAUTION" if not cautions else "+".join(verdict_parts)
     if not cautions and net_1pct_cagr >= 15.0:
         verdict = "ROBUST_CANDIDATE"
 
@@ -263,6 +300,11 @@ def analyze_backtest_csv(csv_path: Path, *, label: str | None = None) -> dict[st
         "gross_cagr_pct": gross_cagr,
         "net_cagr_1pct_rt": net_1pct_cagr,
         "net_cagr_2pct_rt": net_2pct_cagr,
+        "est_post_tax_cagr_pct": est_post_tax_cagr,
+        "benchmark_cagr_pct": benchmark_cagr_pct,
+        "benchmark_post_tax_10y_cagr_pct": benchmark_post_tax_10y,
+        "est_excess_post_tax_vs_bm_pct": est_excess_post_tax_vs_bm,
+        "calmar_ratio": calmar_ratio,
         "final_nav": final_nav,
         "max_drawdown_pct": max_dd,
         "win_rate_pct": win_rate,
@@ -296,17 +338,29 @@ def render_lab_markdown(results: list[dict[str, Any]], *, blockers: dict[str, st
     if not results:
         lines.append("_No backtest CSVs found._")
     else:
-        lines.append("| Run | Freq | Gross CAGR | Net 1% RT | MaxDD | Avg Stks | Median | Ex-Top5% | Win % | Ann TO | Tax | Verdict |")
-        lines.append("| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | --- |")
+        lines.append("| Run | Freq | Gross CAGR | Net 1% RT | Post-Tax | vs BM | MaxDD | Calmar | Avg Stks | Median | Ex-Top5% | Win % | Ann TO | Tax | Verdict |")
+        lines.append("| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | --- |")
         for r in sorted(results, key=lambda x: x.get("net_cagr_1pct_rt", -999.0), reverse=True):
             if r.get("periods", 0) == 0:
                 continue
+            post_tax = f"{r['est_post_tax_cagr_pct']:.2f}%" if r.get("est_post_tax_cagr_pct") is not None else "n/a"
+            vs_bm = f"{r['est_excess_post_tax_vs_bm_pct']:+.2f}%" if r.get("est_excess_post_tax_vs_bm_pct") is not None else "n/a"
+            calmar = f"{r['calmar_ratio']:.2f}" if r.get("calmar_ratio") is not None else "n/a"
             lines.append(
                 f"| **{r['label']}** | {r['freq']} | {r['gross_cagr_pct']:.2f}% | {r['net_cagr_1pct_rt']:.2f}% "
-                f"| {r['max_drawdown_pct']:.1f}% | {r['avg_stocks_per_period']:.1f} | {r['median_trade_pct']:+.2f}% "
+                f"| {post_tax} | {vs_bm} | {r['max_drawdown_pct']:.1f}% | {calmar} "
+                f"| {r['avg_stocks_per_period']:.1f} | {r['median_trade_pct']:+.2f}% "
                 f"| {r['ex_top5_mean_pct']:+.2f}% | {r['win_rate_pct']:.1f}% | {r['annualized_turnover_pct']:.0f}% "
                 f"| `{r['tax_bucket']}` | `{r['verdict']}` |"
             )
+        bm_rates = {r.get("benchmark_cagr_pct", DEFAULT_BENCHMARK_CAGR_PCT) for r in results if r.get("periods", 0) > 0}
+        bm_ref = f"{next(iter(bm_rates)):.1f}%" if len(bm_rates) == 1 else f"{DEFAULT_BENCHMARK_CAGR_PCT:.1f}%"
+        lines.append("")
+        lines.append(
+            f"_Note: `Post-Tax` applies simplified India equity delivery drag on `Net 1% RT` "
+            f"(20% STCG if hold < 12M, 12.5% LTCG if >= 12M); `vs BM` compares against an approximate "
+            f"{bm_ref} Nifty 500 TRI reference (not live-fetched) held 10Y with deferred 12.5% LTCG._"
+        )
         lines.append("")
         lines.append("## Regime & Liquidity Notes")
         for r in sorted(results, key=lambda x: x.get("net_cagr_1pct_rt", -999.0), reverse=True):

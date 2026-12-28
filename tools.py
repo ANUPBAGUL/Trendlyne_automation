@@ -578,14 +578,18 @@ def export_and_filter_screener(
 
 
 def _verify_equity_url(url: str, ticker: str, stock_name: str | None = None) -> bool:
-    """Confirm resolved URL is a real Trendlyne equity page matching ticker or company name."""
-    if not re.search(r"/equity/\d+/", url or "", re.I):
+    """Confirm resolved URL is a real Trendlyne equity page matching ticker or company name.
+
+    For alpha NSE tickers, strictly reject URLs carrying a DIFFERENT equity ticker segment
+    (prevents collisions like 'GLOBAL' matching '/equity/1033/PGIL/pearl-global-industries-ltd/').
+    """
+    m = re.search(r"/equity/\d+/([^/?#]+)/", url or "", re.I)
+    if not m:
         return False
-    url_upper = url.upper()
+    url_ticker = m.group(1).strip().upper()
     clean_ticker = ticker.strip().upper()
-    # Direct match for alpha NSE ticker in URL path (e.g., /equity/1490/VISAKAIND/...)
-    if clean_ticker and not clean_ticker.isdigit() and re.search(rf"/{re.escape(clean_ticker)}/", url_upper):
-        return True
+    if clean_ticker and not clean_ticker.isdigit():
+        return url_ticker == clean_ticker
     # For numeric BSE codes, verify URL slug matches significant word from company name if provided
     if stock_name:
         tokens = [t for t in re.findall(r"[A-Za-z]{3,}", stock_name.lower()) if t not in ("ltd", "limited", "india", "industries")]

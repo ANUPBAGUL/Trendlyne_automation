@@ -21,6 +21,108 @@ _VOL_WORDS_RE = re.compile(
     re.I,
 )
 _HIGH_52W_RE = re.compile(r"\b52\s*[- ]?\s*(?:w|wk|week)\s*high\b", re.I)
+_ABOVE_50DMA_RE = re.compile(r"\babove\s+50\s*[- ]?\s*dma\b", re.I)
+
+
+def _volatility_floor_stop(ltp: float, atr_pct: float | None) -> float | None:
+    """Minimum distance stop floor: max(1.5 * ATR14%, 3.0%) strictly inside (0, ltp)."""
+    if ltp <= 0:
+        return None
+    min_stop_pct = max((atr_pct * 1.5) if (atr_pct is not None and atr_pct > 0) else 3.0, 3.0)
+    floor_stop = round(ltp * (1.0 - min_stop_pct / 100.0), 2)
+    return floor_stop if 0 < floor_stop < ltp else None
+
+
+def _is_trigger_already_satisfied(
+    rule: Any,
+    ltp: float | None,
+    ut: dict[str, Any],
+) -> bool:
+    """Return True when a structured trigger condition is already met at current LTP/indicators."""
+    if not isinstance(rule, dict) or not rule.get("kind"):
+        return False
+    kind = str(rule.get("kind")).strip().lower()
+    val = _to_float(rule.get("value"))
+    min_vol = _to_float(rule.get("min_vol_ratio"))
+    vol_ratio = _to_float(ut.get("vol_ratio_20d"))
+    vol_partial = bool(ut.get("volume_partial"))
+
+    vol_ok = True
+    if min_vol is not None:
+        vol_ok = (not vol_partial) and (vol_ratio is not None) and (vol_ratio >= min_vol)
+
+    if kind == "price_above":
+        if ltp is None or val is None:
+            return False
+        return ltp >= val and vol_ok
+    if kind == "dma_reclaim":
+        dma_raw = rule.get("dma")
+        try:
+            dma_n = int(dma_raw) if dma_raw is not None else 50
+        except (TypeError, ValueError):
+            return False
+        if dma_n not in (20, 50, 200):
+            return False
+        pct_vs_dma = _to_float(ut.get(f"pct_vs_dma{dma_n}"))
+        if pct_vs_dma is None:
+            return False
+        return pct_vs_dma >= 0.0 and vol_ok
+    if kind == "rsi_above":
+        rsi = _to_float(ut.get("rsi_14"))
+        if rsi is None or val is None:
+            return False
+        return rsi >= val and vol_ok
+    return False
+
+
+def _derive_target(
+    bundle: dict[str, Any],
+    snap: dict[str, Any],
+    ut: dict[str, Any],
+    ltp: float,
+) -> tuple[float | None, str]:
+    """Derive objective upside target strictly from observed data (> 3% above LTP)."""
+    min_target = ltp * 1.03
+    cons = bundle.get("consensus") if isinstance(bundle.get("consensus"), dict) else {}
+    cons_metrics = cons.get("metrics") if isinstance(cons.get("metrics"), dict) else {}
+    candidates = (
+        ("consensus_target", cons.get("target_price")),
+        ("consensus_target", cons_metrics.get("target_price")),
+        ("consensus_target", snap.get("consensus_target")),
+        ("high_52w", ut.get("high_52w")),
+        ("swing_high_20d", ut.get("swing_high_20d")),
+    )
+    for source, raw in candidates:
+        px = _to_float(raw)
+        if px is not None and px > min_target:
+            return round(px, 2), source
+    return None, ""
+
+
+def _compute_rr(
+    ltp: float,
+    invalidation_price: float | None,
+    target_price: float | None,
+) -> tuple[float | None, float | None, float | None]:
+    """Compute risk_pct, reward_pct, and rr_ratio rounded to 2 decimals (None when missing)."""
+    if ltp <= 0:
+        return None, None, None
+    risk_pct = (
+        round(((ltp - invalidation_price) / ltp) * 100.0, 2)
+        if (invalidation_price is not None and 0 < invalidation_price < ltp)
+        else None
+    )
+    reward_pct = (
+        round(((target_price - ltp) / ltp) * 100.0, 2)
+        if (target_price is not None and target_price > ltp)
+        else None
+    )
+    rr_ratio = (
+        round(reward_pct / risk_pct, 2)
+        if (risk_pct is not None and risk_pct > 0 and reward_pct is not None and reward_pct > 0)
+        else None
+    )
+    return risk_pct, reward_pct, rr_ratio
 
 
 def _clamp01(x: float) -> float:
@@ -60,6 +162,7 @@ def compute_quant_score(
     fin = bundle.get("financials") or {}
     ut = snap.get("upstox_tech") or {}
     flags = bundle.get("red_flags") or []
+    flag_codes = {str(f.get("code") or "") for f in flags}
     cls = bundle.get("classification") or {}
 
     dur = _pick_metric(m, "Durability Score")
@@ -149,7 +252,16 @@ def compute_quant_score(
         else:
             t_parts.append(0.2)
     if not vol_partial and vol_ratio is not None:
-        t_parts.append(_lin(vol_ratio, 0.4, 1.8))
+        if (
+            vol_ratio < 0.7
+            and pct50 is not None and pct50 >= -3.0
+            and pct200 is not None and pct200 >= 0.0
+            and "FALLING_KNIFE" not in flag_codes
+        ):
+            # Healthy VCP/contraction dry-up above long-term support is constructive, not weak
+            t_parts.append(0.55)
+        else:
+            t_parts.append(_lin(vol_ratio, 0.4, 1.8))
     if t_parts:
         factors["trend"] = sum(t_parts) / len(t_parts)
 
@@ -165,6 +277,7 @@ def compute_quant_score(
             "quant_action": "VERIFY_GAP",
             "quant_components": {},
             "track": str(cls.get("track") or "long_term"),
+            "broken_trend_cap": False,
         }
 
     base_0_10 = (sum(factors[k] * weights[k] for k in factors) / total_w) * 10.0
@@ -179,8 +292,54 @@ def compute_quant_score(
     stance = str(reg_d.get("stance") or "NEUTRAL").upper()
     regime_adj = -0.5 if (stance == "RISK_OFF" or tape_1d == "RISK_OFF") else (0.25 if stance == "RISK_ON" else 0.0)
 
-    final_score = max(1, min(10, round(base_0_10 - flag_penalty + regime_adj)))
-    flag_codes = {str(f.get("code") or "") for f in flags}
+    # Gentle optional platform-signal adjustments (zero impact when absent)
+    opt_components: dict[str, float] = {}
+    cons_raw = bundle.get("consensus") if isinstance(bundle.get("consensus"), dict) else {}
+    cons_m = cons_raw.get("metrics") if isinstance(cons_raw.get("metrics"), dict) else {}
+    snap_cons = snap.get("consensus_metrics") if isinstance(snap.get("consensus_metrics"), dict) else {}
+    upside_pct = _to_float(cons_raw.get("upside_pct"))
+    if upside_pct is None:
+        upside_pct = _to_float(cons_m.get("upside_pct"))
+    if upside_pct is None:
+        upside_pct = _to_float(snap_cons.get("upside_pct"))
+    if upside_pct is not None:
+        if upside_pct < -5.0:
+            opt_components["consensus_adj"] = -0.5
+        elif upside_pct >= 20.0:
+            opt_components["consensus_adj"] = 0.25
+
+    deliv = bundle.get("delivery") if isinstance(bundle.get("delivery"), dict) else (snap.get("delivery") if isinstance(snap.get("delivery"), dict) else {})
+    if deliv:
+        deliv_chg = _to_float(deliv.get("delivery_chg_pp"))
+        if deliv_chg is None:
+            latest_d = _to_float(deliv.get("latest_delivery_pct"))
+            ref_d = _to_float(deliv.get("week_avg_delivery_pct") if deliv.get("week_avg_delivery_pct") is not None else deliv.get("avg_5d_delivery_pct"))
+            if latest_d is not None and ref_d is not None:
+                deliv_chg = latest_d - ref_d
+        pos_day_or_trend = bool(deliv.get("up_day")) or (pct50 is not None and pct50 > 0.0)
+        if pos_day_or_trend and ((deliv_chg is not None and deliv_chg >= 5.0) or bool(deliv.get("rising"))):
+            opt_components["delivery_adj"] = 0.25
+
+    ins = bundle.get("insider_sast") if isinstance(bundle.get("insider_sast"), dict) else (snap.get("insider_sast") if isinstance(snap.get("insider_sast"), dict) else {})
+    ins_sig = str(ins.get("signal") or snap.get("insider_signal") or "").strip().upper()
+    has_prom_sell = ins_sig == "PROMOTER_DISPOSAL" or int(ins.get("promoter_disposals") or 0) > 0
+    if not has_prom_sell:
+        for it in ins.get("items") or []:
+            if not isinstance(it, dict):
+                continue
+            cat = str(it.get("category") or "").lower()
+            act = str(it.get("action") or "").lower()
+            if ("promoter" in cat or not cat) and any(w in act for w in ("dispos", "sell", "sale")):
+                has_prom_sell = True
+                break
+    if has_prom_sell:
+        opt_components["insider_adj"] = -0.5
+
+    opt_adj = sum(opt_components.values())
+    final_score = max(1, min(10, round(base_0_10 - flag_penalty + regime_adj + opt_adj)))
+    broken_trend_cap = bool(pct200 is not None and pct200 < 0.0 and rs1m is not None and rs1m < -5.0)
+    if broken_trend_cap:
+        final_score = min(final_score, 5)
     has_critical = crit_n > 0
     timing = str(cls.get("entry_timing") or "WAIT")
     track = "swing" if horizon == "swing_1w" else ("long_term" if horizon == "long_term" else str(cls.get("track") or "long_term"))
@@ -202,12 +361,15 @@ def compute_quant_score(
     components = {k: round(v * 10.0, 2) for k, v in factors.items()}
     components["flag_penalty"] = -round(flag_penalty, 2)
     components["regime_adj"] = round(regime_adj, 2)
+    for k, v in opt_components.items():
+        components[k] = round(v, 2)
     return {
         "quant_score": int(final_score),
         "quant_coverage_pct": coverage_pct,
         "quant_action": action,
         "quant_components": components,
         "track": track,
+        "broken_trend_cap": broken_trend_cap,
     }
 
 
@@ -224,12 +386,30 @@ def compute_trade_plan(
     flag_codes = {str(f.get("code") or "") for f in flags}
 
     ltp = _to_float(ut.get("ltp") if ut.get("ltp") is not None else snap.get("ltp"))
+    if ut.get("corp_action_suspect"):
+        return {
+            "entry_zone": "Suspended (possible unadjusted split/bonus)",
+            "invalidation_price": None,
+            "revisit_trigger": "Verify split/bonus adjusted price history",
+            "trigger_rule": {"kind": "manual_fundamental", "value": None, "dma": None, "min_vol_ratio": None, "note": "Verify corporate action adjustment"},
+            "target_price": None,
+            "target_source": "",
+            "risk_pct": None,
+            "reward_pct": None,
+            "rr_ratio": None,
+            "corp_action_suspect": True,
+        }
     if ltp is None or ltp <= 0:
         return {
             "entry_zone": "",
             "invalidation_price": None,
             "revisit_trigger": "",
             "trigger_rule": None,
+            "target_price": None,
+            "target_source": "",
+            "risk_pct": None,
+            "reward_pct": None,
+            "rr_ratio": None,
         }
 
     atr_pct = _to_float(ut.get("atr_14_pct"))
@@ -239,7 +419,7 @@ def compute_trade_plan(
     rsi = _to_float(ut.get("rsi_14"))
     timing = str(cls.get("entry_timing") or "WAIT")
 
-    # 1. Objective stop / invalidation strictly below LTP
+    # 1. Objective stop / invalidation strictly below LTP with minimum volatility stop floor
     stop_candidates: list[float] = []
     if swing_lo is not None and 0 < swing_lo < ltp:
         stop_candidates.append(swing_lo)
@@ -248,6 +428,11 @@ def compute_trade_plan(
         if 0 < atr_stop < ltp:
             stop_candidates.append(atr_stop)
     invalidation_price = round(max(stop_candidates), 2) if stop_candidates else None
+    floor_stop = _volatility_floor_stop(ltp, atr_pct)
+    if floor_stop is not None and (invalidation_price is None or invalidation_price > floor_stop):
+        invalidation_price = floor_stop
+    if invalidation_price is not None and not (0 < invalidation_price < ltp):
+        invalidation_price = None
 
     # 2. Entry zone + template trigger_rule (prose ALWAYS matches rule 1:1)
     if "FALLING_KNIFE" in flag_codes and rsi is not None and rsi < 30.0:
@@ -284,11 +469,36 @@ def compute_trade_plan(
             else {"kind": "vol_ratio_above", "value": 1.2, "dma": None, "min_vol_ratio": 1.2, "note": ""}
         )
 
+    # Guard against emitting a price_above / dma_reclaim trigger already satisfied at LTP
+    if trigger_rule.get("kind") in ("price_above", "dma_reclaim") and _is_trigger_already_satisfied(
+        trigger_rule, ltp, ut
+    ):
+        revisit_trigger = "RS vs NIFTY 1M turns positive" if track == "swing" else "Volume >= 1.2x 20d avg on up move"
+        trigger_rule = (
+            {"kind": "rs_1m_positive", "value": 0.0, "dma": None, "min_vol_ratio": None, "note": ""}
+            if track == "swing"
+            else {"kind": "vol_ratio_above", "value": 1.2, "dma": None, "min_vol_ratio": 1.2, "note": ""}
+        )
+
+    # 3. Objective target strictly from real observed data + R:R math
+    # Suppress historical swing/52W targets on FALLING_KNIFE or extreme >100% reward discontinuities
+    target_price, target_source = _derive_target(bundle, snap, ut, ltp)
+    if target_price is not None and ltp > 0:
+        raw_reward_pct = ((target_price - ltp) / ltp) * 100.0
+        if ("FALLING_KNIFE" in flag_codes and target_source in ("swing_high_20d", "high_52w")) or raw_reward_pct > 100.0:
+            target_price, target_source = None, ""
+    risk_pct, reward_pct, rr_ratio = _compute_rr(ltp, invalidation_price, target_price)
+
     return {
         "entry_zone": entry_zone,
         "invalidation_price": invalidation_price,
         "revisit_trigger": revisit_trigger,
         "trigger_rule": trigger_rule,
+        "target_price": target_price,
+        "target_source": target_source,
+        "risk_pct": risk_pct,
+        "reward_pct": reward_pct,
+        "rr_ratio": rr_ratio,
     }
 
 
@@ -340,26 +550,71 @@ def apply_quant_layer(
     item["quant_coverage_pct"] = q["quant_coverage_pct"]
     item["quant_action"] = q["quant_action"]
     item["quant_components"] = q["quant_components"]
+    item["broken_trend_cap"] = bool(q.get("broken_trend_cap"))
+    if plan.get("corp_action_suspect"):
+        item["corp_action_suspect"] = True
+        item["entry_zone"] = plan["entry_zone"]
+        item["invalidation_price"] = None
+        item["target_price"] = None
+        item["target_source"] = ""
+        item["risk_pct"] = None
+        item["reward_pct"] = None
+        item["rr_ratio"] = None
+        item["revisit_trigger"] = plan["revisit_trigger"]
+        item["trigger_rule"] = plan["trigger_rule"]
+        return item
 
     ut = (bundle.get("snapshot") or {}).get("upstox_tech") or {}
     ltp = _to_float(ut.get("ltp") if ut.get("ltp") is not None else (bundle.get("snapshot") or {}).get("ltp"))
+    atr_pct = _to_float(ut.get("atr_14_pct"))
+    floor_stop = _volatility_floor_stop(ltp, atr_pct) if (ltp is not None and ltp > 0) else None
 
-    # Deterministically repair missing/contradictory LLM stops, entry zones & trigger rules
+    # Deterministically repair missing/too-tight/contradictory LLM stops, entry zones & trigger rules
     inv_raw = _to_float(item.get("invalidation_price"))
     if plan["invalidation_price"] is not None and (
-        inv_raw is None or (ltp is not None and (inv_raw <= 0 or inv_raw >= ltp))
+        inv_raw is None
+        or (ltp is not None and (inv_raw <= 0 or inv_raw >= ltp))
+        or (floor_stop is not None and inv_raw > floor_stop)
     ):
         item["invalidation_price"] = plan["invalidation_price"]
 
     if plan["entry_zone"] and _needs_entry_zone_fix(str(item.get("entry_zone") or "").strip(), ltp):
         item["entry_zone"] = plan["entry_zone"]
 
-    if plan["trigger_rule"] is not None and _needs_trigger_fix(
-        str(item.get("revisit_trigger") or "").strip(),
-        item.get("trigger_rule"),
-        ut,
-    ):
+    existing_prose = str(item.get("revisit_trigger") or "").strip()
+    existing_rule = item.get("trigger_rule")
+    pct50 = _to_float(ut.get("pct_vs_dma50"))
+    already_satisfied = _is_trigger_already_satisfied(existing_rule, ltp, ut) or bool(
+        existing_prose and _ABOVE_50DMA_RE.search(existing_prose) and pct50 is not None and pct50 >= 0.0
+    )
+    plan_rule_ok = (
+        plan["trigger_rule"] is not None
+        and not _is_trigger_already_satisfied(plan["trigger_rule"], ltp, ut)
+    )
+    if already_satisfied and plan_rule_ok:
         item["trigger_rule"] = plan["trigger_rule"]
         item["revisit_trigger"] = plan["revisit_trigger"]
+        item["trigger_replaced_reason"] = "already_satisfied_at_ltp"
+    elif plan["trigger_rule"] is not None and _needs_trigger_fix(existing_prose, existing_rule, ut):
+        item["trigger_rule"] = plan["trigger_rule"]
+        item["revisit_trigger"] = plan["revisit_trigger"]
+
+    # Attach objective target & R:R fields cleanly when missing
+    if item.get("target_price") in (None, ""):
+        item["target_price"] = plan.get("target_price")
+    if item.get("target_source") in (None, ""):
+        item["target_source"] = plan.get("target_source")
+    if ltp is not None and ltp > 0:
+        eff_inv = _to_float(item.get("invalidation_price"))
+        eff_tgt = _to_float(item.get("target_price"))
+        risk_pct, reward_pct, rr_ratio = _compute_rr(ltp, eff_inv, eff_tgt)
+    else:
+        risk_pct, reward_pct, rr_ratio = plan.get("risk_pct"), plan.get("reward_pct"), plan.get("rr_ratio")
+    if item.get("risk_pct") is None:
+        item["risk_pct"] = risk_pct
+    if item.get("reward_pct") is None:
+        item["reward_pct"] = reward_pct
+    if item.get("rr_ratio") is None:
+        item["rr_ratio"] = rr_ratio
 
     return item

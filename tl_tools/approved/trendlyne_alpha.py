@@ -253,21 +253,41 @@ def match_broker_actions(
     stock_name: str | None,
     actions_payload: dict[str, Any] | None,
 ) -> list[dict[str, Any]]:
-    """Match cached market-wide broker upgrades/downgrades against a stock name/ticker."""
+    """Match cached market-wide broker upgrades/downgrades strictly by exact ticker or company name."""
     if not actions_payload or not isinstance(actions_payload, dict):
         return []
     items = list(actions_payload.get("upgrades") or []) + list(actions_payload.get("downgrades") or [])
     if not items:
         return []
     tk_u = str(ticker or "").strip().upper()
-    name_clean = re.sub(r"\b(ltd|limited|india|industries|corp|corporation|co|inc)\b", "", str(stock_name or ""), flags=re.I)
-    name_clean = re.sub(r"\s+", " ", name_clean).strip().lower()
+
+    def _norm_company(raw: Any) -> str:
+        s = re.sub(r"[().,]+", " ", str(raw or ""))
+        s = re.sub(r"\b(ltd|limited|india|industries|corp|corporation|co|inc)\b", "", s, flags=re.I)
+        return re.sub(r"\s+", " ", s).strip().lower()
+
+    name_clean = _norm_company(stock_name)
     hits: list[dict[str, Any]] = []
     for it in items:
-        st_l = str(it.get("stock") or "").strip().lower()
-        if not st_l:
+        raw_stock = str(it.get("stock") or "").strip()
+        if not raw_stock:
             continue
-        if (tk_u and len(tk_u) >= 3 and tk_u.lower() in st_l) or (name_clean and len(name_clean) >= 4 and (name_clean in st_l or st_l in name_clean)):
+        it_ticker = str(it.get("ticker") or "").strip().upper()
+        st_clean = _norm_company(raw_stock)
+        ticker_match = bool(
+            tk_u
+            and (
+                (it_ticker and it_ticker == tk_u)
+                or raw_stock.upper() == tk_u
+                or re.search(rf"\({re.escape(tk_u)}\)", raw_stock, re.I)
+            )
+        )
+        name_match = bool(
+            name_clean
+            and len(name_clean) >= 4
+            and (st_clean == name_clean or (len(st_clean) >= 6 and len(name_clean) >= 6 and st_clean.startswith(name_clean + " ")))
+        )
+        if ticker_match or name_match:
             hits.append(it)
     return hits[:4]
 
