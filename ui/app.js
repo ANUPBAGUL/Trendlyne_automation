@@ -2792,10 +2792,93 @@ async function renderGuideView() {
 // ---------------------------------------------------------------------------
 // BOOT
 // ---------------------------------------------------------------------------
+async function startFullAnalysis() {
+  const btn = document.getElementById("full-analysis-btn");
+  const st = document.getElementById("full-analysis-status");
+  if (!btn || btn.disabled) return;
+  btn.disabled = true;
+  btn.textContent = "Running Full Analysis...";
+  if (st) {
+    st.style.display = "block";
+    st.textContent = "Starting pipeline...";
+  }
+
+  let finishedThread = null;
+  let scanRan = false;
+  let summaryMsg = "";
+  let errs = [];
+  let es = null;
+
+  const resetBtn = () => {
+    btn.disabled = false;
+    btn.textContent = "Run Full Analysis";
+  };
+
+  try {
+    const res = await api("/api/pipeline/run-full", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    finishedThread = res.thread_id;
+    state.activeThreadId = res.thread_id;
+    if (state.activeSource) state.activeSource.close();
+    es = new EventSource(res.stream_url);
+    state.activeSource = es;
+
+    es.onmessage = async (evt) => {
+      const msg = JSON.parse(evt.data);
+      if (msg.event === "step" && st) {
+        st.textContent = msg.label || msg.step || "Working...";
+      } else if (msg.event === "node_update" && st) {
+        st.textContent = `3/5 ${msg.node}: ${msg.summary || "done"}`;
+      } else if (msg.event === "error") {
+        errs = msg.errors || [msg.error || "Unknown error"];
+        if (st) st.textContent = `Failed: ${msg.error || errs[0]}`;
+        toast(`Full analysis error: ${msg.error || errs[0]}`, "err");
+      } else if (msg.event === "paused" || msg.event === "done") {
+        scanRan = Boolean(msg.scan_ran);
+        errs = msg.errors || [];
+        const ac = msg.action_counts || {};
+        summaryMsg = `Done · ${ac.buy ?? 0} buy / ${ac.radar ?? 0} radar / ${(ac.skip ?? 0) + (ac.alert ?? 0)} skip`;
+        if (msg.bench_summary) summaryMsg += ` · Bench (${msg.bench_summary})`;
+        if (st) st.textContent = errs.length ? `${summaryMsg} (${errs.length} warn)` : summaryMsg;
+      } else if (msg.event === "stream_end") {
+        if (es) es.close();
+        state.activeSource = null;
+        resetBtn();
+        // Force fresh data across all pages
+        state.tickers = [];
+        state.screenersCfg = null;
+        await refreshHealth();
+        if (scanRan && finishedThread) {
+          state.activeThreadId = finishedThread;
+          switchView("story");
+          toast(errs.length ? `${summaryMsg} — Warnings: ${errs.join("; ")}` : summaryMsg, errs.length ? "warn" : "ok");
+        } else {
+          switchView(state.view);
+        }
+      }
+    };
+    es.onerror = () => {
+      if (es) es.close();
+      state.activeSource = null;
+      resetBtn();
+      if (st) st.textContent = "Stream interrupted — check server logs.";
+      toast("Full analysis stream interrupted", "err");
+    };
+  } catch (err) {
+    resetBtn();
+    if (st) st.textContent = `Error: ${err.message}`;
+    toast(`Could not start: ${err.message}`, "err");
+  }
+}
+
 function init() {
   document.querySelectorAll(".nav-btn").forEach((b) =>
     b.addEventListener("click", () => switchView(b.dataset.view))
   );
+  const fullBtn = document.getElementById("full-analysis-btn");
+  if (fullBtn) fullBtn.addEventListener("click", startFullAnalysis);
   document.getElementById("drawer-close").addEventListener("click", closeDrawer);
   document.getElementById("drawer-backdrop").addEventListener("click", closeDrawer);
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeDrawer(); });

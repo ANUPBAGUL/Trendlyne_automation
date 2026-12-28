@@ -92,6 +92,17 @@ class StartRunRequest(BaseModel):
     max_page_loads: int = Field(default=18, ge=4, le=25)
 
 
+class FullAnalysisRequest(BaseModel):
+    goal: str = Field(
+        default="Find durable, reasonably valued Indian equities suited to the current market regime and selected horizon",
+        min_length=3,
+        max_length=240,
+    )
+    horizon: Literal["auto", "swing_1w", "positional_1m", "long_term"] = "auto"
+    allow_retry: bool = False
+    max_page_loads: int = Field(default=18, ge=4, le=25)
+
+
 class DecisionRequest(BaseModel):
     decision: Literal["approve", "decline"]
     confirm: bool = False
@@ -1270,6 +1281,210 @@ def api_start_run(req: StartRunRequest):
             })
         except Exception as exc:
             ev_queue.put({"event": "error", "thread_id": thread_id, "error": f"{type(exc).__name__}: {exc}"})
+        finally:
+            if conn is not None:
+                conn.close()
+            _ACTIVE_STREAMS[thread_id]["status"] = "finished"
+            _ACTIVE_STREAMS[thread_id]["finished_at"] = time.time()
+            ev_queue.put(None)
+            _RUN_LOCK.release()
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return {"thread_id": thread_id, "stream_url": f"/api/runs/stream/{thread_id}"}
+
+
+@app.post("/api/pipeline/run-full")
+def api_run_full_analysis(req: FullAnalysisRequest):
+    """One-click safe full pipeline (preflight -> feeds+pulse -> export+scan -> report+journal -> bench sync).
+
+    Strictly dry-run & report-only: never mutates real Trendlyne watchlists without explicit HITL y/n approval.
+    """
+    if not _RUN_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Another scan or browser operation is already running.")
+
+    _prune_active_streams()
+    thread_id = f"scan_{datetime.now():%Y%m%d_%H%M%S}"
+    ev_queue: queue.Queue[dict[str, Any] | None] = queue.Queue()
+    _ACTIVE_STREAMS[thread_id] = {"queue": ev_queue, "status": "running", "started_at": time.time()}
+
+    def _emit(payload: dict[str, Any]) -> None:
+        ev_queue.put(_safe_json({"thread_id": thread_id, **payload}))
+
+    def _worker():
+        from tl_tools.approved import external_sentiment, global_macro, market_pulse, upcoming_events
+
+        conn = None
+        step_errors: list[str] = []
+        feed_statuses: dict[str, str] = {}
+        bench_summary = ""
+        paused_before_exec = False
+        scan_ran = False
+        action_counts = {"buy": 0, "radar": 0, "alert": 0, "skip": 0}
+        try:
+            _emit({"event": "started", "mode": "full_analysis", "goal": req.goal, "dry_run": True})
+
+            # 1/5 Pre-flight checks
+            _emit({"event": "step", "step": "preflight", "status": "running", "label": "1/5 Pre-flight checks..."})
+            cdp = _check_cdp_status()
+            if not cdp.get("online"):
+                msg = "Chrome CDP (port 9222) is offline. Open debug Chrome and sign into Trendlyne first."
+                step_errors.append(f"preflight: {msg}")
+                _emit({"event": "step", "step": "preflight", "status": "error", "label": "1/5 CDP offline", "detail": msg})
+                _emit({"event": "error", "error": msg, "errors": step_errors})
+                return
+            pf_notes = [f"CDP ok ({cdp.get('browser') or 'online'})"]
+            if not os.getenv("GOOGLE_API_KEY", "").strip():
+                pf_notes.append("GOOGLE_API_KEY missing (regime fallback)")
+            if not os.getenv("GROQ_API_KEY", "").strip():
+                pf_notes.append("GROQ_API_KEY missing (fallback model)")
+            try:
+                tok = upstox_data.check_market_session_changed(scope="scan")
+                pf_notes.append(f"Upstox bar={tok.get('latest_bar_date') or tok.get('reason') or '?'}")
+            except Exception as exc:
+                pf_notes.append(f"Upstox warn ({type(exc).__name__})")
+                step_errors.append(f"upstox_check: {exc}")
+            _emit({"event": "step", "step": "preflight", "status": "ok", "label": "1/5 Checks passed", "detail": " · ".join(pf_notes)})
+
+            # 2/5 Refresh public feeds + Trendlyne pulse
+            _emit({"event": "step", "step": "feeds", "status": "running", "label": "2/5 Refreshing macro, sentiment, NSE & pulse..."})
+            cache = TTLCache(CACHE_DB)
+            try:
+                gm = global_macro.fetch_global_macro(cache=cache, force_refresh=True)
+                feed_statuses["global_macro"] = str(gm.get("status") or "unavailable")
+            except Exception as exc:
+                feed_statuses["global_macro"] = "error"
+                step_errors.append(f"global_macro: {exc}")
+            try:
+                sent = external_sentiment.fetch_external_sentiment(cache=cache, force_refresh=True)
+                feed_statuses["tickertape_mmi"] = str((sent.get("tickertape_mmi") or {}).get("status") or "unavailable")
+                feed_statuses["cnn_fear_greed"] = str((sent.get("cnn_fear_greed") or {}).get("status") or "unavailable")
+            except Exception as exc:
+                feed_statuses["external_sentiment"] = "error"
+                step_errors.append(f"external_sentiment: {exc}")
+            try:
+                ue = upcoming_events.fetch_upcoming_event_calendar(cache=cache, force_refresh=True)
+                feed_statuses["upcoming_events"] = str(ue.get("status") or "unavailable")
+            except Exception as exc:
+                feed_statuses["upcoming_events"] = "error"
+                step_errors.append(f"upcoming_events: {exc}")
+            try:
+                mp = market_pulse.get_market_pulse(cache=cache, force_refresh=True)
+                feed_statuses["market_pulse"] = str(mp.get("status") or "unavailable")
+            except Exception as exc:
+                feed_statuses["market_pulse"] = "error"
+                step_errors.append(f"market_pulse: {exc}")
+            bad_feeds = [k for k, v in feed_statuses.items() if v != "ok"]
+            _emit({
+                "event": "step",
+                "step": "feeds",
+                "status": "warn" if bad_feeds else "ok",
+                "label": f"2/5 Feeds updated ({len(feed_statuses) - len(bad_feeds)}/{len(feed_statuses)} ok)",
+                "detail": ", ".join(f"{k}={v}" for k, v in feed_statuses.items()),
+            })
+
+            # 3/5 Export screener CSV + full LangGraph dry-run scan
+            _emit({"event": "step", "step": "scan", "status": "running", "label": "3/5 Exporting screener & running agents..."})
+            conn, saver = _open_checkpoints()
+            app_g = graph.build_graph(checkpointer=saver)
+            init_state: dict[str, Any] = {
+                "user_goal": req.goal,
+                "horizon": req.horizon,
+                "attempt": 1,
+                "selected_screener": "quality_growth",
+                "active_filters": dict(config.FILTERS),
+                "filtered_candidates": [],
+                "deep_snapshots": [],
+                "needs_retry": False,
+                "allow_retry": bool(req.allow_retry),
+                "evaluations": [],
+                "proposed_actions": [],
+                "execution_logs": [],
+                "auth_paused": False,
+                "dry_run": True,
+                "max_page_loads": req.max_page_loads,
+            }
+            cfg = {"configurable": {"thread_id": thread_id}}
+            for chunk in app_g.stream(init_state, config=cfg, stream_mode="updates"):
+                if isinstance(chunk, dict):
+                    for node_name, node_out in chunk.items():
+                        if str(node_name).startswith("__"):
+                            continue
+                        out_dict = node_out if isinstance(node_out, dict) else {"value": node_out}
+                        _emit({
+                            "event": "node_update",
+                            "node": node_name,
+                            "summary": _summarize_node_update(node_name, out_dict),
+                            "data": out_dict,
+                        })
+            scan_ran = True
+            final_state = app_g.get_state(cfg)
+            final_vals = final_state.values or {}
+            paused_before_exec = "executor" in tuple(final_state.next or ())
+            if final_vals.get("auth_paused"):
+                step_errors.append("Trendlyne auth/CAPTCHA pause — sign in inside debug Chrome")
+                _emit({"event": "step", "step": "scan", "status": "error", "label": "3/5 Auth paused", "detail": "Sign in inside Chrome debug window."})
+            else:
+                if paused_before_exec:
+                    txt = graph.format_markdown_report(final_vals)
+                    rep_msg = tools.send_summary_alert(txt, title="Trendlyne Research Digest (Pending Approval)", send_telegram=False)
+                    _emit({"event": "report_saved", "message": rep_msg})
+                if final_vals.get("evaluations"):
+                    for ev_d in (final_vals.get("evaluations") or []):
+                        act = str(ev_d.get("recommended_action") or "").upper()
+                        if act in ("PRIORITY_WATCHLIST", "ADD_TO_WATCHLIST"):
+                            action_counts["buy"] += 1
+                        elif act == "TRACK_WAIT_FOR_ENTRY":
+                            action_counts["radar"] += 1
+                        elif act == "ALERT_ONLY":
+                            action_counts["alert"] += 1
+                        else:
+                            action_counts["skip"] += 1
+                    try:
+                        graph.persist_journal_from_state(thread_id, final_vals, "pending_report_only")
+                    except Exception as exc:
+                        step_errors.append(f"journal_persist: {exc}")
+                nt = (final_vals.get("market_pulse") or {}).get("nifty_trend") or {}
+                if nt.get("as_of"):
+                    try:
+                        upstox_data.mark_market_session_seen("scan", str(nt["as_of"]), close=nt.get("ltp"))
+                    except Exception:
+                        pass
+                _emit({
+                    "event": "step",
+                    "step": "scan",
+                    "status": "ok",
+                    "label": f"3/5 Scan done ({action_counts['buy']}B / {action_counts['radar']}R / {action_counts['skip'] + action_counts['alert']}S)",
+                    "detail": f"screener={final_vals.get('selected_screener', '?')}",
+                })
+
+            # 4/5 Sync & check Tracking Bench (0 LLM tokens, read-only Upstox EOD)
+            _emit({"event": "step", "step": "bench", "status": "running", "label": "4/5 Syncing Tracking Bench..."})
+            try:
+                bt = bench_tracker.BenchTracker(JOURNAL_DB)
+                bt.sync_from_journal()
+                regime_s = bench_tracker._detect_current_regime()
+                b_res = bt.run_check(regime_stance=regime_s, send_telegram=False)
+                checked = b_res.get("checked", b_res.get("count", "?"))
+                bench_summary = f"checked={checked}, regime={regime_s}"
+                _emit({"event": "step", "step": "bench", "status": "ok", "label": f"4/5 Bench synced ({checked})", "detail": bench_summary})
+            except Exception as exc:
+                step_errors.append(f"bench_sync: {exc}")
+                _emit({"event": "step", "step": "bench", "status": "warn", "label": "4/5 Bench sync warning", "detail": str(exc)})
+
+            # 5/5 Complete
+            _emit({
+                "event": "paused" if paused_before_exec else "done",
+                "mode": "full_analysis",
+                "scan_ran": scan_ran,
+                "action_counts": action_counts,
+                "feed_statuses": feed_statuses,
+                "bench_summary": bench_summary,
+                "errors": step_errors,
+                "proposed_count": len(final_vals.get("proposed_actions") or []),
+            })
+        except Exception as exc:
+            step_errors.append(f"{type(exc).__name__}: {exc}")
+            _emit({"event": "error", "error": f"{type(exc).__name__}: {exc}", "errors": step_errors})
         finally:
             if conn is not None:
                 conn.close()

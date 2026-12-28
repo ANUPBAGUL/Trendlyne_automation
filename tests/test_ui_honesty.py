@@ -308,5 +308,25 @@ def test_api_refresh_market_uses_real_signatures(tmp_path: Path, monkeypatch):
     }
 
 
+def test_pipeline_run_full_handles_offline_cdp_and_releases_lock(monkeypatch):
+    import queue
+
+    monkeypatch.setattr(ui_server, "_check_cdp_status", lambda: {"online": False, "browser": ""})
+    resp = ui_server.api_run_full_analysis(ui_server.FullAnalysisRequest())
+    tid = resp["thread_id"]
+    q = ui_server._ACTIVE_STREAMS[tid]["queue"]
+    events = []
+    while True:
+        try:
+            item = q.get(timeout=5)
+        except queue.Empty:
+            break
+        if item is None:
+            break
+        events.append(item)
+    assert any(e.get("event") == "error" and "offline" in str(e.get("error", "")).lower() for e in events)
+    assert not ui_server._RUN_LOCK.locked()
+
+
 
 
