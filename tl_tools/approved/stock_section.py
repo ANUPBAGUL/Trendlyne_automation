@@ -8,6 +8,8 @@ Verified live on INFY (2026-12-23):
   - buy_sell_zone     : /tools/buy-sell-zone/<id>/<TICKER>/<slug>/                           (24h TTL)
   - research_reports  : /research-reports/stock/<id>/<TICKER>/<slug>/                        (24h TTL)
   - corporate_actions : /equity/corporate-actions/<TICKER>/<id>/<slug>/                      (7d TTL)
+  - delivery          : /equity/delivery-analysis/<id>/<TICKER>/<slug>/                      (24h TTL, live-verified 2026-12-28)
+  - consensus         : /equity/consensus-estimates/<id>/<TICKER>/<slug>/                    (24h TTL, live-verified 2026-12-28)
 
 Strictly read-only, single temp tab, polite pause, AuthRequiredError fail-fast.
 """
@@ -29,6 +31,8 @@ SectionName = Literal[
     "buy_sell_zone",
     "research_reports",
     "corporate_actions",
+    "delivery",
+    "consensus",
 ]
 
 TTL_BY_SECTION: dict[str, int] = {
@@ -39,6 +43,8 @@ TTL_BY_SECTION: dict[str, int] = {
     "buy_sell_zone": 24 * 3600,
     "research_reports": 24 * 3600,
     "corporate_actions": 7 * 24 * 3600,
+    "delivery": 24 * 3600,
+    "consensus": 24 * 3600,
 }
 
 _EQUITY_URL_RE = re.compile(r"/equity/(\d+)/([^/]+)/([^/?#]+)", re.I)
@@ -65,6 +71,10 @@ def derive_section_url(equity_url: str, section: SectionName) -> tuple[str, str]
         return ticker, f"{base}/research-reports/stock/{stock_id}/{ticker}/{slug}/"
     if section == "corporate_actions":
         return ticker, f"{base}/equity/corporate-actions/{ticker}/{stock_id}/{slug}/"
+    if section == "delivery":
+        return ticker, f"{base}/equity/delivery-analysis/{stock_id}/{ticker}/{slug}/"
+    if section == "consensus":
+        return ticker, f"{base}/equity/consensus-estimates/{stock_id}/{ticker}/{slug}/"
     raise ValueError(f"Unsupported section: {section!r}")
 
 
@@ -385,6 +395,117 @@ def parse_corporate_actions_text(body_text: str, *, max_chars: int = 1000) -> di
     return out
 
 
+def parse_delivery_analysis_rows(table_rows: list[list[str]], *, max_chars: int = 900) -> dict[str, Any]:
+    """Parse Trendlyne NSE+BSE delivery analysis rows (verified live on BHARTIARTL 2026-12-28).
+
+    Expected columns: [Date, TradedVol('000), DelivVol('000), Deliv%, PriceChg%, Insight, RollWkVol, RollWkDeliv%, Close]
+    """
+    parsed: list[dict[str, Any]] = []
+    for row in table_rows or []:
+        if len(row) < 5:
+            continue
+        dt = str(row[0] or "").strip()
+        if not dt or dt.lower() == "date":
+            continue
+        m_del = re.search(r"(\d+(?:\.\d+)?)\s*%?", str(row[3] or ""))
+        m_pchg = re.search(r"([+-]?\d+(?:\.\d+)?)\s*%?", str(row[4] or ""))
+        if not m_del:
+            continue
+        insight = str(row[5] or "").strip() if len(row) > 5 else ""
+        m_wk = re.search(r"(\d+(?:\.\d+)?)\s*%?", str(row[7] or "")) if len(row) > 7 else None
+        parsed.append({
+            "date": dt,
+            "delivery_pct": float(m_del.group(1)),
+            "price_chg_pct": float(m_pchg.group(1)) if m_pchg else None,
+            "insight": "" if insight == "-" else insight[:60],
+            "week_avg_delivery_pct": float(m_wk.group(1)) if m_wk else None,
+        })
+        if len(parsed) >= 5:
+            break
+
+    if not parsed:
+        return {"section": "delivery", "status": "empty", "rows": [], "summary": "No delivery data found"}
+
+    latest = parsed[0]
+    avg_5d = round(sum(r["delivery_pct"] for r in parsed) / len(parsed), 1)
+    bits = [f"{latest['date']} Deliv {latest['delivery_pct']:.1f}%"]
+    if latest.get("week_avg_delivery_pct") is not None:
+        bits.append(f"WkAvg {latest['week_avg_delivery_pct']:.1f}%")
+    bits.append(f"5dAvg {avg_5d:.1f}%")
+    if latest.get("insight"):
+        bits.append(latest["insight"])
+    out: dict[str, Any] = {
+        "section": "delivery",
+        "status": "ok",
+        "latest_delivery_pct": latest["delivery_pct"],
+        "week_avg_delivery_pct": latest.get("week_avg_delivery_pct"),
+        "avg_5d_delivery_pct": avg_5d,
+        "latest_insight": latest.get("insight", ""),
+        "rows": parsed[:3],
+        "summary": " | ".join(bits)[:240],
+    }
+    out["char_count"] = len(json.dumps(out, ensure_ascii=False))
+    return out
+
+
+def parse_consensus_estimates_text(body_text: str, *, max_chars: int = 900) -> dict[str, Any]:
+    """Parse Trendlyne Forecaster consensus target, rating & growth estimates (verified live on BHARTIARTL 2026-12-28)."""
+    txt = re.sub(r"\s+", " ", body_text or "").strip()
+    if re.search(r"subscribe to view|upgrade to pro|unlock this feature", txt, re.I):
+        return {"section": "consensus", "status": "unavailable", "summary": "Consensus page paywalled"}
+
+    metrics: dict[str, Any] = {}
+    m_tgt = re.search(r"share price target of\s+Rs\.?\s*([\d,]+(?:\.\d+)?)", txt, re.I)
+    if m_tgt:
+        metrics["target_price"] = float(m_tgt.group(1).replace(",", ""))
+    m_up = re.search(r"(upside|downside)\s+of\s+([+-]?\d+(?:\.\d+)?)\s*%", txt, re.I)
+    if m_up:
+        val = float(m_up.group(2))
+        metrics["upside_pct"] = val if m_up.group(1).lower() == "upside" else -abs(val)
+    m_rng = re.search(r"LOW ESTIMATE\s+([\d,]+(?:\.\d+)?)\s+HIGH ESTIMATE\s+([\d,]+(?:\.\d+)?)", txt, re.I)
+    if m_rng:
+        metrics["target_low"] = float(m_rng.group(1).replace(",", ""))
+        metrics["target_high"] = float(m_rng.group(2).replace(",", ""))
+    m_rev = re.search(r"revenue growth forecast of\s+([+-]?\d+(?:\.\d+)?)\s*%", txt, re.I)
+    if m_rev:
+        metrics["rev_growth_est_pct"] = float(m_rev.group(1))
+    m_pat = re.search(r"profit growth estimate of\s+([+-]?\d+(?:\.\d+)?)\s*%", txt, re.I)
+    if m_pat:
+        metrics["pat_growth_est_pct"] = float(m_pat.group(1))
+    m_cons = re.search(r"consensus recommendation from\s+(\d+)\s+analysts.*?is\s+(STRONG BUY|BUY|HOLD|SELL|STRONG SELL)", txt, re.I)
+    if m_cons:
+        metrics["analyst_count"] = int(m_cons.group(1))
+        metrics["rating"] = m_cons.group(2).upper()
+    m_miss = re.search(r"EPS was lower than average estimate\s+(\d+)\s+times\s+in\s+past\s+(\d+)\s+years", txt, re.I)
+    if m_miss:
+        metrics["eps_misses"] = f"{m_miss.group(1)}/{m_miss.group(2)}y"
+
+    if not metrics:
+        return {"section": "consensus", "status": "empty", "metrics": {}, "summary": "No consensus estimates found"}
+
+    bits: list[str] = []
+    if "rating" in metrics:
+        bits.append(f"{metrics['rating']} ({metrics.get('analyst_count', '?')} analysts)")
+    if "target_price" in metrics:
+        up_s = f" ({metrics['upside_pct']:+.1f}%)" if "upside_pct" in metrics else ""
+        bits.append(f"Tgt ₹{metrics['target_price']:.0f}{up_s}")
+    if "rev_growth_est_pct" in metrics:
+        bits.append(f"RevEst {metrics['rev_growth_est_pct']:+.1f}%")
+    if "pat_growth_est_pct" in metrics:
+        bits.append(f"PATEst {metrics['pat_growth_est_pct']:+.1f}%")
+    if "eps_misses" in metrics:
+        bits.append(f"EPS miss {metrics['eps_misses']}")
+
+    out: dict[str, Any] = {
+        "section": "consensus",
+        "status": "ok",
+        "metrics": metrics,
+        "summary": " | ".join(bits)[:240],
+    }
+    out["char_count"] = len(json.dumps(out, ensure_ascii=False))
+    return out
+
+
 def fetch_stock_section(
     equity_url: str,
     section: SectionName,
@@ -433,6 +554,15 @@ def fetch_stock_section(
             data = parse_research_reports_data(page.inner_text("body") or "", rows or [])
         elif section == "corporate_actions":
             data = parse_corporate_actions_text(page.inner_text("body") or "")
+        elif section == "delivery":
+            rows = page.evaluate("""() => {
+                return [...document.querySelectorAll('table tbody tr')]
+                    .slice(0, 15)
+                    .map(tr => [...tr.querySelectorAll('td')].map(td => (td.innerText || '').trim().replace(/\\s+/g, ' ')));
+            }""")
+            data = parse_delivery_analysis_rows(rows or [])
+        elif section == "consensus":
+            data = parse_consensus_estimates_text(page.inner_text("body") or "")
         else:
             data = parse_buy_sell_zone_text(page.inner_text("body") or "")
 

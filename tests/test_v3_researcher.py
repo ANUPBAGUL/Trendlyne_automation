@@ -361,12 +361,12 @@ def test_choose_pass2_screener_adapts_to_goal_regime_and_primary(monkeypatch):
 
 
 def test_choose_stock_sections_picks_signal_driven_pair():
-    assert graph.choose_stock_sections("smart_money", {"swing_signal": "CONSOLIDATION"}) == ("monthly_mf", "shareholding")
-    assert graph.choose_stock_sections("momentum_breakout", {"vol_ratio_20d": 2.1}) == ("deals", "research_reports")
-    assert graph.choose_stock_sections("momentum_breakout", {"vol_ratio_20d": 0.9}) == ("buy_sell_zone", "research_reports")
-    assert graph.choose_stock_sections("backup_value", {"swing_signal": "WAIT"}) == ("buy_sell_zone", "research_reports")
-    assert graph.choose_stock_sections("quality_growth", {"swing_signal": "FALLING_KNIFE"}) == ("shareholding", "deals")
-    assert graph.choose_stock_sections("quality_growth", {"swing_signal": "CONSOLIDATION"}) == ("buy_sell_zone", "shareholding")
+    assert graph.choose_stock_sections("smart_money", {"swing_signal": "CONSOLIDATION"}) == ("monthly_mf", "delivery")
+    assert graph.choose_stock_sections("momentum_breakout", {"vol_ratio_20d": 2.1}) == ("delivery", "consensus")
+    assert graph.choose_stock_sections("momentum_breakout", {"vol_ratio_20d": 0.9}) == ("delivery", "buy_sell_zone")
+    assert graph.choose_stock_sections("backup_value", {"swing_signal": "WAIT"}) == ("consensus", "delivery")
+    assert graph.choose_stock_sections("quality_growth", {"swing_signal": "FALLING_KNIFE"}) == ("delivery", "deals")
+    assert graph.choose_stock_sections("quality_growth", {"swing_signal": "CONSOLIDATION"}) == ("consensus", "delivery")
 
 
 def test_extract_screener_rotation_hint_rotates_daily(tmp_path: Path):

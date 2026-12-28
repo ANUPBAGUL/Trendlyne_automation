@@ -589,20 +589,20 @@ def choose_pass2_screener(
 
 
 def choose_stock_sections(screener_key: str, snap: dict[str, Any]) -> tuple[str, str]:
-    """Pick the 2 highest-signal Trendlyne section tabs for a finalist (0 extra page loads)."""
+    """Pick the 2 highest-signal Trendlyne section tabs for a finalist (same 2-page budget)."""
     swing_sig = str(snap.get("swing_signal") or "").upper()
     vol_ratio = snap.get("vol_ratio_20d")
     high_vol = isinstance(vol_ratio, (int, float)) and float(vol_ratio) >= 1.5
 
     if swing_sig == "FALLING_KNIFE":
-        return ("shareholding", "deals")
+        return ("delivery", "deals")
     if screener_key == "smart_money":
-        return ("monthly_mf", "shareholding")
-    if screener_key == "momentum_breakout":
-        return ("deals", "research_reports") if high_vol else ("buy_sell_zone", "research_reports")
-    if screener_key == "backup_value":
-        return ("buy_sell_zone", "research_reports")
-    return ("buy_sell_zone", "shareholding")
+        return ("monthly_mf", "delivery")
+    if screener_key in ("momentum_breakout", "rel_momentum_leaders"):
+        return ("delivery", "consensus") if high_vol else ("delivery", "buy_sell_zone")
+    if screener_key in ("backup_value", "self_pe_reset_compounders", "quality_growth"):
+        return ("consensus", "delivery")
+    return ("buy_sell_zone", "delivery")
 
 
 def _extract_screener_rotation_hint(available: list[str], cache_store: TTLCache | None = None) -> tuple[str, str]:
@@ -1421,6 +1421,66 @@ def build_graph(
 
             # Zero-token deterministic ranking + scan_diff against cached previous shortlist
             ranked = rank_candidates(rows, preset=preset)
+            for _r in ranked:
+                _r["source_screeners"] = [key]
+
+            # 2-Screener Opportunity Union (live mode, auto/no lock, budget permitting):
+            # Merge 1 complementary screener (+1 Trendlyne page) so scans cover 35-50 unique stocks.
+            # Cross-screener overlaps rank highest as natural multi-lens conviction.
+            max_pg_u = int(state.get("max_page_loads") or config.LIMITS.get("max_page_loads", 18))
+            if (
+                screener_fn is None
+                and int(state.get("attempt", 1)) == 1
+                and not state.get("screener_override")
+                and pages_used + 7 <= max_pg_u
+            ):
+                sec_key = choose_pass2_screener(
+                    key,
+                    user_goal=str(state.get("user_goal") or ""),
+                    regime_stance=str((state.get("market_regime") or {}).get("stance", "NEUTRAL")),
+                )
+                sec_url = config.SCREENERS.get(sec_key, "") if sec_key else ""
+                if sec_key and sec_key != key and sec_url and "REPLACE_WITH_" not in sec_url:
+                    sec_flt = (getattr(config, "SCREENER_FILTERS", {}) or {}).get(sec_key) or dict(config.FILTERS)
+                    try:
+                        sec_rows, sec_meta = tools.export_and_filter_screener_with_meta(
+                            sec_url, sec_flt, screener_key=sec_key, max_rows=50
+                        )
+                        pages_used += 1
+                        sec_preset = str((getattr(config, "SCREENER_PROFILES", {}).get(sec_key) or {}).get("preset") or "quality")
+                        sec_ranked = rank_candidates(sec_rows, preset=sec_preset)
+                        by_t: dict[str, dict[str, Any]] = {
+                            str(x.get("ticker") or "").strip().upper(): x for x in ranked if str(x.get("ticker") or "").strip()
+                        }
+                        added_n = 0
+                        overlap_n = 0
+                        for sr in sec_ranked:
+                            tk_s = str(sr.get("ticker") or "").strip().upper()
+                            if not tk_s:
+                                continue
+                            if tk_s in by_t:
+                                srcs_l = by_t[tk_s].setdefault("source_screeners", [key])
+                                if sec_key not in srcs_l:
+                                    srcs_l.append(sec_key)
+                                overlap_n += 1
+                            else:
+                                sr["source_screeners"] = [sec_key]
+                                by_t[tk_s] = sr
+                                added_n += 1
+                        ranked = sorted(
+                            by_t.values(),
+                            key=lambda r: (len(r.get("source_screeners") or []), float(r.get("rank_score", 0.0))),
+                            reverse=True,
+                        )
+                        logs.append(
+                            f"[union] Merged '{sec_key}' (raw={sec_meta.get('raw_row_count', 0)}, "
+                            f"added={added_n}, overlap={overlap_n}, pool={len(ranked)})"
+                        )
+                    except tools.AuthRequiredError:
+                        raise
+                    except Exception as exc:
+                        logs.append(f"[union] Skipped secondary '{sec_key}' ({type(exc).__name__})")
+
             diff_summary: dict[str, Any] = {}
             if cache_store is not None or screener_fn is None:
                 try:
@@ -1734,6 +1794,11 @@ def build_graph(
                     )
                     if ann.get("status") == "ok" and ann.get("filings"):
                         snap["filings_summary"] = ann.get("summary", "")[:500]
+                        if ann.get("top_pdf_excerpt"):
+                            snap["top_pdf_excerpt"] = (
+                                f"[{ann.get('top_pdf_category', 'FILING')} {ann.get('top_pdf_date', '')}] "
+                                f"{ann['top_pdf_excerpt'][:600]}"
+                            )
                         if ann.get("concall_highlights"):
                             snap["concall_highlights"] = ann["concall_highlights"]
                         if ann.get("red_flag_filings"):
@@ -1814,6 +1879,12 @@ def build_graph(
                                 snap["financials_summary"] = summary_txt[:240]
                                 if sec_data.get("metrics"):
                                     snap["financials_yoy"] = dict(sec_data["metrics"])
+                            elif sec == "delivery":
+                                snap["delivery_summary"] = summary_txt[:240]
+                            elif sec == "consensus":
+                                snap["consensus_summary"] = summary_txt[:240]
+                                if sec_data.get("metrics"):
+                                    snap["consensus_metrics"] = dict(sec_data["metrics"])
                             snapshots[idx] = tools._cap_snapshot_dict(
                                 snap, max_chars=int(config.LIMITS["max_snapshot_chars"])
                             )

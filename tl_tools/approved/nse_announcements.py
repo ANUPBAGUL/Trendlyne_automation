@@ -9,10 +9,12 @@
 
 from __future__ import annotations
 
+import io
 import json
 import re
 from datetime import date, datetime, timedelta
 from typing import Any
+from urllib.parse import urlparse
 
 import requests
 
@@ -20,8 +22,14 @@ from tl_tools.core.cache import TTLCache
 
 TTL_ANNOUNCEMENTS_SEC = 6 * 3600
 BSE_ANN_URL = "https://api.bseindia.com/BseIndiaAPI/api/AnnSubCategoryGetData/w"
+BSE_PDF_LIVE_BASE = "https://www.bseindia.com/xml-data/corpfiling/AttachLive/"
 NSE_HOME_URL = "https://www.nseindia.com"
 NSE_ANN_URL = "https://www.nseindia.com/api/corporate-announcements"
+_ALLOWED_PDF_HOSTS = {"www.bseindia.com", "bseindia.com", "nsearchives.nseindia.com", "www.nseindia.com", "archives.nseindia.com"}
+_PDF_MAX_BYTES = 3 * 1024 * 1024  # 3 MB hard cap
+_PDF_MAX_PAGES = 3
+_PDF_MAX_EXCERPT_CHARS = 1200
+_MATERIAL_PDF_CATEGORIES = {"RISK", "EARNINGS", "CONCALL", "CATALYST"}
 
 _BSE_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
@@ -174,12 +182,16 @@ def parse_and_rank_filings(
             title = _clean_text(row.get("NEWSSUB") or row.get("HEADLINE") or row.get("MORE"))
             dt_raw = str(row.get("NEWS_DT") or row.get("DT_TM") or "")[:10]
             subcat = _clean_text(row.get("SUBCATNAME") or row.get("CATEGORYNAME") or "", max_len=40)
+            att = str(row.get("ATTACHMENTNAME") or "").strip()
+            pdf_url = f"{BSE_PDF_LIVE_BASE}{att}" if att.lower().endswith(".pdf") else ""
         else:
             desc = _clean_text(row.get("desc") or "", max_len=50)
             body = _clean_text(row.get("attchmntText") or "")
             title = body or desc
             dt_raw = str(row.get("an_dt") or row.get("dt") or "")[:11]
             subcat = desc
+            att = str(row.get("attchmntFile") or "").strip()
+            pdf_url = att if att.lower().startswith("https://") and att.lower().endswith(".pdf") else ""
 
         if not title:
             continue
@@ -196,6 +208,8 @@ def parse_and_rank_filings(
             stale_dropped += 1
             continue
         item = {"date": dt_raw, "category": cat, "headline": title}
+        if pdf_url:
+            item["pdf_url"] = pdf_url
         ranked.append((score, parsed_dt, item))
 
     # Sort newest real date first within each priority category
@@ -271,6 +285,67 @@ def _fetch_nse_raw(
         return None
 
 
+def extract_pdf_excerpt(
+    pdf_url: str,
+    *,
+    source: str = "BSE",
+    max_pages: int = _PDF_MAX_PAGES,
+    max_chars: int = _PDF_MAX_EXCERPT_CHARS,
+    timeout: int = 8,
+    http_get: Any = None,
+) -> str:
+    """Safely download and extract first few pages of 1 official BSE/NSE PDF filing.
+
+    Strict guards: HTTPS allowlisted exchange hosts only, 3 MB size cap, 8s timeout,
+    %PDF magic check, zero bypass. Returns '' cleanly on any block/error/scanned PDF.
+    """
+    if not pdf_url or not pdf_url.lower().startswith("https://"):
+        return ""
+    host = (urlparse(pdf_url).hostname or "").lower()
+    if host not in _ALLOWED_PDF_HOSTS:
+        return ""
+    headers = _BSE_HEADERS if "bseindia.com" in host else _NSE_HEADERS
+    getter = http_get or requests.get
+    try:
+        resp = getter(pdf_url, headers=headers, timeout=timeout, stream=True)
+        if int(getattr(resp, "status_code", 0) or 0) != 200:
+            return ""
+        chunks: list[bytes] = []
+        total = 0
+        if hasattr(resp, "iter_content"):
+            for ch in resp.iter_content(chunk_size=65536):
+                if not ch:
+                    continue
+                total += len(ch)
+                if total > _PDF_MAX_BYTES:
+                    return ""
+                chunks.append(ch)
+            raw = b"".join(chunks)
+        else:
+            raw = resp.content or b""
+            if len(raw) > _PDF_MAX_BYTES:
+                return ""
+        if not raw.startswith(b"%PDF"):
+            return ""
+
+        import pdfplumber
+
+        parts: list[str] = []
+        with pdfplumber.open(io.BytesIO(raw)) as pdf:
+            for page in pdf.pages[:max_pages]:
+                txt = re.sub(r"\s+", " ", page.extract_text() or "").strip()
+                if txt:
+                    parts.append(txt)
+                if sum(len(x) for x in parts) >= max_chars:
+                    break
+        excerpt = " ".join(parts).strip()
+        if len(excerpt) > max_chars:
+            excerpt = excerpt[: max_chars - 1].rstrip() + "…"
+        return excerpt
+    except Exception:
+        return ""
+
+
 def fetch_stock_announcements(
     ticker: str,
     *,
@@ -278,13 +353,14 @@ def fetch_stock_announcements(
     lookback_days: int = 45,
     max_items: int = 4,
     max_chars: int = 1200,
+    fetch_top_pdf: bool = True,
     cache: TTLCache | None = None,
     nse_session: requests.Session | None = None,
 ) -> dict[str, Any]:
     """Fetch, rank, and cache recent material NSE/BSE corporate filings for a finalist ticker.
 
-    Prefers BSE (lightweight date-bounded JSON) when `bse_code` is available; falls back to NSE.
-    Never bypasses blocks or challenges — returns status='unavailable' cleanly.
+    Downloads AT MOST 1 official PDF (top RISK/EARNINGS/CONCALL/CATALYST filing only) to add
+    a real body excerpt while keeping noise/token cost minimal. Never bypasses blocks.
     """
     clean_ticker = str(ticker or "").strip().upper()
     if not clean_ticker:
@@ -320,6 +396,16 @@ def fetch_stock_announcements(
             "summary": "Exchange announcements unavailable",
         }
         return result
+
+    if fetch_top_pdf and result.get("filings"):
+        for f_item in result["filings"]:
+            if f_item.get("category") in _MATERIAL_PDF_CATEGORIES and f_item.get("pdf_url"):
+                excerpt = extract_pdf_excerpt(f_item["pdf_url"], source=str(result.get("source") or "BSE"))
+                if excerpt:
+                    result["top_pdf_excerpt"] = excerpt
+                    result["top_pdf_category"] = f_item["category"]
+                    result["top_pdf_date"] = f_item["date"]
+                break
 
     result["ticker"] = clean_ticker
     result["cache_hit"] = False
