@@ -21,6 +21,7 @@ _SOURCE_TAG_RE = re.compile(r"\[([a-z][a-z0-9_]{2,24})\]", re.I)
 _BAD_UNIT_RE = re.compile(r"(?:₹|Rs\.?\s*)\d+(?:\.\d+)?\s*(?:T|trillion|B|billion)\b", re.I)
 _RESERVED_TAGS = {"unverified_number", "contradiction", "unverified", "warning", "invalid_unit_scale"}
 
+from tl_tools.core.atlas import check_semantic_contradictions
 from tl_tools.core.rules import compute_deterministic_position_plan
 
 _ACTIONABLE_LABELS = {"ADD_TO_WATCHLIST", "PRIORITY_WATCHLIST"}
@@ -227,10 +228,11 @@ def verify_evaluation(
             invalid_sources.append(tag)
     invalid_sources = list(dict.fromkeys(invalid_sources))
 
-    # 3. Per-line deterministic contradiction & unit-scale checks (catch ₹4.5T vs ₹4,500 Cr hallucinations)
+    # 3. Per-line deterministic contradiction, Trendlyne semantic & unit-scale checks
     contradictions: list[str] = []
     for line in claim_texts:
         contradictions.extend(_find_contradictions(line, evidence_bundle))
+        contradictions.extend(check_semantic_contradictions(line, evidence_bundle))
         m_unit = _BAD_UNIT_RE.search(line)
         if m_unit:
             contradictions.append(f"Suspicious non-Cr currency unit '{m_unit.group(0)}' (Indian filings use Rs Cr)")
