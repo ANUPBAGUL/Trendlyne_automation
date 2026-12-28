@@ -340,6 +340,9 @@ def compute_quant_score(
     broken_trend_cap = bool(pct200 is not None and pct200 < 0.0 and rs1m is not None and rs1m < -5.0)
     if broken_trend_cap:
         final_score = min(final_score, 5)
+    surveillance_cap = "ASM_GSM_SURVEILLANCE" in flag_codes
+    if surveillance_cap:
+        final_score = min(final_score, 4)
     has_critical = crit_n > 0
     timing = str(cls.get("entry_timing") or "WAIT")
     track = "swing" if horizon == "swing_1w" else ("long_term" if horizon == "long_term" else str(cls.get("track") or "long_term"))
@@ -347,6 +350,8 @@ def compute_quant_score(
     # Deterministic action gate (matches verifier.py hard caps)
     if has_critical or "MISSING_VERIFIED_SNAPSHOT" in flag_codes:
         action = "VERIFY_GAP" if final_score >= 5 else "SKIP"
+    elif surveillance_cap:
+        action = "ALERT_ONLY" if final_score >= 4 else "SKIP"
     elif "FALLING_KNIFE" in flag_codes or "ALREADY_PRICED_IN" in flag_codes or "SELL_THE_NEWS_RISK" in flag_codes:
         action = "TRACK_WAIT_FOR_ENTRY" if final_score >= 5 else "SKIP"
     elif final_score >= 7 and timing == "READY" and tape_1d != "RISK_OFF" and stance != "RISK_OFF":
@@ -370,6 +375,7 @@ def compute_quant_score(
         "quant_components": components,
         "track": track,
         "broken_trend_cap": broken_trend_cap,
+        "surveillance_cap": surveillance_cap,
     }
 
 
@@ -435,6 +441,7 @@ def compute_trade_plan(
         invalidation_price = None
 
     # 2. Entry zone + template trigger_rule (prose ALWAYS matches rule 1:1)
+    pullback_ref: float | None = None
     if "FALLING_KNIFE" in flag_codes and rsi is not None and rsi < 30.0:
         entry_zone = f"Wait for RSI > 35 reclaim (LTP {ltp:.1f}, vol >= 1.0x)"
         revisit_trigger = "RSI turns above 35 on >= 1.0x volume"
@@ -446,6 +453,7 @@ def compute_trade_plan(
         trigger_rule = {"kind": "price_above", "value": dma50, "dma": 50, "min_vol_ratio": 1.2, "note": ""}
     elif rsi is not None and rsi >= 70.0:
         target_pb = dma50 if (dma50 is not None and dma50 < ltp) else ltp * (1.0 - (atr_pct or 3.0) / 100.0)
+        pullback_ref = float(target_pb)
         entry_zone = f"Pullback near {target_pb:.1f} (RSI cooldown)"
         revisit_trigger = "RSI cools below 65"
         trigger_rule = {"kind": "rsi_below", "value": 65.0, "dma": None, "min_vol_ratio": None, "note": ""}
@@ -457,17 +465,25 @@ def compute_trade_plan(
         revisit_trigger = "Volume >= 1.2x 20d avg confirming strength"
         trigger_rule = {"kind": "vol_ratio_above", "value": 1.2, "dma": None, "min_vol_ratio": 1.2, "note": ""}
     else:
-        entry_zone = (
-            f"Pullback near {dma50:.1f}"
-            if dma50 is not None and dma50 < ltp
-            else f"{ltp * 0.985:.1f}-{ltp * 1.005:.1f}"
-        )
+        if dma50 is not None and dma50 < ltp:
+            pullback_ref = float(dma50)
+            entry_zone = f"Pullback near {dma50:.1f}"
+        else:
+            entry_zone = f"{ltp * 0.985:.1f}-{ltp * 1.005:.1f}"
         revisit_trigger = "RS vs NIFTY 1M turns positive" if track == "swing" else "Volume >= 1.2x 20d avg on up move"
         trigger_rule = (
             {"kind": "rs_1m_positive", "value": 0.0, "dma": None, "min_vol_ratio": None, "note": ""}
             if track == "swing"
             else {"kind": "vol_ratio_above", "value": 1.2, "dma": None, "min_vol_ratio": 1.2, "note": ""}
         )
+
+    # Anchor stop strictly below pullback entry so reports never emit Invalidation > Entry
+    if pullback_ref is not None and 0 < pullback_ref < ltp:
+        pb_floor_stop = _volatility_floor_stop(pullback_ref, atr_pct)
+        if pb_floor_stop is not None and (invalidation_price is None or invalidation_price >= pb_floor_stop):
+            invalidation_price = pb_floor_stop
+        if invalidation_price is not None and not (0 < invalidation_price < pullback_ref):
+            invalidation_price = None
 
     # Guard against emitting a price_above / dma_reclaim trigger already satisfied at LTP
     if trigger_rule.get("kind") in ("price_above", "dma_reclaim") and _is_trigger_already_satisfied(
@@ -487,7 +503,8 @@ def compute_trade_plan(
         raw_reward_pct = ((target_price - ltp) / ltp) * 100.0
         if ("FALLING_KNIFE" in flag_codes and target_source in ("swing_high_20d", "high_52w")) or raw_reward_pct > 100.0:
             target_price, target_source = None, ""
-    risk_pct, reward_pct, rr_ratio = _compute_rr(ltp, invalidation_price, target_price)
+    rr_ref = pullback_ref if (pullback_ref is not None and 0 < pullback_ref < ltp) else ltp
+    risk_pct, reward_pct, rr_ratio = _compute_rr(rr_ref, invalidation_price, target_price)
 
     return {
         "entry_zone": entry_zone,
@@ -499,6 +516,7 @@ def compute_trade_plan(
         "risk_pct": risk_pct,
         "reward_pct": reward_pct,
         "rr_ratio": rr_ratio,
+        "pullback_entry": round(pullback_ref, 2) if (pullback_ref is not None and 0 < pullback_ref < ltp) else None,
     }
 
 
@@ -551,6 +569,7 @@ def apply_quant_layer(
     item["quant_action"] = q["quant_action"]
     item["quant_components"] = q["quant_components"]
     item["broken_trend_cap"] = bool(q.get("broken_trend_cap"))
+    item["surveillance_cap"] = bool(q.get("surveillance_cap"))
     if plan.get("corp_action_suspect"):
         item["corp_action_suspect"] = True
         item["entry_zone"] = plan["entry_zone"]
@@ -570,16 +589,27 @@ def apply_quant_layer(
     floor_stop = _volatility_floor_stop(ltp, atr_pct) if (ltp is not None and ltp > 0) else None
 
     # Deterministically repair missing/too-tight/contradictory LLM stops, entry zones & trigger rules
+    pb_entry = _to_float(plan.get("pullback_entry"))
     inv_raw = _to_float(item.get("invalidation_price"))
     if plan["invalidation_price"] is not None and (
         inv_raw is None
         or (ltp is not None and (inv_raw <= 0 or inv_raw >= ltp))
+        or (pb_entry is not None and inv_raw >= pb_entry)
         or (floor_stop is not None and inv_raw > floor_stop)
     ):
         item["invalidation_price"] = plan["invalidation_price"]
 
     if plan["entry_zone"] and _needs_entry_zone_fix(str(item.get("entry_zone") or "").strip(), ltp):
         item["entry_zone"] = plan["entry_zone"]
+
+    # Check if the effective entry_zone is a "Pullback near X" so R:R and stop match it
+    eff_ez = str(item.get("entry_zone") or "")
+    m_pb = re.search(r"pullback\s+(?:near|around|at)\s+(?:₹|rs\.?\s*|inr\s*)?(\d[\d,]*(?:\.\d+)?)", eff_ez, re.IGNORECASE)
+    eff_pb_ref = float(m_pb.group(1).replace(",", "")) if m_pb else None
+    if eff_pb_ref is not None and plan["invalidation_price"] is not None:
+        eff_inv_chk = _to_float(item.get("invalidation_price"))
+        if eff_inv_chk is None or eff_inv_chk >= eff_pb_ref:
+            item["invalidation_price"] = plan["invalidation_price"]
 
     existing_prose = str(item.get("revisit_trigger") or "").strip()
     existing_rule = item.get("trigger_rule")
@@ -604,10 +634,11 @@ def apply_quant_layer(
         item["target_price"] = plan.get("target_price")
     if item.get("target_source") in (None, ""):
         item["target_source"] = plan.get("target_source")
-    if ltp is not None and ltp > 0:
+    rr_base = eff_pb_ref if (eff_pb_ref is not None and (ltp is None or 0 < eff_pb_ref < ltp)) else ltp
+    if rr_base is not None and rr_base > 0:
         eff_inv = _to_float(item.get("invalidation_price"))
         eff_tgt = _to_float(item.get("target_price"))
-        risk_pct, reward_pct, rr_ratio = _compute_rr(ltp, eff_inv, eff_tgt)
+        risk_pct, reward_pct, rr_ratio = _compute_rr(rr_base, eff_inv, eff_tgt)
     else:
         risk_pct, reward_pct, rr_ratio = plan.get("risk_pct"), plan.get("reward_pct"), plan.get("rr_ratio")
     if item.get("risk_pct") is None:

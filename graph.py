@@ -1247,6 +1247,70 @@ def _deterministic_fallback_evaluations(candidates: list[dict[str, Any]]) -> lis
     return evals
 
 
+MIN_PREFILTER_ADV_CR = 2.0
+
+
+def _parse_entry_midpoint(entry_zone: str) -> float | None:
+    """Parse an entry price or range midpoint, tolerating ₹/Rs./INR, commas, and Unicode dashes."""
+    txt = str(entry_zone or "").strip()
+    if not txt:
+        return None
+    norm = re.sub(r"[\u2010-\u2015\u2212]", "-", txt)
+    norm_clean = re.sub(r"(?:₹|rs\.?|inr)\s*", "", norm, flags=re.IGNORECASE).replace(",", "")
+    m_rng = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)\s*", norm_clean)
+    if m_rng:
+        return (float(m_rng.group(1)) + float(m_rng.group(2))) / 2.0
+    m_pb = re.search(r"pullback\s+(?:near|around|at)\s+(\d+(?:\.\d+)?)", norm_clean, flags=re.IGNORECASE)
+    if m_pb:
+        return float(m_pb.group(1))
+    return None
+
+
+def _is_row_under_surveillance(row: dict[str, Any], asm_data: dict[str, Any] | None) -> bool:
+    """Return True iff ASM/GSM data is loaded ('ok') and this row's NSE or BSE code matches."""
+    if not isinstance(asm_data, dict) or asm_gsm_guard.surveillance_status(asm_data) != "ok":
+        return False
+    tk = str(row.get("ticker", "")).strip().upper()
+    bse = str(row.get("BSE Code") or row.get("BSE code") or "").strip().upper()
+    return bool(
+        asm_gsm_guard.check_ticker_surveillance(tk, asm_data)
+        or (bse and asm_gsm_guard.check_ticker_surveillance(bse, asm_data))
+    )
+
+
+def _filter_investable_candidates(
+    all_pool: list[dict[str, Any]],
+    *,
+    asm_data: dict[str, Any] | None = None,
+    prefetched_tech: dict[str, dict[str, Any]] | None = None,
+    min_adv_cr: float = MIN_PREFILTER_ADV_CR,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int, int]:
+    """Split candidate pool into (investable, excluded, n_asm, n_illiquid) without network calls."""
+    tech_map = prefetched_tech or {}
+    investable: list[dict[str, Any]] = []
+    excluded: list[dict[str, Any]] = []
+    n_asm = 0
+    n_illiquid = 0
+    for row in all_pool:
+        tk = str(row.get("ticker", "")).strip().upper()
+        is_asm = _is_row_under_surveillance(row, asm_data)
+        adv_raw = (tech_map.get(tk) or {}).get("avg_tv_cr_20d")
+        try:
+            adv_val = float(adv_raw) if adv_raw is not None else None
+        except (TypeError, ValueError):
+            adv_val = None
+        is_illiquid = adv_val is not None and adv_val < min_adv_cr
+        if is_asm:
+            n_asm += 1
+            excluded.append(row)
+        elif is_illiquid:
+            n_illiquid += 1
+            excluded.append(row)
+        else:
+            investable.append(row)
+    return investable, excluded, n_asm, n_illiquid
+
+
 def format_markdown_report(state: ResearchState, execution_logs: list[str] | None = None) -> str:
     """Render an Honest Research Memo Markdown report from final graph state."""
     applied = state.get("applied_filters")
@@ -1366,10 +1430,8 @@ def format_markdown_report(state: ResearchState, execution_logs: list[str] | Non
                 rr_val = item.get("rr_ratio") if item.get("rr_ratio") is not None else item.get("risk_reward_ratio")
                 if rr_val is not None:
                     tp_bits.append(f"R:R: {rr_val}")
-                ez_txt = str(item.get("entry_zone") or "")
-                m_ez = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*[-–]\s*(\d+(?:\.\d+)?)\s*", ez_txt)
-                if m_ez and item.get("invalidation_price") is not None and item.get("target_price") is not None:
-                    mid = (float(m_ez.group(1)) + float(m_ez.group(2))) / 2.0
+                mid = _parse_entry_midpoint(str(item.get("entry_zone") or ""))
+                if mid is not None and item.get("invalidation_price") is not None and item.get("target_price") is not None:
                     inv_f = float(item["invalidation_price"])
                     tgt_f = float(item["target_price"])
                     if 0 < inv_f < mid < tgt_f:
@@ -2329,12 +2391,14 @@ def build_graph(
                 gaps.append(f"Freshness rotation degraded: {ferr}")
                 logs.append(f"[discovery] {ferr}")
 
+            asm_ctx_pre = state.get("asm_gsm_data")
             if upstox_data.get_upstox_token():
                 c_pre = cache_store if cache_store is not None else TTLCache()
                 nc, n_st = upstox_data.fetch_daily_candles(upstox_data.NIFTY50_KEY, days=365, cache=c_pre)
                 if n_st in ("ok", "cache_hit") and nc:
                     prefetched_nifty = nc
-                    for row in all_pool[:25]:
+                    clean_for_prefetch = [r for r in all_pool if not _is_row_under_surveillance(r, asm_ctx_pre)]
+                    for row in clean_for_prefetch[:25]:
                         tk = str(row.get("ticker", "")).strip().upper()
                         if not tk:
                             continue
@@ -2360,10 +2424,21 @@ def build_graph(
                             )
                             pool_tag_by_t[tk] = "ACTIVE_SETUP" if is_active else "REVERSAL_WATCH"
 
-            fresh_active = [r for r in all_pool if str(r.get("ticker", "")).upper() not in recently_seen and pool_tag_by_t.get(str(r.get("ticker", "")).upper()) == "ACTIVE_SETUP"]
-            fresh_rev = [r for r in all_pool if str(r.get("ticker", "")).upper() not in recently_seen and pool_tag_by_t.get(str(r.get("ticker", "")).upper()) != "ACTIVE_SETUP"]
-            seen_active = [r for r in all_pool if str(r.get("ticker", "")).upper() in recently_seen and pool_tag_by_t.get(str(r.get("ticker", "")).upper()) == "ACTIVE_SETUP"]
-            seen_rev = [r for r in all_pool if str(r.get("ticker", "")).upper() in recently_seen and pool_tag_by_t.get(str(r.get("ticker", "")).upper()) != "ACTIVE_SETUP"]
+            inv_pool, excl_pool, n_asm_drop, n_illiq_drop = _filter_investable_candidates(
+                all_pool,
+                asm_data=asm_ctx_pre,
+                prefetched_tech=prefetched_tech,
+            )
+            if n_asm_drop or n_illiq_drop:
+                logs.append(
+                    f"[discovery] Investability pre-filter excluded {n_asm_drop} ASM/GSM "
+                    f"+ {n_illiq_drop} illiquid (<Rs {MIN_PREFILTER_ADV_CR:.1f} Cr/d) ticker(s)"
+                )
+
+            fresh_active = [r for r in inv_pool if str(r.get("ticker", "")).upper() not in recently_seen and pool_tag_by_t.get(str(r.get("ticker", "")).upper()) == "ACTIVE_SETUP"]
+            fresh_rev = [r for r in inv_pool if str(r.get("ticker", "")).upper() not in recently_seen and pool_tag_by_t.get(str(r.get("ticker", "")).upper()) != "ACTIVE_SETUP"]
+            seen_active = [r for r in inv_pool if str(r.get("ticker", "")).upper() in recently_seen and pool_tag_by_t.get(str(r.get("ticker", "")).upper()) == "ACTIVE_SETUP"]
+            seen_rev = [r for r in inv_pool if str(r.get("ticker", "")).upper() in recently_seen and pool_tag_by_t.get(str(r.get("ticker", "")).upper()) != "ACTIVE_SETUP"]
 
             picked: list[dict[str, Any]] = []
             picked_t: set[str] = set()
@@ -2381,6 +2456,11 @@ def build_graph(
             _take(fresh_active, min(3, max_snaps))
             _take(fresh_rev, min(2, max_snaps - len(picked)))
             _take(fresh_active + fresh_rev + seen_active + seen_rev, max_snaps - len(picked))
+            if len(picked) < max_snaps and excl_pool:
+                before_bf = len(picked)
+                _take(excl_pool, max_snaps - len(picked))
+                if len(picked) > before_bf:
+                    logs.append(f"[discovery] Backfilled {len(picked) - before_bf} excluded ticker(s) because clean pool was smaller than {max_snaps}")
             cands = picked
             if prefetched_tech or recently_seen:
                 n_act = sum(1 for r in cands if pool_tag_by_t.get(str(r.get("ticker", "")).upper()) == "ACTIVE_SETUP")
