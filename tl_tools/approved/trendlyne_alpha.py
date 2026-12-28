@@ -14,8 +14,9 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from typing import Any
+from urllib.parse import quote
 
 import tools
 from tl_tools.core.cache import TTLCache
@@ -24,14 +25,31 @@ PARTICIPANTS_OI_URL = "https://trendlyne.com/futures-options/reports/participant
 INDUSTRY_RESULTS_URL = "https://trendlyne.com/dashboard/results/industry/"
 BROKER_UPGRADES_URL = "https://trendlyne.com/research-reports/recent-upgrades/"
 BROKER_DOWNGRADES_URL = "https://trendlyne.com/research-reports/recent-downgrades/"
+DISCOVER_BASE_URL = "https://trendlyne.com/discover/"
+GROUP_INSIDER_URL = "https://trendlyne.com/equity/group-insider-trading-sast/"
+EQUI_SECTOR_BREADTH_URL = "https://trendlyne.com/equity/sector-bullish-bearish-breadth/equi-weighted/"
 
 KEY_PARTICIPANTS_OI = "trendlyne_alpha:participants_oi"
 KEY_INDUSTRY_RESULTS = "trendlyne_alpha:industry_results"
 KEY_BROKER_ACTIONS = "trendlyne_alpha:broker_actions"
+KEY_DISCOVER_ALERTS = "trendlyne_alpha:discover_alerts"
+KEY_GROUP_INSIDER = "trendlyne_alpha:group_insider"
+KEY_EQUI_SECTOR_BREADTH = "trendlyne_alpha:equi_sector_breadth"
 
 TTL_PARTICIPANTS_OI_SEC = 6 * 3600
 TTL_INDUSTRY_RESULTS_SEC = 24 * 3600
 TTL_BROKER_ACTIONS_SEC = 6 * 3600
+TTL_DISCOVER_ALERTS_SEC = 4 * 3600
+TTL_GROUP_INSIDER_SEC = 6 * 3600
+TTL_EQUI_SECTOR_BREADTH_SEC = 6 * 3600
+
+_DISCOVER_RISK_QUERY = (
+    '"Resignation of Chief Financial Officer" OR "Resignation of Chief Executive Officer" '
+    'OR "Resignation of Managing Director" OR "resignation of auditor" OR FDA "warning letter"'
+)
+_DISCOVER_CATALYST_QUERY = (
+    '"order win" OR "bags order" OR "letter of award" OR "capacity expansion" OR "USFDA approval"'
+)
 
 
 def _to_float(raw: Any) -> float | None:
@@ -353,4 +371,273 @@ def fetch_broker_actions(*, cache: TTLCache | None = None, force_refresh: bool =
     }
     if status == "ok":
         store.set(KEY_BROKER_ACTIONS, data, ttl_sec=TTL_BROKER_ACTIONS_SEC)
+    return data
+
+
+def parse_discover_cards(cards: list[str], *, kind: str = "catalyst", max_items: int = 10) -> list[dict[str, str]]:
+    """Parse Trendlyne Discover filing cards (filters out search-help boilerplate)."""
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    dt_re = re.compile(r"(?:\d{1,2}:\d{2}\s*[AP]M\s*\|\s*)?(\d{1,2}\s+[A-Za-z]{3}\s+'?\d{2,4})\s+(.+?)\s+(?:Ltd\.|Limited)", re.I)
+    for raw in cards or []:
+        txt = re.sub(r"\s+", " ", str(raw or "")).strip()
+        if len(txt) < 40:
+            continue
+        if "find exact phrase" in txt.lower() or "credit rating rating" in txt.lower() or "searches " in txt.lower()[:120]:
+            continue
+        m = dt_re.search(txt)
+        if not m:
+            continue
+        dt_s = m.group(1).strip()
+        stock_s = re.sub(r"\s+", " ", m.group(2)).strip()[:50]
+        # Avoid help text or duplicate company/date entries
+        sig = f"{stock_s.lower()}|{dt_s.lower()}"
+        if sig in seen:
+            continue
+        seen.add(sig)
+        out.append({
+            "kind": kind,
+            "date": dt_s,
+            "stock": stock_s,
+            "headline": txt[:180],
+        })
+        if len(out) >= max_items:
+            break
+    return out
+
+
+def match_discover_alerts(
+    ticker: str,
+    stock_name: str | None,
+    payload: dict[str, Any] | None,
+) -> list[dict[str, str]]:
+    """Match cached Discover risk/catalyst filings against a stock name/ticker."""
+    if not payload or not isinstance(payload, dict):
+        return []
+    items = list(payload.get("risks") or []) + list(payload.get("catalysts") or [])
+    if not items:
+        return []
+    tk_u = str(ticker or "").strip().upper()
+    name_clean = re.sub(r"\b(ltd|limited|india|industries|corp|corporation|co|inc)\b", "", str(stock_name or ""), flags=re.I)
+    name_clean = re.sub(r"\s+", " ", name_clean).strip().lower()
+    hits: list[dict[str, str]] = []
+    for it in items:
+        st_l = str(it.get("stock") or "").strip().lower()
+        if not st_l:
+            continue
+        if (tk_u and len(tk_u) >= 4 and tk_u.lower() in st_l) or (name_clean and len(name_clean) >= 4 and (name_clean in st_l or st_l in name_clean)):
+            hits.append(it)
+    return hits[:3]
+
+
+def parse_group_insider_rows(table_rows: list[list[str]], *, max_items: int = 20) -> dict[str, Any]:
+    """Parse market-wide Insider Trading & SAST table (verified live 2026-12-28).
+
+    Columns (14): [STOCK, CLIENT, CATEGORY, ACTION, REPORTED, QTY, POST_HOLD, TRADED%, AVG_PX, VALUE, PERIOD, REG, SEC_TYPE, MODE]
+    """
+    prom_buys: list[dict[str, Any]] = []
+    prom_sells: list[dict[str, Any]] = []
+    total_rows = 0
+    for row in table_rows or []:
+        if len(row) < 10:
+            continue
+        stock = str(row[0] or "").strip()
+        if not stock or stock.upper() == "STOCK":
+            continue
+        total_rows += 1
+        client = str(row[1] or "").strip()[:40]
+        category = str(row[2] or "").strip()
+        action = str(row[3] or "").strip()
+        reported = str(row[4] or "").strip()
+        traded_pct = str(row[7] or "").strip() if len(row) > 7 else ""
+        avg_px = _to_float(row[8]) if len(row) > 8 else None
+        val_num = _to_float(row[9]) if len(row) > 9 else None
+        mode = str(row[13] or "").strip() if len(row) > 13 else ""
+
+        is_prom = "promoter" in category.lower()
+        is_mkt = "market" in mode.lower()
+        is_buy = any(w in action.lower() for w in ("acquis", "buy", "purchase"))
+        is_sell = any(w in action.lower() for w in ("dispos", "sell", "sale"))
+        entry = {
+            "stock": stock[:45],
+            "client": client,
+            "category": category[:24],
+            "action": action[:20],
+            "reported": reported,
+            "traded_pct": traded_pct,
+            "avg_px": avg_px,
+            "value_cr": round(val_num / 1e7, 2) if val_num is not None and val_num >= 1e5 else None,
+            "mode": mode[:24],
+        }
+        if is_prom and is_mkt and is_buy and len(prom_buys) < max_items:
+            prom_buys.append(entry)
+        elif is_prom and is_sell and len(prom_sells) < max_items:
+            prom_sells.append(entry)
+
+    if total_rows == 0:
+        return {"source": "group_insider", "status": "empty", "promoter_market_buys": [], "promoter_disposals": [], "total_rows": 0, "summary": "No market-wide insider disclosures"}
+
+    top_b = ", ".join(f"{x['stock']}" + (f" (₹{x['value_cr']}Cr)" if x.get("value_cr") else "") for x in prom_buys[:4])
+    top_s = ", ".join(x["stock"] for x in prom_sells[:3])
+    bits = [f"{total_rows} disclosures"]
+    if prom_buys:
+        bits.append(f"Promoter Mkt Buys [{top_b}]")
+    if prom_sells:
+        bits.append(f"Promoter Disposals [{top_s}]")
+    return {
+        "source": "group_insider",
+        "status": "ok",
+        "total_rows": total_rows,
+        "promoter_market_buys": prom_buys,
+        "promoter_disposals": prom_sells,
+        "summary": " | ".join(bits),
+        "captured_at": datetime.now().isoformat(timespec="seconds"),
+    }
+
+
+def parse_equi_sector_breadth_rows(table_rows: list[list[str]]) -> dict[str, Any]:
+    """Parse Equal-Weighted Sector Rotation Breadth (verified live 2026-12-28).
+
+    Columns (12): [NAME, NO_OF_STOCKS, MCAP, MOM_SCORE, RSI>50, MFI>50, >SMA20, >SMA50, >SMA200, SMA50>200, DAY_GAIN%, WK_GAIN%]
+    """
+    items: list[dict[str, Any]] = []
+    for row in table_rows or []:
+        if len(row) < 10:
+            continue
+        name = re.sub(r"^\d+\s+", "", str(row[0] or "").strip())
+        if not name or name.upper() == "NAME":
+            continue
+        n_stk = _to_float(row[1])
+        mom = _to_float(row[3])
+        rsi50 = _to_float(row[4])
+        gt50 = _to_float(row[7])
+        gt200 = _to_float(row[8])
+        wk_g = _to_float(row[11]) if len(row) > 11 else None
+        if gt50 is None and gt200 is None:
+            continue
+        score = round(((gt50 or 0.0) * 0.4) + ((gt200 or 0.0) * 0.35) + ((mom or 0.0) * 0.25), 1)
+        items.append({
+            "sector": name[:40],
+            "stocks": int(n_stk) if n_stk is not None else None,
+            "momentum": mom,
+            "rsi_gt_50_pct": rsi50,
+            "gt_sma50_pct": gt50,
+            "gt_sma200_pct": gt200,
+            "wk_gainers_pct": wk_g,
+            "score": score,
+        })
+
+    if not items:
+        return {"source": "equi_sector_breadth", "status": "empty", "sectors": [], "summary": "No equal-weighted breadth data"}
+
+    items.sort(key=lambda x: x["score"], reverse=True)
+    avg50 = round(sum(x["gt_sma50_pct"] for x in items if x.get("gt_sma50_pct") is not None) / max(1, sum(1 for x in items if x.get("gt_sma50_pct") is not None)), 1)
+    avg200 = round(sum(x["gt_sma200_pct"] for x in items if x.get("gt_sma200_pct") is not None) / max(1, sum(1 for x in items if x.get("gt_sma200_pct") is not None)), 1)
+    top3 = items[:3]
+    bot3 = list(reversed(items[-3:])) if len(items) >= 4 else []
+    top_s = ", ".join(f"{x['sector']} ({x['gt_sma50_pct']:.0f}%>50D)" for x in top3 if x.get("gt_sma50_pct") is not None)
+    bot_s = ", ".join(f"{x['sector']} ({x['gt_sma50_pct']:.0f}%>50D)" for x in bot3 if x.get("gt_sma50_pct") is not None)
+    return {
+        "source": "equi_sector_breadth",
+        "status": "ok",
+        "market_avg_gt_sma50_pct": avg50,
+        "market_avg_gt_sma200_pct": avg200,
+        "top": top3,
+        "weak": bot3,
+        "sectors": items[:25],
+        "summary": f"Market Avg: {avg50:.1f}%>50D, {avg200:.1f}%>200D | Top [{top_s}] | Weak [{bot_s}]",
+        "captured_at": datetime.now().isoformat(timespec="seconds"),
+    }
+
+
+def fetch_discover_alerts(*, cache: TTLCache | None = None, force_refresh: bool = False, lookback_days: int = 3) -> dict[str, Any]:
+    store = cache if cache is not None else TTLCache()
+    if not force_refresh:
+        cached = store.get(KEY_DISCOVER_ALERTS)
+        if isinstance(cached, dict):
+            return {**cached, "cache_hit": True}
+
+    end_d = date.today().isoformat()
+    start_d = (date.today() - timedelta(days=lookback_days)).isoformat()
+    risks: list[dict[str, str]] = []
+    catalysts: list[dict[str, str]] = []
+    with tools.open_trendlyne_page() as page:
+        for kind, query in (("risk", _DISCOVER_RISK_QUERY), ("catalyst", _DISCOVER_CATALYST_QUERY)):
+            url = f"{DISCOVER_BASE_URL}?start_date={start_d}&end_date={end_d}&search_phrase={quote(query)}&post_category=all"
+            page.goto(url, wait_until="domcontentloaded", timeout=30000)
+            tools._polite_pause(2.0, 2.8)
+            tools._check_auth_or_challenge(page)
+            body = page.inner_text("body") or ""
+            if _is_paywalled(body):
+                continue
+            cards = page.evaluate("""() => {
+                return Array.from(document.querySelectorAll('article, .post, .card, [class*="feed"], [class*="result"]'))
+                    .map(el => (el.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 220))
+                    .filter(s => s.length > 40)
+                    .slice(0, 30);
+            }""") or []
+            parsed = parse_discover_cards(cards, kind=kind, max_items=10)
+            if kind == "risk":
+                risks = parsed
+            else:
+                catalysts = parsed
+
+    status = "ok" if (risks or catalysts) else "empty"
+    data: dict[str, Any] = {
+        "source": "discover_alerts",
+        "status": status,
+        "risks": risks,
+        "catalysts": catalysts,
+        "summary": f"{len(risks)} risk alert(s), {len(catalysts)} fresh catalyst(s)",
+        "captured_at": datetime.now().isoformat(timespec="seconds"),
+        "cache_hit": False,
+    }
+    if status == "ok":
+        store.set(KEY_DISCOVER_ALERTS, data, ttl_sec=TTL_DISCOVER_ALERTS_SEC)
+    return data
+
+
+def fetch_group_insider(*, cache: TTLCache | None = None, force_refresh: bool = False) -> dict[str, Any]:
+    store = cache if cache is not None else TTLCache()
+    if not force_refresh:
+        cached = store.get(KEY_GROUP_INSIDER)
+        if isinstance(cached, dict):
+            return {**cached, "cache_hit": True}
+
+    with tools.open_trendlyne_page() as page:
+        page.goto(GROUP_INSIDER_URL, wait_until="domcontentloaded", timeout=30000)
+        tools._polite_pause(1.8, 2.5)
+        tools._check_auth_or_challenge(page)
+        body = page.inner_text("body") or ""
+        if _is_paywalled(body):
+            return {"source": "group_insider", "status": "unavailable", "reason": "paywall_or_login", "cache_hit": False}
+        rows = _extract_table_rows(page, max_rows=80)
+
+    data = parse_group_insider_rows(rows)
+    data["cache_hit"] = False
+    if data.get("status") == "ok":
+        store.set(KEY_GROUP_INSIDER, data, ttl_sec=TTL_GROUP_INSIDER_SEC)
+    return data
+
+
+def fetch_equi_sector_breadth(*, cache: TTLCache | None = None, force_refresh: bool = False) -> dict[str, Any]:
+    store = cache if cache is not None else TTLCache()
+    if not force_refresh:
+        cached = store.get(KEY_EQUI_SECTOR_BREADTH)
+        if isinstance(cached, dict):
+            return {**cached, "cache_hit": True}
+
+    with tools.open_trendlyne_page() as page:
+        page.goto(EQUI_SECTOR_BREADTH_URL, wait_until="domcontentloaded", timeout=30000)
+        tools._polite_pause(1.8, 2.5)
+        tools._check_auth_or_challenge(page)
+        body = page.inner_text("body") or ""
+        if _is_paywalled(body):
+            return {"source": "equi_sector_breadth", "status": "unavailable", "reason": "paywall_or_login", "cache_hit": False}
+        rows = _extract_table_rows(page, max_rows=40)
+
+    data = parse_equi_sector_breadth_rows(rows)
+    data["cache_hit"] = False
+    if data.get("status") == "ok":
+        store.set(KEY_EQUI_SECTOR_BREADTH, data, ttl_sec=TTL_EQUI_SECTOR_BREADTH_SEC)
     return data

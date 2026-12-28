@@ -2053,6 +2053,9 @@ def api_get_market(ticker: str = Query(default="")):
     poi, poi_meta = _read_cache_entry_with_meta("trendlyne_alpha:participants_oi")
     ir, ir_meta = _read_cache_entry_with_meta("trendlyne_alpha:industry_results")
     ba, ba_meta = _read_cache_entry_with_meta("trendlyne_alpha:broker_actions")
+    da, da_meta = _read_cache_entry_with_meta("trendlyne_alpha:discover_alerts")
+    gi, gi_meta = _read_cache_entry_with_meta("trendlyne_alpha:group_insider")
+    esb, esb_meta = _read_cache_entry_with_meta("trendlyne_alpha:equi_sector_breadth")
 
     return _safe_json({
         "regime": regime,
@@ -2065,6 +2068,9 @@ def api_get_market(ticker: str = Query(default="")):
         "participants_oi": poi,
         "industry_results": ir,
         "broker_actions": ba,
+        "discover_alerts": da,
+        "group_insider": gi,
+        "equi_sector_breadth": esb,
         "asm_gsm_count": asm_count,
         "upcoming_events_count": len(ue_tickers) if isinstance(ue_tickers, dict) else 0,
         "upcoming_sample": upcoming_sample[:12],
@@ -2083,6 +2089,9 @@ def api_get_market(ticker: str = Query(default="")):
             "participants_oi": poi_meta,
             "industry_results": ir_meta,
             "broker_actions": ba_meta,
+            "discover_alerts": da_meta,
+            "group_insider": gi_meta,
+            "equi_sector_breadth": esb_meta,
         },
         "errors": errors,
     })
@@ -2127,7 +2136,10 @@ def api_refresh_market(req: MarketRefreshRequest):
                 for a_name, a_fn in (
                     ("participants_oi", trendlyne_alpha.fetch_participants_oi),
                     ("industry_results", trendlyne_alpha.fetch_industry_results),
+                    ("equi_sector_breadth", trendlyne_alpha.fetch_equi_sector_breadth),
+                    ("group_insider", trendlyne_alpha.fetch_group_insider),
                     ("broker_actions", trendlyne_alpha.fetch_broker_actions),
+                    ("discover_alerts", trendlyne_alpha.fetch_discover_alerts),
                 ):
                     try:
                         ad = a_fn(cache=cache, force_refresh=True)

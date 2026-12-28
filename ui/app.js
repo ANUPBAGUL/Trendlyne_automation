@@ -2158,17 +2158,42 @@ async function renderMarketView() {
   const poi = data.participants_oi;
   const ir = data.industry_results;
   const ba = data.broker_actions;
+  const da = data.discover_alerts;
+  const gi = data.group_insider;
+  const esb = data.equi_sector_breadth;
   const alphaKids = [
     el("div", { class: "between" }, [
-      el("span", { style: "font-weight:700;font-size:13.5px;", text: "Alpha Signals (Smart Money OI · Industry Earnings · Broker Calls)" }),
+      el("span", { style: "font-weight:700;font-size:13.5px;", text: "Alpha Signals (OI · Breadth · Earnings · Insider · Discover · Broker)" }),
       poi?.tag ? el("span", { class: `badge ${poi.tag === "SMART_MONEY_SHORT_CAUTION" ? "amber" : poi.tag === "RISK_ON_POSITIONED" ? "green" : "sky"}`, text: poi.tag }) : null,
     ]),
   ];
   if (poi?.status === "ok" && poi.summary) {
     alphaKids.push(el("div", { class: "mono muted", style: "font-size:12px;", text: `F&O OI: ${poi.summary}` }));
   }
+  if (esb?.status === "ok" && esb.summary) {
+    alphaKids.push(el("div", { class: "mono muted", style: "font-size:12px;", text: `Equi-Weighted Breadth: ${esb.summary}` }));
+  }
   if (ir?.status === "ok" && ir.summary) {
     alphaKids.push(el("div", { class: "mono muted", style: "font-size:12px;", text: `Earnings Breadth: ${ir.summary}` }));
+  }
+  if (gi?.status === "ok" && gi.summary) {
+    alphaKids.push(el("div", { class: "mono muted", style: "font-size:12px;", text: `Market Insider/SAST: ${gi.summary}` }));
+  }
+  if (da?.status === "ok") {
+    const dRisks = (da.risks || []).slice(0, 4);
+    const dCats = (da.catalysts || []).slice(0, 5);
+    if (dRisks.length) {
+      alphaKids.push(el("div", { class: "badges-row", style: "margin-top:4px;flex-wrap:wrap;" }, [
+        el("span", { class: "muted", style: "font-size:11.5px;align-self:center;", text: "Discover Risks:" }),
+        ...dRisks.map((r) => el("span", { class: "badge rose", text: `${r.stock} (${r.date})` })),
+      ]));
+    }
+    if (dCats.length) {
+      alphaKids.push(el("div", { class: "badges-row", style: "margin-top:2px;flex-wrap:wrap;" }, [
+        el("span", { class: "muted", style: "font-size:11.5px;align-self:center;", text: "Discover Catalysts:" }),
+        ...dCats.map((c) => el("span", { class: "badge sky", text: `${c.stock} (${c.date})` })),
+      ]));
+    }
   }
   if (ba?.status === "ok") {
     const ups = (ba.upgrades || []).slice(0, 5);
@@ -2186,8 +2211,8 @@ async function renderMarketView() {
       ]));
     }
   }
-  if (!poi && !ir && !ba) {
-    alphaKids.push(el("div", { class: "muted", style: "font-size:12px;", text: "Not cached yet — click 'Refresh All (+Trendlyne CDP)' above to load F&O OI, Industry Earnings, and Broker Calls." }));
+  if (!poi && !ir && !ba && !da && !gi && !esb) {
+    alphaKids.push(el("div", { class: "muted", style: "font-size:12px;", text: "Not cached yet — click 'Refresh All (+Trendlyne CDP)' above to load Alpha Signals." }));
   }
   host.appendChild(el("div", { class: "card stack", style: "margin-top:14px;gap:6px;" }, alphaKids));
 

@@ -77,3 +77,51 @@ def test_market_context_brief_includes_participants_oi_and_industry_earnings():
     assert "SMART_MONEY_SHORT_CAUTION" in brief
     assert "Industry Earnings Breadth:" in brief
     assert "Auto Parts" in brief
+
+
+def test_parse_discover_cards_filters_help_boilerplate_and_matches():
+    from tl_tools.approved.trendlyne_alpha import match_discover_alerts, parse_discover_cards
+
+    cards = [
+        '"credit rating": Find exact phrase. Matches "banks having superior credit rating in the market" searches ...',
+        "4:32 PM | 26 Dec '26 Olectra Greentech Ltd. Olectra Greentech Ltd - 532439 - Announcement under Regulation 30 (LODR) - Awarding of order(s)",
+        "1:52 PM | 28 Dec '26 Sudeep Pharma Ltd. Sudeep Pharma Ltd - 544619 - Press Release / Media Release",
+    ]
+    parsed = parse_discover_cards(cards, kind="catalyst")
+    assert len(parsed) == 2
+    assert parsed[0]["stock"] == "Olectra Greentech"
+    assert parsed[0]["date"] == "26 Dec '26"
+    hits = match_discover_alerts("OLECTRA", "Olectra Greentech Ltd", {"risks": [], "catalysts": parsed})
+    assert len(hits) == 1 and hits[0]["stock"] == "Olectra Greentech"
+
+
+def test_parse_group_insider_rows_14_col_layout():
+    from tl_tools.approved.trendlyne_alpha import parse_group_insider_rows
+
+    rows = [
+        ["STOCK", "CLIENT", "CATEGORY", "ACTION", "REPORTED", "QTY", "POST", "TR%", "PX", "VAL", "PERIOD", "REG", "SEC", "MODE"],
+        ["Alpha Tech", "Founder LLP", "Promoter", "Acquisition", "28 Dec 2026", "10,000", "55%", "0.2%", "200", "20,000,000", "27 Dec", "Insider", "Equity", "Market Purchase"],
+        ["Beta Corp", "Exec Trust", "Promoter Group", "Disposal", "27 Dec 2026", "5,000", "40%", "0.1%", "100", "500,000", "26 Dec", "Insider", "Equity", "Market Sale"],
+    ]
+    out = parse_group_insider_rows(rows)
+    assert out["status"] == "ok"
+    assert out["total_rows"] == 2
+    assert len(out["promoter_market_buys"]) == 1
+    assert out["promoter_market_buys"][0]["stock"] == "Alpha Tech"
+    assert out["promoter_market_buys"][0]["value_cr"] == 2.0
+    assert len(out["promoter_disposals"]) == 1
+
+
+def test_parse_equi_sector_breadth_rows():
+    from tl_tools.approved.trendlyne_alpha import parse_equi_sector_breadth_rows
+
+    rows = [
+        ["NAME", "NO", "MCAP", "MOM", "RSI50", "MFI50", "GT20", "GT50", "GT200", "S50G200", "DAY", "WK"],
+        ["1 Automobiles & Auto Components", "210", "37,68,743", "51.2", "32.4%", "47.1%", "29.5%", "33.3%", "38.6%", "41.4%", "40.5%", "36.2%"],
+        ["3 Cement and Construction", "242", "19,02,308", "46.5", "21.1%", "39.3%", "20.2%", "19.4%", "16.5%", "22.7%", "28.9%", "19.4%"],
+    ]
+    out = parse_equi_sector_breadth_rows(rows)
+    assert out["status"] == "ok"
+    assert out["top"][0]["sector"] == "Automobiles & Auto Components"
+    assert out["market_avg_gt_sma50_pct"] == 26.3
+    assert out["market_avg_gt_sma200_pct"] == 27.6

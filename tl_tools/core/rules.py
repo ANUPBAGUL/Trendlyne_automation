@@ -668,6 +668,14 @@ def format_market_context_brief(
     if ir.get("status") == "ok" and ir.get("summary"):
         lines.append(f"Industry Earnings Breadth: {ir['summary']}")
 
+    esb = p.get("equi_sector_breadth") or {}
+    if esb.get("status") == "ok" and esb.get("summary"):
+        lines.append(f"Equi-Weighted Breadth: {esb['summary']}")
+
+    gi = p.get("group_insider") or {}
+    if gi.get("status") == "ok" and gi.get("summary"):
+        lines.append(f"Market Insider/SAST: {gi['summary']}")
+
     return "\n".join(lines)
 
 

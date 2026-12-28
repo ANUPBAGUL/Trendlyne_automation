@@ -1096,20 +1096,23 @@ def build_graph(
                     rr_n = (events_bundle.get("rapid_results") or {}).get("item_count", 0)
                     logs.append(f"[market_events] Loaded insights={mi_n}, rapid_results={rr_n}")
 
-                # Opportunistically load cached Trendlyne platform alpha (F&O Participants OI, Industry Results, Broker Actions)
-                for a_key, a_fn, a_target in (
-                    ("participants_oi", trendlyne_alpha.fetch_participants_oi, "pulse"),
-                    ("industry_results", trendlyne_alpha.fetch_industry_results, "pulse"),
-                    ("broker_actions", trendlyne_alpha.fetch_broker_actions, "events"),
+                # Opportunistically load cached Trendlyne platform alpha (F&O Participants OI, Industry Results, Broker Actions, Equi Breadth, Insider, Discover)
+                for a_key, a_fn, a_target, a_pages in (
+                    ("participants_oi", trendlyne_alpha.fetch_participants_oi, "pulse", 1),
+                    ("industry_results", trendlyne_alpha.fetch_industry_results, "pulse", 1),
+                    ("equi_sector_breadth", trendlyne_alpha.fetch_equi_sector_breadth, "pulse", 1),
+                    ("group_insider", trendlyne_alpha.fetch_group_insider, "pulse", 1),
+                    ("broker_actions", trendlyne_alpha.fetch_broker_actions, "events", 2),
+                    ("discover_alerts", trendlyne_alpha.fetch_discover_alerts, "events", 2),
                 ):
                     try:
                         a_cached = c_store_ev.get(f"trendlyne_alpha:{a_key}")
                         if isinstance(a_cached, dict) and a_cached.get("status") == "ok":
                             a_data = {**a_cached, "cache_hit": True}
-                        elif pages_used + 6 <= max_pages:
+                        elif pages_used + 6 + a_pages <= max_pages:
                             a_data = a_fn(cache=c_store_ev)
                             if not a_data.get("cache_hit") and a_data.get("status") in ("ok", "empty"):
-                                pages_used += (2 if a_key == "broker_actions" else 1)
+                                pages_used += a_pages
                         else:
                             a_data = None
                         if a_data and a_data.get("status") == "ok":
@@ -1868,6 +1871,15 @@ def build_graph(
                     snap["broker_action_alert"] = (
                         "BROKER_DOWNGRADE_ALERT" if has_down else "BROKER_UPGRADE"
                     ) + ": " + "; ".join(f"{h['broker']} {h['rating_type']} Tgt {h['target']} ({h['kind']})" for h in broker_hits[:2])
+                    snapshots[idx] = tools._cap_snapshot_dict(
+                        snap, max_chars=int(config.LIMITS["max_snapshot_chars"])
+                    )
+                disc_hits = trendlyne_alpha.match_discover_alerts(t, s_name, events_bundle.get("discover_alerts"))
+                if disc_hits:
+                    has_risk = any(h.get("kind") == "risk" for h in disc_hits)
+                    snap["discover_alert"] = (
+                        "DISCOVER_RISK_ALERT" if has_risk else "DISCOVER_CATALYST"
+                    ) + ": " + "; ".join(f"[{h['kind'].upper()} {h['date']}] {h['headline'][:90]}" for h in disc_hits[:2])
                     snapshots[idx] = tools._cap_snapshot_dict(
                         snap, max_chars=int(config.LIMITS["max_snapshot_chars"])
                     )
