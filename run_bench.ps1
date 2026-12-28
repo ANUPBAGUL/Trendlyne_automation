@@ -31,13 +31,39 @@ if ($Telegram) {
 }
 
 "[$Timestamp] START python $($ArgsList -join ' ')" | Add-Content -Path $LogFile
+$ExitCode = 1
+$Output = ""
 try {
     $Output = & python @ArgsList 2>&1 | Out-String
+    $ExitCode = $LASTEXITCODE
     $Output | Add-Content -Path $LogFile
     Write-Host $Output
 } catch {
+    $Output = "Exception: $($_.Exception.Message)"
     "[$Timestamp] ERROR: $($_.Exception.Message)" | Add-Content -Path $LogFile
-    throw
 }
-"[$Timestamp] DONE (exit=$LASTEXITCODE)" | Add-Content -Path $LogFile
-exit $LASTEXITCODE
+
+if ($Telegram -and $ExitCode -ne 0) {
+    $EnvPath = Join-Path $RepoRoot ".env"
+    $BotToken = $env:TELEGRAM_BOT_TOKEN
+    $ChatId = $env:TELEGRAM_CHAT_ID
+    if ((-not $BotToken -or -not $ChatId) -and (Test-Path $EnvPath)) {
+        Get-Content $EnvPath | ForEach-Object {
+            if ($_ -match '^\s*TELEGRAM_BOT_TOKEN\s*=\s*(.+?)\s*$') { $BotToken = $Matches[1].Trim('"').Trim("'") }
+            if ($_ -match '^\s*TELEGRAM_CHAT_ID\s*=\s*(.+?)\s*$') { $ChatId = $Matches[1].Trim('"').Trim("'") }
+        }
+    }
+    if ($BotToken -and $ChatId) {
+        try {
+            $Tail = ($Output -split "`r?`n" | Select-Object -Last 6) -join "`n"
+            $Body = @{ chat_id = $ChatId; text = "TrendlyneBenchTracker FAILED (exit=$ExitCode) at $Timestamp`n$Tail"; disable_web_page_preview = $true } | ConvertTo-Json
+            Invoke-RestMethod -Uri "https://api.telegram.org/bot$BotToken/sendMessage" -Method Post -ContentType "application/json" -Body $Body -TimeoutSec 10 | Out-Null
+            "[$Timestamp] ALERT: sent Telegram failure notice." | Add-Content -Path $LogFile
+        } catch {
+            "[$Timestamp] ALERT_ERROR: $($_.Exception.GetType().Name)" | Add-Content -Path $LogFile
+        }
+    }
+}
+
+"[$Timestamp] DONE (exit=$ExitCode)" | Add-Content -Path $LogFile
+exit $ExitCode

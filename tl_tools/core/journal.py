@@ -86,20 +86,41 @@ class ResearchJournal:
                     commander_overridden INTEGER DEFAULT 0,
                     sub_regime TEXT DEFAULT '',
                     playbook_preferred_screener TEXT DEFAULT '',
-                    commander_selected_screener TEXT DEFAULT ''
+                    commander_selected_screener TEXT DEFAULT '',
+                    llm_calls INTEGER DEFAULT 0,
+                    llm_attempts INTEGER DEFAULT 0,
+                    llm_retries INTEGER DEFAULT 0,
+                    llm_timeouts INTEGER DEFAULT 0,
+                    llm_elapsed_ms INTEGER DEFAULT 0,
+                    llm_tokens_total INTEGER
                 )
                 """
             )
             sq_cols = {r[1] for r in conn.execute("PRAGMA table_info(scan_quality)").fetchall()}
-            for col_name in ("sub_regime", "playbook_preferred_screener", "commander_selected_screener"):
+            sq_new_cols = {
+                "sub_regime": "TEXT DEFAULT ''",
+                "playbook_preferred_screener": "TEXT DEFAULT ''",
+                "commander_selected_screener": "TEXT DEFAULT ''",
+                "llm_calls": "INTEGER DEFAULT 0",
+                "llm_attempts": "INTEGER DEFAULT 0",
+                "llm_retries": "INTEGER DEFAULT 0",
+                "llm_timeouts": "INTEGER DEFAULT 0",
+                "llm_elapsed_ms": "INTEGER DEFAULT 0",
+                "llm_tokens_total": "INTEGER",
+            }
+            for col_name, col_def in sq_new_cols.items():
                 if col_name not in sq_cols:
-                    conn.execute(f"ALTER TABLE scan_quality ADD COLUMN {col_name} TEXT DEFAULT ''")
+                    conn.execute(f"ALTER TABLE scan_quality ADD COLUMN {col_name} {col_def}")
             conn.commit()
 
     def log_scan_quality(self, record: dict[str, Any]) -> None:
         """Record a compact per-scan research-discipline & data-quality scorecard."""
         now_iso = datetime.now().isoformat(timespec="seconds")
+        thread_id = str(record.get("thread_id") or "")
+        if not thread_id:
+            return
         with self._connect() as conn:
+            conn.execute("DELETE FROM scan_quality WHERE thread_id = ?", (thread_id,))
             conn.execute(
                 """
                 INSERT INTO scan_quality (
@@ -108,8 +129,9 @@ class ResearchJournal:
                     trigger_rule_pct, verifier_flags_count, critic_downgrades_count,
                     discipline_warnings_count, pages_used, max_pages, llm_fallback_used,
                     commander_overridden, sub_regime, playbook_preferred_screener,
-                    commander_selected_screener
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    commander_selected_screener, llm_calls, llm_attempts, llm_retries,
+                    llm_timeouts, llm_elapsed_ms, llm_tokens_total
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(record.get("thread_id") or ""),
@@ -132,6 +154,12 @@ class ResearchJournal:
                     str(record.get("sub_regime") or ""),
                     str(record.get("playbook_preferred_screener") or ""),
                     str(record.get("commander_selected_screener") or ""),
+                    int(record.get("llm_calls") or 0),
+                    int(record.get("llm_attempts") or 0),
+                    int(record.get("llm_retries") or 0),
+                    int(record.get("llm_timeouts") or 0),
+                    int(record.get("llm_elapsed_ms") or 0),
+                    int(record["llm_tokens_total"]) if record.get("llm_tokens_total") is not None else None,
                 ),
             )
             conn.commit()
@@ -148,8 +176,28 @@ class ResearchJournal:
         if not entries:
             return 0
         now_iso = datetime.now().isoformat(timespec="seconds")
+        # Deduplicate within one call too: last entry for a normalized ticker wins.
+        deduped: dict[str, dict[str, Any]] = {}
+        for e in entries:
+            deduped[str(e.get("ticker", "")).upper()] = e
+        entries = list(deduped.values())
         with self._connect() as conn:
+            # Idempotent per (thread_id, ticker): re-persisting a thread (e.g. report-only
+            # then resume/approve) replaces that ticker's row instead of duplicating it.
+            prev_dates: dict[str, str] = {}
+            for ticker in sorted(deduped):
+                row = conn.execute(
+                    "SELECT run_date FROM journal_entries WHERE thread_id = ? AND ticker = ? ORDER BY id DESC LIMIT 1",
+                    (thread_id, ticker),
+                ).fetchone()
+                if row and row[0]:
+                    prev_dates[ticker] = str(row[0])
+                conn.execute(
+                    "DELETE FROM journal_entries WHERE thread_id = ? AND ticker = ?",
+                    (thread_id, ticker),
+                )
             for e in entries:
+                norm_ticker = str(e.get("ticker", "")).upper()
                 conn.execute(
                     """
                     INSERT INTO journal_entries (
@@ -161,8 +209,8 @@ class ResearchJournal:
                     """,
                     (
                         thread_id,
-                        str(e.get("run_date") or now_iso),
-                        str(e.get("ticker", "")).upper(),
+                        str(e.get("run_date") or prev_dates.get(norm_ticker) or now_iso),
+                        norm_ticker,
                         str(e.get("stock_name", "")),
                         str(e.get("sector", "")),
                         1 if e.get("is_bfsi") else 0,

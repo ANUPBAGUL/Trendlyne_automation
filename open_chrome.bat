@@ -1,7 +1,7 @@
 @echo off
 title Trendlyne Chrome Debug Profile
 set "PROFILE_DIR=%~dp0chrome_profile"
-set "CHROME_EXE=C:\Program Files\Google\Chrome\Application\chrome.exe"
+if not defined CHROME_EXE set "CHROME_EXE=C:\Program Files\Google\Chrome\Application\chrome.exe"
 
 if not exist "%CHROME_EXE%" (
     echo [ERROR] Chrome not found at "%CHROME_EXE%"

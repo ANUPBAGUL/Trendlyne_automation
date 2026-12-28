@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 import config
+from tl_tools.core.db import open_db
 
 SPECS_DIR = config.DATA_DIR / "screener_specs"
 EXPORTS_DIR = config.EXPORTS_DIR
@@ -183,7 +184,7 @@ def load_active_bench_tickers(journal_db: Path | str | None = None) -> list[str]
     if not db.is_file():
         return []
     try:
-        with sqlite3.connect(str(db)) as conn:
+        with open_db(db, row_factory=False) as conn:
             tbl = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tracked_positions'"
             ).fetchone()

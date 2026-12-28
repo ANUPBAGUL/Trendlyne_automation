@@ -14,3 +14,7 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
+
+# Local agent skills & editor bundles
+.agents/skills/
+.opencode/

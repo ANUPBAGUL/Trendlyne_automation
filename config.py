@@ -4,6 +4,7 @@ Edit selectors and thresholds here instead of inside tools.py or graph.py.
 Exact CSV column names in FILTER_COLUMNS should be locked in after running sprint1.py.
 """
 
+import os
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -20,14 +21,15 @@ for _dir in (EXPORTS_DIR, DATA_DIR, SCREENSHOTS_DIR, CHROME_PROFILE_DIR):
     _dir.mkdir(parents=True, exist_ok=True)
 
 # Load .env keys if present (GOOGLE_API_KEY, GROQ_API_KEY, TELEGRAM_*)
-load_dotenv(BASE_DIR / ".env")
+if not os.getenv("TL_DISABLE_DOTENV"):
+    load_dotenv(BASE_DIR / ".env")
 
 # Browser connection mode:
 #   "cdp"             -> attach to debug Chrome at CDP_URL (dedicated chrome_profile; stays open alongside normal Chrome)
 #   "default_profile" -> launch real Chrome with your default User Data folder (close all Chrome windows first)
 BROWSER_MODE = "cdp"
 CDP_URL = "http://127.0.0.1:9222"
-CHROME_EXE = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+CHROME_EXE = os.getenv("CHROME_EXE", r"C:\Program Files\Google\Chrome\Application\chrome.exe") or r"C:\Program Files\Google\Chrome\Application\chrome.exe"
 DEFAULT_CHROME_USER_DATA = Path.home() / "AppData" / "Local" / "Google" / "Chrome" / "User Data"
 CHROME_PROFILE_NAME = "Default"  # or "Profile 1", "Profile 2", etc.
 TRENDLYNE_HOME = "https://trendlyne.com/"
@@ -379,10 +381,14 @@ LIMITS: dict[str, float | int] = {
     "max_snapshot_chars": 2500,
     "max_page_loads": 18,
     "min_conviction_for_action": 7,
+    "min_conviction_for_radar": 5,
     "critic_min_score": 7,
     "min_opportunities_before_retry": 2,
     "download_timeout_ms": 30000,
     "page_timeout_ms": 45000,
+    "llm_timeout_sec": 30,
+    "llm_max_retries": 2,
+    "llm_backoff_base_sec": 1.0,
     "telegram_chunk_size": 3800,
 }
 

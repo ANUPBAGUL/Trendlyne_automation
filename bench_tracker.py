@@ -30,10 +30,11 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import re
 import sqlite3
 import sys
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -41,6 +42,7 @@ import config
 import tools
 from tl_tools.approved import external_sentiment, upstox_data
 from tl_tools.core.cache import TTLCache
+from tl_tools.core.db import open_db
 from tl_tools.core.journal import DEFAULT_JOURNAL_DB
 from tl_tools.core.rules import is_cyclical_company
 
@@ -112,6 +114,19 @@ def _parse_date(val: str | None) -> date | None:
         return date.fromisoformat(str(val)[:10])
     except ValueError:
         return None
+
+
+def _safe_float(val: Any) -> float | None:
+    """Coerce numeric rule/tech values safely; reject bool, blank strings and non-finite values."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, str) and not val.strip():
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
 
 
 def _load_bse_isin_map(exports_dir: Path | None = None, max_files: int = 40) -> dict[str, str]:
@@ -267,65 +282,82 @@ def evaluate_trigger_rule(
     if not tech:
         return {"status": "no_data", "fired": False, "detail": ""}
 
-    ltp = tech.get("ltp")
-    vol_r = tech.get("vol_ratio_20d")
-    min_vr = rule.get("min_vol_ratio")
-    vol_ok = True
-    if min_vr is not None:
-        vol_ok = vol_r is not None and float(vol_r) >= float(min_vr)
+    ltp = _safe_float(tech.get("ltp"))
+    vol_r = _safe_float(tech.get("vol_ratio_20d"))
+    raw_min = rule.get("min_vol_ratio")
+    min_vr = _safe_float(raw_min)
+    if raw_min not in (None, "") and min_vr is None:
+        return {"status": "invalid_rule", "fired": False, "detail": "Malformed min_vol_ratio"}
+    vol_active = min_vr is not None and min_vr > 0.0
+    vol_ok = True if not vol_active else (vol_r is not None and vol_r >= min_vr)
+    vol_note = (
+        f" (volume >= {min_vr}x required, got {vol_r:.2f}x)"
+        if vol_active and vol_r is not None and not vol_ok
+        else (f" (volume >= {min_vr}x required, but volume unavailable)" if vol_active and not vol_ok else "")
+    )
+    suffix_vol = f" (vol {vol_r:.2f}x)" if vol_active and vol_r is not None else ""
 
     if kind == "price_above":
-        val = rule.get("value")
-        if val is not None and ltp is not None and float(ltp) >= float(val) and vol_ok:
-            return {"status": "fired", "fired": True, "detail": f"LTP ₹{float(ltp):.2f} >= ₹{float(val):.2f}" + (f" (vol {float(vol_r):.2f}x)" if min_vr is not None and vol_r is not None else "")}
-        return {"status": "pending", "fired": False, "detail": f"Waiting LTP >= ₹{val}"}
+        val = _safe_float(rule.get("value"))
+        if val is not None and ltp is not None and ltp >= val and vol_ok:
+            return {"status": "fired", "fired": True, "detail": f"LTP ₹{ltp:.2f} >= ₹{val:.2f}{suffix_vol}"}
+        return {"status": "pending", "fired": False, "detail": f"Waiting LTP >= ₹{val if val is not None else rule.get('value')}{vol_note}"}
     if kind == "price_below":
-        val = rule.get("value")
-        if val is not None and ltp is not None and float(ltp) <= float(val):
-            return {"status": "fired", "fired": True, "detail": f"Pullback hit: LTP ₹{float(ltp):.2f} <= ₹{float(val):.2f}"}
-        return {"status": "pending", "fired": False, "detail": f"Waiting LTP <= ₹{val}"}
+        val = _safe_float(rule.get("value"))
+        if val is not None and ltp is not None and ltp <= val and vol_ok:
+            return {"status": "fired", "fired": True, "detail": f"Pullback hit: LTP ₹{ltp:.2f} <= ₹{val:.2f}"}
+        return {"status": "pending", "fired": False, "detail": f"Waiting LTP <= ₹{val if val is not None else rule.get('value')}{vol_note}"}
     if kind == "dma_reclaim":
-        dma_n = int(rule.get("dma") or 50)
-        dma_val = tech.get("dma_20" if dma_n == 20 else ("dma_200" if dma_n == 200 else "dma_50"))
-        if dma_val is not None and ltp is not None and float(ltp) > float(dma_val) and vol_ok:
-            return {"status": "fired", "fired": True, "detail": f"Reclaimed {dma_n}DMA (₹{float(ltp):.2f} > ₹{float(dma_val):.2f})" + (f" vol {float(vol_r):.2f}x" if min_vr is not None and vol_r is not None else "")}
-        return {"status": "pending", "fired": False, "detail": f"Waiting reclaim of {dma_n}DMA"}
+        try:
+            dma_n = int(rule.get("dma") or 50)
+        except (TypeError, ValueError):
+            dma_n = 50
+        if dma_n not in (20, 50, 200):
+            dma_n = 50
+        dma_val = _safe_float(tech.get("dma_20" if dma_n == 20 else ("dma_200" if dma_n == 200 else "dma_50")))
+        if dma_val is not None and ltp is not None and ltp > dma_val and vol_ok:
+            return {"status": "fired", "fired": True, "detail": f"Reclaimed {dma_n}DMA (₹{ltp:.2f} > ₹{dma_val:.2f}){suffix_vol}"}
+        return {"status": "pending", "fired": False, "detail": f"Waiting reclaim of {dma_n}DMA{vol_note}"}
     if kind == "rsi_above":
-        val = rule.get("value")
-        rsi = tech.get("rsi_14")
-        if val is not None and rsi is not None and float(rsi) >= float(val):
-            return {"status": "fired", "fired": True, "detail": f"RSI {float(rsi):.1f} >= {float(val):.1f}"}
-        return {"status": "pending", "fired": False, "detail": f"Waiting RSI >= {val}"}
+        val = _safe_float(rule.get("value"))
+        rsi = _safe_float(tech.get("rsi_14"))
+        if val is not None and rsi is not None and rsi >= val and vol_ok:
+            return {"status": "fired", "fired": True, "detail": f"RSI {rsi:.1f} >= {val:.1f}{suffix_vol}"}
+        return {"status": "pending", "fired": False, "detail": f"Waiting RSI >= {val if val is not None else rule.get('value')}{vol_note}"}
     if kind == "rsi_below":
-        val = rule.get("value")
-        rsi = tech.get("rsi_14")
-        if val is not None and rsi is not None and float(rsi) <= float(val):
-            return {"status": "fired", "fired": True, "detail": f"RSI {float(rsi):.1f} <= {float(val):.1f}"}
-        return {"status": "pending", "fired": False, "detail": f"Waiting RSI <= {val}"}
+        val = _safe_float(rule.get("value"))
+        rsi = _safe_float(tech.get("rsi_14"))
+        if val is not None and rsi is not None and rsi <= val and vol_ok:
+            return {"status": "fired", "fired": True, "detail": f"RSI {rsi:.1f} <= {val:.1f}{suffix_vol}"}
+        return {"status": "pending", "fired": False, "detail": f"Waiting RSI <= {val if val is not None else rule.get('value')}{vol_note}"}
     if kind == "macd_positive":
-        macd = tech.get("macd")
-        sig = tech.get("macd_signal")
-        if macd is not None and (float(macd) > 0.0 or (sig is not None and float(macd) > float(sig))) and vol_ok:
-            suffix = f" (vol {float(vol_r):.2f}x)" if min_vr is not None and vol_r is not None else ""
-            return {"status": "fired", "fired": True, "detail": f"MACD turned positive ({float(macd):.2f}){suffix}"}
-        return {"status": "pending", "fired": False, "detail": "Waiting MACD > 0 or above signal" + (f" with vol >= {min_vr}x" if min_vr is not None else "")}
+        macd = _safe_float(tech.get("macd"))
+        sig = _safe_float(tech.get("macd_signal"))
+        if macd is not None and (macd > 0.0 or (sig is not None and macd > sig)) and vol_ok:
+            return {"status": "fired", "fired": True, "detail": f"MACD turned positive ({macd:.2f}){suffix_vol}"}
+        return {"status": "pending", "fired": False, "detail": "Waiting MACD > 0 or above signal" + (f" with vol >= {min_vr}x" if vol_active else "") + vol_note}
     if kind == "vol_ratio_above":
-        val = rule.get("value")
-        if val is not None and vol_r is not None and float(vol_r) >= float(val):
-            return {"status": "fired", "fired": True, "detail": f"Volume {float(vol_r):.2f}x >= {float(val):.2f}x"}
-        return {"status": "pending", "fired": False, "detail": f"Waiting vol >= {val}x"}
+        val = _safe_float(rule.get("value"))
+        if val is not None and vol_r is not None and vol_r >= val and vol_ok:
+            return {"status": "fired", "fired": True, "detail": f"Volume {vol_r:.2f}x >= {val:.2f}x"}
+        return {"status": "pending", "fired": False, "detail": f"Waiting vol >= {val if val is not None else rule.get('value')}x{vol_note}"}
     if kind == "rs_1m_positive":
-        rs1 = tech.get("rs_vs_nifty_1m")
-        if rs1 is not None and float(rs1) >= 0.0:
-            return {"status": "fired", "fired": True, "detail": f"RS1M vs NIFTY turned positive ({float(rs1):+.1f}%)"}
-        return {"status": "pending", "fired": False, "detail": "Waiting RS1M >= 0%"}
+        rs1 = _safe_float(tech.get("rs_vs_nifty_1m"))
+        if rs1 is not None and rs1 >= 0.0 and vol_ok:
+            return {"status": "fired", "fired": True, "detail": f"RS1M vs NIFTY turned positive ({rs1:+.1f}%)"}
+        return {"status": "pending", "fired": False, "detail": f"Waiting RS1M >= 0%{vol_note}"}
     return {"status": "unsupported", "fired": False, "detail": f"Unsupported trigger kind: {kind}"}
 
 
 def _peak_since(candles: list[dict[str, Any]], entry_date: str | None) -> float | None:
-    if not candles or not entry_date:
+    if not candles or not entry_date or not str(entry_date).strip():
         return None
-    post = [float(c["close"]) for c in candles if c["date"] >= entry_date]
+    entry_day = str(entry_date).strip()[:10]
+    post = [
+        float(c["close"])
+        for c in candles
+        if str(c.get("date") or "").strip()[:10] >= entry_day
+    ]
     return round(max(post), 2) if post else None
 
 
@@ -514,7 +546,8 @@ def evaluate_position_state(
     alert_eligible = False
 
     if candidate != cur_state:
-        same_bar = bool(position.get("last_eod_date")) and str(position.get("last_eod_date")) == str(last_eod_date)
+        prev_eod_day = str(position.get("last_eod_date") or "").strip()[:10]
+        same_bar = bool(prev_eod_day) and prev_eod_day == str(last_eod_date or "").strip()[:10]
         required_streak = 1 if (immediate_risk or candidate == "STALE_REVIEW") else 2
         if same_bar and required_streak > 1:
             # Never double-count the same trading day's candle when checked twice
@@ -566,10 +599,8 @@ class BenchTracker:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._ensure_schema()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=15.0)
-        conn.row_factory = sqlite3.Row
-        return conn
+    def _connect(self):
+        return open_db(self.db_path, timeout=15.0)
 
     def _ensure_schema(self) -> None:
         with self._connect() as conn:
@@ -682,6 +713,10 @@ class BenchTracker:
             for r in rows:
                 tk = str(r["ticker"] or "").strip().upper()
                 if not tk or tk in seen:
+                    continue
+                thread_id = str(r["thread_id"] or "").strip() if "thread_id" in r.keys() else ""
+                regime = str(r["regime"] or "").strip().upper() if "regime" in r.keys() else ""
+                if regime == "MANUAL_SINGLE" or thread_id.lower().startswith("single_"):
                     continue
                 seen.add(tk)
                 action = str(r["action"] or "")
@@ -926,9 +961,18 @@ class BenchTracker:
         send_telegram: bool = False,
         now_ist: datetime | None = None,
         as_of: date | None = None,
+        tickers: list[str] | set[str] | None = None,
     ) -> dict[str, Any]:
-        """Evaluate all active positions against completed EOD candles (0 LLM tokens)."""
+        """Evaluate active positions (or an explicit `tickers` subset) against completed EOD candles (0 LLM tokens)."""
         today = as_of or date.today()
+        all_active = self.list_positions(include_archived=False)
+        if tickers is not None:
+            wanted = {str(t).strip().upper() for t in tickers if str(t).strip()}
+            active = [p for p in all_active if str(p.get("ticker") or "").strip().upper() in wanted]
+            if not active:
+                return {"status": "ok", "checked": 0, "total_active": 0, "transitions": [], "alerts": [], "errors": []}
+        else:
+            active = all_active
         cache = TTLCache()
         fetch = candle_fetcher or (lambda key: upstox_data.fetch_daily_candles(key, days=365, cache=cache))
         if resolver is not None:
@@ -950,10 +994,9 @@ class BenchTracker:
                         "# Tracking Bench Alert\n\nUpstox daily token expired (`auth_expired`). Refresh `UPSTOX_ACCESS_TOKEN` in `.env` so EOD checks resume.",
                         send_telegram=True,
                     )
-                return {"status": "auth_expired", "checked": 0, "total_active": len(self.list_positions(include_archived=False)), "transitions": [], "alerts": [], "errors": []}
+                return {"status": "auth_expired", "checked": 0, "total_active": len(active), "transitions": [], "alerts": [], "errors": []}
             nifty_candles = n_candles
 
-        active = self.list_positions(include_archived=False)
         transitions: list[dict[str, Any]] = []
         alerts: list[dict[str, Any]] = []
         errors: list[dict[str, str]] = []
@@ -1106,6 +1149,28 @@ class BenchTracker:
         }
 
 
+def _stale_bar_warning(latest_bar_date: str | None, now_ist: datetime | None = None) -> str:
+    """Return a [STALE_BAR] warning on weekdays >= 19:00 IST when latest bar is before today."""
+    latest = str(latest_bar_date or "").strip()[:10]
+    if not latest:
+        return ""
+    ist = timezone(timedelta(hours=5, minutes=30))
+    if now_ist is None:
+        now = datetime.now(ist)
+    elif now_ist.tzinfo is not None:
+        now = now_ist.astimezone(ist)
+    else:
+        now = now_ist.replace(tzinfo=ist)
+    today_str = now.date().isoformat()
+    if now.weekday() < 5 and now.hour >= 19 and latest < today_str:
+        return (
+            f"[STALE_BAR] Local IST is {now:%Y-%m-%d %H:%M} (weekday >= 19:00) "
+            f"but latest NIFTY 50 bar is {latest} (< {today_str}). "
+            "Upstox EOD bar may be delayed or today may be an NSE holiday."
+        )
+    return ""
+
+
 def _detect_current_regime() -> str:
     try:
         ext = external_sentiment.fetch_external_sentiment()
@@ -1137,8 +1202,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     bt = BenchTracker()
+    newly_enrolled: list[str] = []
     if args.sync:
-        print("[bench] sync:", json.dumps(bt.sync_from_journal()))
+        sync_res = bt.sync_from_journal()
+        newly_enrolled = [str(t).strip().upper() for t in (sync_res.get("enrolled") or []) if str(t).strip()]
+        print("[bench] sync:", json.dumps(sync_res))
     if args.backfill_rules:
         print("[bench] backfill_rules:", json.dumps(bt.backfill_trigger_rules()))
     if args.buy:
@@ -1149,14 +1217,29 @@ def main(argv: list[str] | None = None) -> int:
         print("[bench] archive:", json.dumps(bt.apply_user_action(args.archive, "archive", note=args.note)))
     if args.check:
         gate = None
+        target_tickers: list[str] | None = None
         if args.skip_if_unchanged:
             gate = upstox_data.check_market_session_changed(scope="bench")
             print(f"[market_gate] {gate['reason']}")
+            stale_warn = _stale_bar_warning(gate.get("latest_bar_date"))
+            if stale_warn:
+                print(stale_warn)
             if gate.get("changed") is False:
-                return 0
-        res = bt.run_check(regime_stance=_detect_current_regime(), send_telegram=args.telegram)
+                if newly_enrolled:
+                    print(
+                        f"[market_gate] Bar unchanged, but evaluating {len(newly_enrolled)} "
+                        f"newly enrolled ticker(s): {', '.join(newly_enrolled)}"
+                    )
+                    target_tickers = newly_enrolled
+                else:
+                    return 0
+        res = bt.run_check(
+            regime_stance=_detect_current_regime(),
+            send_telegram=args.telegram,
+            tickers=target_tickers,
+        )
         print("[bench] check:", json.dumps(res, indent=2))
-        if res.get("status") == "ok" and gate and gate.get("latest_bar_date"):
+        if res.get("status") == "ok" and gate and gate.get("latest_bar_date") and target_tickers is None:
             upstox_data.mark_market_session_seen("bench", gate["latest_bar_date"], close=gate.get("latest_close"))
         if res.get("status") == "auth_expired":
             return 2
@@ -1186,8 +1269,7 @@ def get_bench_exposure_summary(
     if not fp.exists():
         return empty
     try:
-        with sqlite3.connect(str(fp), timeout=10.0) as conn:
-            conn.row_factory = sqlite3.Row
+        with open_db(fp, timeout=10.0) as conn:
             tbl = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tracked_positions'"
             ).fetchone()

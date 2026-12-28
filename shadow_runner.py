@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 import config
+from tl_tools.core.db import open_db
 from tl_tools.core.divergence import compute_pit_velocities, evaluate_divergence_archetypes
 from tl_tools.core.pit import PITStore
 
@@ -33,8 +34,7 @@ def load_latest_track_a_entries(journal_db: Path | str | None = None, limit: int
     db = Path(journal_db) if journal_db is not None else DEFAULT_JOURNAL_DB
     if not db.is_file():
         return None, []
-    with sqlite3.connect(str(db)) as conn:
-        conn.row_factory = sqlite3.Row
+    with open_db(db) as conn:
         row = conn.execute(
             "SELECT thread_id FROM journal_entries ORDER BY id DESC LIMIT 1"
         ).fetchone()
