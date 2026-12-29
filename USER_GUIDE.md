@@ -10,6 +10,18 @@
 - **UI**: **Journal & Edge** shows **Discovery Calibration** (axis IC / lens expectancy) and **Thesis Calibration & Promotion Gate** (Brier/ECE/EV IC/net expectancy, criteria, blocking reasons, stale/warnings, reliability/quantile summaries, outcomes by horizon, review-only proposals, and thesis-detail matured outcomes). The refresh button asks for confirmation and runs **local-only** by default (no network); `POST /api/calibration/refresh` accepts `allow_network=true` as explicit opt-in. Proposals never auto-apply.
 - **Paper mode**: `calibration.json` stays `PRIOR_ONLY` until >=30 matured theses with Brier beating baseline and ECE <=0.10; the paper gate requires >=30 minimum and 100 full target plus all statistical criteria for `PROMOTABLE`. Flags (`ENABLE_EV_SIZING`, `DECISION_POLICY`, `ENABLE_CALIBRATED_PROBABILITIES`) are human-only edits after `PROMOTABLE` and remain OFF/legacy by default. NIFTY 500 benchmark is a price-index proxy (not official TRI).
 
+## Automated Outcome Maturation (Phase 8)
+
+- **CLI**: `python run_maturation.py --offline` (default; skips journal network work) or `python run_maturation.py --online` (bounded read-only Upstox fetch; token from `.env`). Options: `--as-of YYYY-MM-DD`, `--horizons 30 90 180 365`, `--no-save`, `--no-journal`, `--json`.
+- **Script/task**: `.\run_maturation.ps1 -Offline` or `.\run_maturation.ps1 -RegisterWeekdayTask` (registers `TrendlyneOutcomeMaturation`, Mon–Fri 16:15). Writes `data/maturation_status.json`, reports in `exports/`, and logs to `exports/maturation_runs.log`.
+- **Safety**: zero LLM tokens; never mutates watchlists/portfolio/config; writes only outcome tables + calibration/report/status; read-only GETs unchanged. Scheduler card in **Portfolio & Auth** lists the allowlisted task.
+
+## Valuation & Forensics (Phase 9)
+
+- Each finalist bundle now carries deterministic `valuation` (two-stage earnings-multiple scenario model, reverse-implied growth, peer-relative PE/ROE/ROCE/growth, expected upside, explicit proxy warnings) and `forensics` (Piotroski, leverage, pledge, Sloan, Altman, profit divergence, deceleration, ROE reversion, missing/coverage).
+- Signal Cards show `VALUATION:` and `FORENSICS:` lines; Critical forensic flags hard-cap actionable picks to `VERIFY_GAP` (or `ALERT_ONLY`); reports include `- **Valuation**:` and `- **Forensics**:` lines; `journal_entries` persists `valuation_json`/`forensics_json` and Dossier/Journal endpoints expose them via existing journal rows.
+- v1 valuation is explicitly an **earnings-power proxy**, not a full FCFF DCF (OCF/capex not yet reliably present); `valuation.compute_fcff_dcf` is available once cash-flow inputs exist. Always check the `warnings`/`coverage_pct`/`confidence` fields before relying on a valuation.
+
 ## 1. Pre-Flight Check (Run Before Every Session)
 
 > **1-Click Option (Recommended)**: Double-click **`setup_system.bat`** — it checks Python, `.env`, required packages, launches Trendlyne debug Chrome (`127.0.0.1:9222`), validates/refreshes your daily Upstox token via masked prompt (`upstox_auth.py`), syncs `Tracking Bench`, starts the local UI (`http://127.0.0.1:8765`), and prints a live health summary.
@@ -274,7 +286,7 @@ Get-ScheduledTask -TaskName "TrendlynePlatformScout" | Get-ScheduledTaskInfo
 ```powershell
 python -m pytest -q
 ```
-Expected baseline: **`598 passed, 2 warnings`** (covers `tests/` and `tl_tools/approved/`, workspace + clean clone). Follow [TESTING_STRATEGY.md](TESTING_STRATEGY.md) for any coding changes.
+Expected baseline: **`672 passed, 2 warnings`** (covers `tests/` and `tl_tools/approved/`, workspace + clean clone). Follow [TESTING_STRATEGY.md](TESTING_STRATEGY.md) for any coding changes.
 
 ### One-Click Full Analysis (`http://127.0.0.1:8765`)
 Click **`Run Full Analysis`** at the top of the left sidebar (visible on every tab) after **`16:00 IST`** on trading days. It runs strictly in safe **`dry_run=True` + `report_only=True`** mode (zero Trendlyne watchlist writes):

@@ -434,9 +434,20 @@ def _list_thread_ids() -> list[str]:
 
 
 def _safe_json(obj: Any) -> Any:
-    """Convert any LangGraph/datetime/non-JSON values safely."""
+    """Convert any LangGraph/datetime/non-JSON/non-finite values safely."""
+    def _finite(x: Any) -> Any:
+        if isinstance(x, bool) or x is None:
+            return x
+        if isinstance(x, float):
+            return x if math.isfinite(x) else None
+        if isinstance(x, dict):
+            return {str(k): _finite(v) for k, v in x.items()}
+        if isinstance(x, (list, tuple)):
+            return [_finite(v) for v in x]
+        return x
+
     try:
-        return json.loads(json.dumps(obj, default=str, ensure_ascii=False))
+        return json.loads(json.dumps(_finite(obj), default=str, ensure_ascii=False, allow_nan=False))
     except Exception:
         return str(obj)
 
@@ -3828,11 +3839,16 @@ _ALLOWED_TASKS = {
         "register_args": ["-Dynamic", "-StageTop", "1", "-RegisterWeeklyTask"],
         "schedule": "Sundays 10:00 IST",
     },
+    "TrendlyneOutcomeMaturation": {
+        "script": "run_maturation.ps1",
+        "register_args": ["-RegisterWeekdayTask"],
+        "schedule": "Mon-Fri 16:15 IST",
+    },
 }
 
 
 class SchedulerActionRequest(BaseModel):
-    task: Literal["TrendlyneBenchTracker", "TrendlynePlatformScout"]
+    task: Literal["TrendlyneBenchTracker", "TrendlynePlatformScout", "TrendlyneOutcomeMaturation"]
     confirm: bool = False
 
 
@@ -3866,12 +3882,12 @@ class CacheClearRequest(BaseModel):
 
 @app.get("/api/scheduler")
 def api_get_scheduler():
-    """Read-only status of the two allowlisted Windows Scheduled Tasks."""
+    """Read-only status of the allowlisted Windows Scheduled Tasks."""
     import subprocess
 
     ps_cmd = (
         "$out = @(); "
-        "foreach ($name in @('TrendlyneBenchTracker','TrendlynePlatformScout')) { "
+        "foreach ($name in @('TrendlyneBenchTracker','TrendlynePlatformScout','TrendlyneOutcomeMaturation')) { "
         "  $t = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue; "
         "  if ($null -eq $t) { "
         "    $out += [pscustomobject]@{ TaskName=$name; Exists=$false; State='NOT_REGISTERED'; LastRunTime=''; LastTaskResult=''; NextRunTime='' } "

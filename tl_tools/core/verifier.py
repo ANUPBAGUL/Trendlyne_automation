@@ -259,12 +259,33 @@ def verify_evaluation(
     combined_text = " ".join(claim_texts)
 
     # 1. Numeric grounding (±1% relative tolerance with absolute floor)
+    # Stock evidence is always allowed; market/macro context numbers only ground
+    # claims whose line cites a market source tag (prevents timestamps/free text
+    # from silently grounding arbitrary stock metrics).
+    _MARKET_SOURCES = frozenset({
+        "global_macro", "market_pulse", "external_sentiment", "participants_oi",
+        "equi_sector_breadth", "industry_results", "group_insider", "market_events",
+    })
+    stock_evidence = {
+        k: v for k, v in evidence_bundle.items()
+        if k not in ("market_context", "global_macro")
+    }
     evidence_nums: list[float] = []
-    _collect_numbers(evidence_bundle, evidence_nums)
+    _collect_numbers(stock_evidence, evidence_nums)
+    market_nums: list[float] = []
+    _collect_numbers(
+        evidence_bundle.get("market_context")
+        or evidence_bundle.get("global_macro")
+        or {},
+        market_nums,
+    )
     unverified_nums: list[float] = []
-    for num in _extract_claimed_numbers(combined_text):
-        if not _matches_any(num, evidence_nums, abs_tol=tolerance, rel_tol=rel_tolerance):
-            unverified_nums.append(num)
+    for line in claim_texts:
+        tags = {m.group(1).lower() for m in _SOURCE_TAG_RE.finditer(line or "")}
+        allowed_nums = evidence_nums + (market_nums if (tags & _MARKET_SOURCES) else [])
+        for num in _extract_claimed_numbers(line):
+            if not _matches_any(num, allowed_nums, abs_tol=tolerance, rel_tol=rel_tolerance):
+                unverified_nums.append(num)
     unverified_nums = list(dict.fromkeys(unverified_nums))
 
     # 2. Source-tag verification
@@ -309,6 +330,10 @@ def verify_evaluation(
     red_flags = evidence_bundle.get("red_flags") or []
     flag_codes = {f.get("code") for f in red_flags}
     has_critical_flag = any(f.get("severity") == "critical" for f in red_flags)
+    forensic_obj = evidence_bundle.get("forensics") if isinstance(evidence_bundle.get("forensics"), dict) else {}
+    forensic_flags = [f for f in (forensic_obj.get("flags") or []) if isinstance(f, dict)]
+    forensic_critical = [f for f in forensic_flags if str(f.get("severity") or "").lower() == "critical"]
+    forensic_has_critical = bool(forensic_obj.get("has_critical")) or bool(forensic_critical)
     snap_obj = evidence_bundle.get("snapshot") or {}
     snap_url = str(snap_obj.get("url", ""))
     snap_url_valid = bool(re.search(r"/equity/\d+/", snap_url, re.I))
@@ -320,33 +345,49 @@ def verify_evaluation(
 
     gate_reasons: list[str] = []
     capped_target: str | None = None
+    _cap_rank = {
+        "TRACK_WAIT_FOR_ENTRY": 1, "ALERT_ONLY": 1,
+        "VERIFY_GAP": 2,
+        "NO_ACTION": 3, "PASS": 3, "SKIP": 3,
+    }
+
+    def _cap(new_target: str) -> None:
+        nonlocal capped_target
+        if capped_target is None or _cap_rank.get(new_target, 0) > _cap_rank.get(capped_target, 0):
+            capped_target = new_target
 
     if critic_result:
         if critic_result.get("is_value_trap") or critic_result.get("entry_verdict") == "REJECT":
             gate_reasons.append("critic_rejected_or_value_trap")
-            capped_target = "PASS" if is_v3_label else "ALERT_ONLY"
+            _cap("PASS" if is_v3_label else "ALERT_ONLY")
         elif critic_result.get("entry_verdict") == "DOWNGRADE_TO_WAIT":
             gate_reasons.append("critic_downgrade_to_wait")
-            capped_target = capped_target or ("TRACK_WAIT_FOR_ENTRY" if is_v3_label else "ALERT_ONLY")
+            _cap("TRACK_WAIT_FOR_ENTRY" if is_v3_label else "ALERT_ONLY")
 
     if "EARNINGS_QUALITY_LOW" in flag_codes or "HIGH_PROMOTER_PLEDGE" in flag_codes:
         gate_reasons.append("earnings_quality_or_pledge_flag")
-        capped_target = capped_target or ("VERIFY_GAP" if is_v3_label else "ALERT_ONLY")
+        _cap("VERIFY_GAP" if is_v3_label else "ALERT_ONLY")
+    if forensic_has_critical:
+        _fc_codes = [str(f.get("code") or "unknown") for f in forensic_critical if f.get("code")]
+        if not _fc_codes:
+            _fc_codes = ["has_critical_true"]
+        gate_reasons.append("forensic_critical=" + ",".join(_fc_codes[:4]))
+        _cap("VERIFY_GAP" if is_v3_label else "ALERT_ONLY")
 
     if unverified_nums:
         gate_reasons.append(f"unverified_numbers={unverified_nums}")
-        capped_target = capped_target or ("VERIFY_GAP" if is_v3_label else "ALERT_ONLY")
+        _cap("VERIFY_GAP" if is_v3_label else "ALERT_ONLY")
     if invalid_sources:
         gate_reasons.append(f"invalid_sources={invalid_sources}")
-        capped_target = capped_target or ("VERIFY_GAP" if is_v3_label else "ALERT_ONLY")
+        _cap("VERIFY_GAP" if is_v3_label else "ALERT_ONLY")
     if contradictions:
         gate_reasons.append(f"contradictions={len(contradictions)}")
-        capped_target = capped_target or ("VERIFY_GAP" if is_v3_label else "ALERT_ONLY")
+        _cap("VERIFY_GAP" if is_v3_label else "ALERT_ONLY")
     if not has_verified_snapshot:
         gate_reasons.append(
             "snapshot_parse_empty" if snap_url_valid else "missing_verified_snapshot"
         )
-        capped_target = capped_target or ("VERIFY_GAP" if is_v3_label else "ALERT_ONLY")
+        _cap("VERIFY_GAP" if is_v3_label else "ALERT_ONLY")
     if critic_unavailable:
         gate_reasons.append("critic_unavailable")
         if capped_target != "PASS":
@@ -507,6 +548,7 @@ def verify_evaluation(
         "missing_verified_snapshot": not has_verified_snapshot,
         "snapshot_parse_empty": bool(snap_url_valid and not has_verified_snapshot),
         "critical_red_flag": has_critical_flag,
+        "forensic_critical_flags": ([str(f.get("code") or "") for f in forensic_critical if f.get("code")] or (["has_critical_true"] if forensic_has_critical else [])),
         "gate_reasons": gate_reasons,
         "action_downgraded": action_downgraded,
         "original_action": orig_action,

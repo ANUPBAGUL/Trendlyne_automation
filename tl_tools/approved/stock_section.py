@@ -17,6 +17,7 @@ Strictly read-only, single temp tab, polite pause, AuthRequiredError fail-fast.
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any, Literal
 
@@ -197,31 +198,57 @@ def shareholding_to_metrics(sec_data: dict[str, Any] | None) -> dict[str, float]
     return out
 
 
+def _apply_financial_line_metrics(ln: str, metrics: dict[str, float]) -> None:
+    """Parse one financial highlight line into YoY growth + absolute Rs Cr levels (incl. losses)."""
+    low = (ln or "").lower()
+    m_pct = re.search(r"growth\s+of\s+([+-]?\d+(?:\.\d+)?)\s*%\s*yoy", low)
+    if m_pct:
+        val = float(m_pct.group(1))
+        if math.isfinite(val):
+            for cond, key in (
+                ("quarterly revenue", "revenue_yoy_pct"),
+                ("quarterly net profit", "pat_yoy_pct"),
+                ("annual revenue", "annual_revenue_yoy_pct"),
+                ("annual net profit", "annual_pat_yoy_pct"),
+            ):
+                if cond in low and key not in metrics:
+                    metrics[key] = val
+                    break
+    m_abs = re.search(r"is\s+(?:rs\.?\s*)?(\(?[+-]?\s*[\d,]+(?:\.\d+)?\)?)\s*cr", low)
+    if m_abs:
+        raw_amt = m_abs.group(1).replace(",", "").replace(" ", "")
+        neg = raw_amt.startswith("(") and raw_amt.endswith(")")
+        try:
+            amt = float(raw_amt.strip("()+-") or "0")
+            if neg or raw_amt.startswith("-"):
+                amt = -abs(amt)
+            if not math.isfinite(amt):
+                return
+        except ValueError:
+            return
+        for cond, key in (
+            ("quarterly revenue", "quarterly_revenue_cr"),
+            ("quarterly net profit", "quarterly_pat_cr"),
+            ("annual revenue", "annual_revenue_cr"),
+            ("annual net profit", "annual_pat_cr"),
+        ):
+            if cond in low and key not in metrics:
+                metrics[key] = amt
+                break
+
+
 def parse_financials_text(body_text: str, *, max_chars: int = 1200) -> dict[str, Any]:
-    """Extract YoY quarterly/annual revenue & profit sentences + numeric YoY metrics."""
+    """Extract YoY quarterly/annual revenue & profit sentences + numeric YoY/level metrics."""
     lines = _clean_lines(body_text)
     highlights: list[str] = []
     metrics: dict[str, float] = {}
     for ln in lines:
         low = ln.lower()
-        if (
-            ("quarterly revenue" in low or "quarterly net profit" in low or "annual revenue" in low or "annual net profit" in low)
-            and "growth of" in low
-            and len(ln) <= 180
-        ):
+        has_metric_line = ("quarterly revenue" in low or "quarterly net profit" in low or "annual revenue" in low or "annual net profit" in low)
+        if has_metric_line and (("growth of" in low) or ("is rs" in low and "cr" in low) or ("is rs." in low and "cr" in low)) and len(ln) <= 180:
             if ln not in highlights:
                 highlights.append(ln)
-            m_pct = re.search(r"growth\s+of\s+([+-]?\d+(?:\.\d+)?)\s*%\s*yoy", low)
-            if m_pct:
-                val = float(m_pct.group(1))
-                if "quarterly revenue" in low and "revenue_yoy_pct" not in metrics:
-                    metrics["revenue_yoy_pct"] = val
-                elif "quarterly net profit" in low and "pat_yoy_pct" not in metrics:
-                    metrics["pat_yoy_pct"] = val
-                elif "annual revenue" in low and "annual_revenue_yoy_pct" not in metrics:
-                    metrics["annual_revenue_yoy_pct"] = val
-                elif "annual net profit" in low and "annual_pat_yoy_pct" not in metrics:
-                    metrics["annual_pat_yoy_pct"] = val
+            _apply_financial_line_metrics(ln, metrics)
         if len(highlights) >= 6:
             break
 
@@ -240,30 +267,23 @@ def parse_financials_text(body_text: str, *, max_chars: int = 1200) -> dict[str,
 
 
 def financials_to_metrics(sec_data: dict[str, Any] | None) -> dict[str, float]:
-    """Return numeric YoY financial metrics, backfilling old cache payloads from highlights."""
+    """Return numeric YoY/level financial metrics, backfilling old cache payloads from highlights."""
     if not isinstance(sec_data, dict):
         return {}
     raw_metrics = sec_data.get("metrics")
+    metrics: dict[str, float] = {}
     if isinstance(raw_metrics, dict) and raw_metrics:
-        return {str(k): float(v) for k, v in raw_metrics.items() if isinstance(v, (int, float))}
+        for k, v in raw_metrics.items():
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                continue
+            fv = float(v)
+            if math.isfinite(fv):
+                metrics[str(k)] = fv
     lines = [str(x) for x in (sec_data.get("highlights") or []) if str(x).strip()]
     if not lines and sec_data.get("summary"):
         lines = [s.strip() for s in str(sec_data["summary"]).split("|") if s.strip()]
-    metrics: dict[str, float] = {}
     for ln in lines:
-        low = ln.lower()
-        m_pct = re.search(r"growth\s+of\s+([+-]?\d+(?:\.\d+)?)\s*%\s*yoy", low)
-        if not m_pct:
-            continue
-        val = float(m_pct.group(1))
-        if "quarterly revenue" in low and "revenue_yoy_pct" not in metrics:
-            metrics["revenue_yoy_pct"] = val
-        elif "quarterly net profit" in low and "pat_yoy_pct" not in metrics:
-            metrics["pat_yoy_pct"] = val
-        elif "annual revenue" in low and "annual_revenue_yoy_pct" not in metrics:
-            metrics["annual_revenue_yoy_pct"] = val
-        elif "annual net profit" in low and "annual_pat_yoy_pct" not in metrics:
-            metrics["annual_pat_yoy_pct"] = val
+        _apply_financial_line_metrics(ln, metrics)
     return metrics
 
 

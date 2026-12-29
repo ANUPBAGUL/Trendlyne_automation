@@ -3633,6 +3633,15 @@ async function renderGuideView() {
       cta: "Manage Scheduler",
     },
     {
+      done: Boolean(tasksByName.TrendlyneOutcomeMaturation?.Exists),
+      title: "Weekday Outcome Maturation (TrendlyneOutcomeMaturation, Mon-Fri 16:15)",
+      detail: tasksByName.TrendlyneOutcomeMaturation?.Exists
+        ? `Registered (${tasksByName.TrendlyneOutcomeMaturation.State}) - matures candidate/thesis outcomes & recalibrates (0 LLM tokens, no watchlist writes).`
+        : "Not registered. Click Register in Portfolio & Auth.",
+      go: "portfolio",
+      cta: "Manage Scheduler",
+    },
+    {
       done: hasLiquidTwins,
       title: "Run the 3 Backtestable Twin Queries on Trendlyne (All NSE · 12M/6M/3M)",
       detail: hasLiquidTwins

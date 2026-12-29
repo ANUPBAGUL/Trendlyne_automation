@@ -39,6 +39,7 @@ from tl_tools.core.rules import (
 )
 from tl_tools.core.scoring import apply_quant_layer, compute_quant_score
 from tl_tools.core.verifier import verify_batch
+from tl_tools.core import valuation as valuation_mod
 
 
 def _format_single_report_md(result: dict[str, Any]) -> str:
@@ -152,6 +153,42 @@ def _format_single_report_md(result: dict[str, Any]) -> str:
             f"- Passed: `{ver.get('passed')}` | Downgraded: `{ver.get('action_downgraded')}` | "
             f"Reasons: `{', '.join(ver.get('gate_reasons') or []) or 'none'}`"
         )
+    val = result.get("valuation") or {}
+    forensic = result.get("forensics") or {}
+    if val or forensic:
+        lines.extend(["", "## Valuation & Forensics"])
+    if val:
+        peer = val.get("peer_relative") if isinstance(val.get("peer_relative"), dict) else {}
+        up_txt = f"{val['expected_upside_pct']:+.2f}%" if isinstance(val.get("expected_upside_pct"), (int, float)) else "n/a"
+        disc_txt = f"{peer['pe_discount_pct']:+.1f}%" if isinstance(peer.get("pe_discount_pct"), (int, float)) else "n/a"
+        bits = [
+            f"`{val.get('verdict', 'INSUFFICIENT')}`",
+            f"method {val.get('method', 'n/a')}",
+            f"upside {up_txt}",
+            f"PE vs industry {disc_txt}",
+            f"conf {val.get('confidence', 'LOW')}",
+            f"cov {val.get('coverage_pct', 0)}%",
+        ]
+        if val.get("missing"):
+            bits.append(f"missing: {', '.join(str(x) for x in val['missing'][:5])}")
+        if val.get("warnings"):
+            bits.append(f"caveat: {str(val['warnings'][0])[:140]}")
+        lines.append("- **Valuation**: " + " | ".join(bits))
+    if forensic:
+        fl = ", ".join(
+            f"{f.get('code')}({f.get('severity')})"
+            for f in (forensic.get("flags") or [])
+            if isinstance(f, dict)
+        ) or "none"
+        fbits = [
+            f"status={forensic.get('status', '?')}",
+            f"cov={forensic.get('coverage_pct', 0)}%",
+            f"critical={bool(forensic.get('has_critical'))}",
+            f"flags={fl}",
+        ]
+        if forensic.get("missing"):
+            fbits.append(f"missing: {', '.join(str(x) for x in forensic['missing'][:5])}")
+        lines.append("- **Forensics**: " + " | ".join(fbits))
     warnings = result.get("warnings") or []
     if warnings:
         lines.extend(["", "## Warnings & Data Gaps"])
@@ -439,6 +476,28 @@ def research_single_stock(
     classification = classify_quality_and_timing(bundle, red_flags)
     bundle["red_flags"] = red_flags
     bundle["classification"] = classification
+    try:
+        bundle["forensics"] = valuation_mod.compute_forensics(bundle)
+        if str(bundle["forensics"].get("status") or "").upper() in ("OK", "PARTIAL"):
+            sources.append("forensics")
+    except Exception as exc:
+        bundle["forensics"] = {
+            "status": "INSUFFICIENT", "coverage_pct": 0.0, "checks": {}, "flags": [],
+            "positive_checks": [], "missing": ["forensics_error"], "has_critical": False,
+            "summary": f"forensics error:{type(exc).__name__}",
+        }
+        warnings.append(f"Forensics skipped ({type(exc).__name__}).")
+    try:
+        bundle["valuation"] = valuation_mod.compute_valuation(bundle)
+        if str(bundle["valuation"].get("status") or "").upper() == "OK":
+            sources.append("valuation")
+    except Exception as exc:
+        bundle["valuation"] = {
+            "status": "INSUFFICIENT", "verdict": "INSUFFICIENT", "confidence": "LOW",
+            "coverage_pct": 0.0, "missing": ["valuation_error"], "scenarios": [],
+            "expected_upside_pct": None, "warnings": [f"valuation error:{type(exc).__name__}"],
+        }
+        warnings.append(f"Valuation skipped ({type(exc).__name__}).")
 
     # 7. Analyst LLM + Critic LLM + Zero-Token Verifier
     evaluation: dict[str, Any] = {}
@@ -488,6 +547,8 @@ def research_single_stock(
                     "book_context": book_ctx,
                     "red_flags": red_flags,
                     "classification": classification,
+                    "valuation": bundle.get("valuation") or {},
+                    "forensics": bundle.get("forensics") or {},
                 }
             }
             hz_guidance = str(hz_profile.get("analyst_guidance") or "")
@@ -546,7 +607,7 @@ def research_single_stock(
                     )
                 )
                 c_hum = HumanMessage(
-                    content=f"Evaluate:\n{graph.wrap_untrusted_data({sym: {'eval': evaluation, 'metrics': metrics, 'financials': financials, 'shareholding': shareholding, 'upstox_tech': upstox_tech, 'surveillance': surveillance, 'upcoming_events': ue_list, 'book_context': book_ctx, 'red_flags': red_flags}})}"
+                    content=f"Evaluate:\n{graph.wrap_untrusted_data({sym: {'eval': evaluation, 'metrics': metrics, 'financials': financials, 'shareholding': shareholding, 'upstox_tech': upstox_tech, 'surveillance': surveillance, 'upcoming_events': ue_list, 'book_context': book_ctx, 'red_flags': red_flags, 'valuation': bundle.get('valuation') or {}, 'forensics': bundle.get('forensics') or {}}})}"
                 )
                 c_tracker = graph.LLMUsageTracker()
                 c_stats: dict[str, Any] = {}
@@ -575,6 +636,16 @@ def research_single_stock(
                     warnings.append("Critic review returned no assessment; actionable adds blocked.")
 
         if evaluation:
+            evaluation["valuation"] = bundle.get("valuation") or {}
+            evaluation["forensics"] = bundle.get("forensics") or {}
+            evaluation["valuation_verdict"] = str((bundle.get("valuation") or {}).get("verdict") or "")
+            evaluation["valuation_expected_upside_pct"] = (bundle.get("valuation") or {}).get("expected_upside_pct")
+            evaluation["valuation_coverage_pct"] = (bundle.get("valuation") or {}).get("coverage_pct")
+            evaluation["forensics_status"] = str((bundle.get("forensics") or {}).get("status") or "")
+            evaluation["forensic_flags"] = [
+                str(f.get("code")) for f in ((bundle.get("forensics") or {}).get("flags") or [])
+                if isinstance(f, dict) and f.get("code")
+            ]
             ver_evals, ver_results = verify_batch(
                 [evaluation],
                 {sym: bundle},
@@ -594,8 +665,15 @@ def research_single_stock(
         # In deterministic-only mode the transparent quant model is the verdict itself,
         # so score/action never contradict the displayed Quant Model line.
         has_crit = any(f.get("severity") == "critical" for f in red_flags)
+        forensic_critical = bool((bundle.get("forensics") or {}).get("has_critical")) or any(
+            isinstance(f, dict) and str(f.get("severity") or "").lower() == "critical"
+            for f in ((bundle.get("forensics") or {}).get("flags") or [])
+        )
         q_det = compute_quant_score(bundle, regime=active_regime, horizon=hz)
         act = str(q_det.get("quant_action") or ("VERIFY_GAP" if has_crit else "ALERT_ONLY"))
+        if forensic_critical and act in {"PRIORITY_WATCHLIST", "ADD_TO_WATCHLIST", "TRACK_WAIT_FOR_ENTRY"}:
+            act = "VERIFY_GAP"
+            has_crit = True
         score_det = max(1, min(10, int(q_det.get("quant_score") or 1)))
         evaluation = {
             "ticker": sym,
@@ -610,6 +688,16 @@ def research_single_stock(
             "revisit_trigger": "",
         }
         evaluation = _apply_single_quant(evaluation)
+        evaluation["valuation"] = bundle.get("valuation") or {}
+        evaluation["forensics"] = bundle.get("forensics") or {}
+        evaluation["valuation_verdict"] = str((bundle.get("valuation") or {}).get("verdict") or "")
+        evaluation["valuation_expected_upside_pct"] = (bundle.get("valuation") or {}).get("expected_upside_pct")
+        evaluation["valuation_coverage_pct"] = (bundle.get("valuation") or {}).get("coverage_pct")
+        evaluation["forensics_status"] = str((bundle.get("forensics") or {}).get("status") or "")
+        evaluation["forensic_flags"] = [
+            str(f.get("code")) for f in ((bundle.get("forensics") or {}).get("flags") or [])
+            if isinstance(f, dict) and f.get("code")
+        ]
 
     sizing = compute_deterministic_position_plan(bundle, active_regime, red_flags, eval_item=evaluation)
     now_iso = datetime.now().isoformat(timespec="seconds")
@@ -637,6 +725,8 @@ def research_single_stock(
         "top_pdf_excerpt": snapshot.get("top_pdf_excerpt", ""),
         "concall_highlights": snapshot.get("concall_highlights", []),
         "evaluation": evaluation,
+        "valuation": bundle.get("valuation") or {},
+        "forensics": bundle.get("forensics") or {},
         "verification": verification,
         "llm_usage": llm_usage,
         "bench_audit_updated": False,

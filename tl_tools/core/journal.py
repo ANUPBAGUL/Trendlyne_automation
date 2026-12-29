@@ -86,6 +86,8 @@ class ResearchJournal:
                 "ev_confidence": "TEXT DEFAULT ''",
                 "ev_per_unit_risk": "REAL",
                 "sizing_model": "TEXT DEFAULT ''",
+                "valuation_json": "TEXT DEFAULT '{}'",
+                "forensics_json": "TEXT DEFAULT '{}'",
             }
             for col_name, col_def in extra_cols.items():
                 if col_name not in cols:
@@ -231,10 +233,38 @@ class ResearchJournal:
                     "DELETE FROM journal_entries WHERE thread_id = ? AND ticker = ?",
                     (thread_id, ticker),
                 )
-            def _json_field(val: object, default: str = "[]") -> str:
-                if isinstance(val, (list, dict)):
-                    return json.dumps(val, ensure_ascii=False)
-                return str(val) if val not in (None, "") else default
+            def _json_field(val: object, default: str = "[]", max_chars: int = 16000) -> str:
+                if val in (None, ""):
+                    return default
+                if isinstance(val, str):
+                    try:
+                        val = json.loads(val)
+                    except Exception:
+                        return default
+                if not isinstance(val, (list, dict)):
+                    return default
+
+                def _finite(x: object) -> object:
+                    if isinstance(x, bool) or x is None:
+                        return x
+                    if isinstance(x, float):
+                        return x if x == x and x not in (float("inf"), float("-inf")) else None
+                    if isinstance(x, dict):
+                        return {str(k): _finite(v) for k, v in x.items()}
+                    if isinstance(x, (list, tuple)):
+                        return [_finite(v) for v in x]
+                    return x
+
+                try:
+                    raw = json.dumps(_finite(val), ensure_ascii=False, allow_nan=False)
+                except Exception:
+                    return default
+                if len(raw) > max_chars:
+                    return json.dumps(
+                        {"truncated": True, "preview": raw[: max(0, max_chars - 64)]},
+                        ensure_ascii=False,
+                    )[:max_chars]
+                return raw
 
             for e in entries:
                 norm_ticker = str(e.get("ticker", "")).upper()
@@ -251,8 +281,8 @@ class ResearchJournal:
                         gate_reasons_json, red_flags_json, lens_tags_json,
                         scorecard_json, evidence_confidence,
                         thesis_id, ev_return_pct, ev_excess_pct, ev_confidence,
-                        ev_per_unit_risk, sizing_model
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ev_per_unit_risk, sizing_model, valuation_json, forensics_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         thread_id,
@@ -299,6 +329,8 @@ class ResearchJournal:
                         str(e.get("ev_confidence") or ""),
                         e.get("ev_per_unit_risk"),
                         str(e.get("sizing_model") or ""),
+                        _json_field(e.get("valuation") or {}, "{}") if not isinstance(e.get("valuation_json"), str) or not e.get("valuation_json") else str(e.get("valuation_json")),
+                        _json_field(e.get("forensics") or {}, "{}") if not isinstance(e.get("forensics_json"), str) or not e.get("forensics_json") else str(e.get("forensics_json")),
                     ),
                 )
             conn.commit()
@@ -344,7 +376,9 @@ class ResearchJournal:
         """Return entries old enough for a 30/90/180/365-day outcome & thesis review."""
         ref = as_of or datetime.now()
         cutoff = (ref - timedelta(days=horizon_days)).isoformat(timespec="seconds")
-        with self._connect() as conn:
+        if not self.db_path.is_file():
+            return []
+        with self._connect_ro() as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM journal_entries

@@ -93,6 +93,40 @@ def test_single_stock_research_invalid_ticker_raises():
     raise AssertionError("Expected ValueError for empty sanitized ticker")
 
 
+def test_single_stock_research_valuation_forensics_parity(tmp_path: Path):
+    res = single_stock_research.research_single_stock(
+        "LOSECO",
+        horizon="long_term",
+        use_llm=False,
+        save_report=False,
+        persist_journal=False,
+        snapshot_fn=lambda t: {"ticker": t, "url": "https://trendlyne.com/equity/7/LOSECO/l/", "sector": "INDUSTRIALS"},
+        section_fn=lambda _u, sec: (
+            {
+                "status": "ok",
+                "summary": "Annual Net Profit is Rs -10 Cr which is growth of -120% YoY.",
+                "metrics": {"annual_pat_cr": -10.0, "quarterly_pat_cr": -2.0},
+            }
+            if sec == "financials"
+            else {}
+        ),
+        filings_fn=lambda _t: {"announcements": [], "risk_alerts": []},
+        upstox_fn=lambda _k: (_fake_candles(), "ok"),
+        journal_db=tmp_path / "j.db",
+    )
+    forensic_codes = {f["code"] for f in (res.get("forensics") or {}).get("flags") or []}
+    assert "FORENSIC_NEGATIVE_PROFIT" in forensic_codes
+    assert (res.get("forensics") or {}).get("has_critical") is True
+    assert (res.get("valuation") or {}).get("status") == "INSUFFICIENT"
+    assert res["evaluation"]["recommended_action"] not in {
+        "PRIORITY_WATCHLIST", "ADD_TO_WATCHLIST", "TRACK_WAIT_FOR_ENTRY"
+    }
+    assert "## Valuation & Forensics" in res["markdown"]
+    assert "FORENSIC_NEGATIVE_PROFIT" in res["markdown"]
+    # Failed/insufficient computations must not be advertised as citeable sources.
+    assert "valuation" not in res["sources"] and "forensics" not in res["sources"]
+
+
 def test_single_stock_research_guard_parity_and_deterministic_sizing(tmp_path: Path):
     res = single_stock_research.research_single_stock(
         "METALCO",

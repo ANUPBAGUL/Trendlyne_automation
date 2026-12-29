@@ -289,7 +289,7 @@ def build_signal_card(
         if isinstance(v, (int, float)) and not isinstance(v, bool):
             axes[k] = round(float(v), 1)
     lens_list = [str(x) for x in (lenses or []) if str(x).strip()][:4]
-    return {
+    out = {
         "ticker": ticker,
         "track": track,
         "quant_prior": quant_prior,
@@ -304,6 +304,38 @@ def build_signal_card(
         "evidence_confidence": str(sc.get("confidence") or ""),
         "evidence_coverage_pct": sc.get("overall_coverage_pct"),
     }
+    val = b.get("valuation") if isinstance(b.get("valuation"), dict) else None
+    if val and str(val.get("status") or "").upper() == "OK":
+        out["valuation"] = {
+            "status": val.get("status"),
+            "verdict": val.get("verdict"),
+            "confidence": val.get("confidence"),
+            "method": val.get("method"),
+            "expected_upside_pct": val.get("expected_upside_pct"),
+            "expected_annualized_pct": val.get("expected_annualized_pct"),
+            "reverse_implied_growth_pct": val.get("reverse_implied_growth_pct"),
+            "base_growth_pct": val.get("base_growth_pct"),
+            "growth_gap_pp": val.get("growth_gap_pp"),
+            "peer_relative": val.get("peer_relative") or {},
+            "coverage_pct": val.get("coverage_pct"),
+            "missing": list(val.get("missing") or [])[:6],
+            "warnings": [str(x) for x in (val.get("warnings") or [])][:2],
+        }
+        used.add("valuation")
+        out["signals_used"] = sorted(used)
+    forensic = b.get("forensics") if isinstance(b.get("forensics"), dict) else None
+    if forensic and str(forensic.get("status") or "").upper() in ("OK", "PARTIAL"):
+        out["forensics"] = {
+            "status": forensic.get("status"),
+            "coverage_pct": forensic.get("coverage_pct"),
+            "has_critical": bool(forensic.get("has_critical")),
+            "flags": [f for f in (forensic.get("flags") or []) if isinstance(f, dict)][:4],
+            "positive_checks": [str(x) for x in (forensic.get("positive_checks") or [])][:4],
+            "missing": list(forensic.get("missing") or [])[:6],
+        }
+        used.add("forensics")
+        out["signals_used"] = sorted(used)
+    return out
 
 
 def format_signal_card_prompt(card: dict[str, Any]) -> str:
@@ -331,6 +363,35 @@ def format_signal_card_prompt(card: dict[str, Any]) -> str:
         cov_txt = f", cov {cov:.0f}%" if isinstance(cov, (int, float)) else ""
         lines.append(
             f"AXES: {ax_txt or 'n/a'} ({conf or 'LOW'}{cov_txt}) | LENSES: {', '.join(card_lenses) or 'none'}"
+        )
+    val = card.get("valuation") if isinstance(card.get("valuation"), dict) else None
+    if val:
+        peer = val.get("peer_relative") if isinstance(val.get("peer_relative"), dict) else {}
+        up = val.get("expected_upside_pct")
+        up_txt = f"{up:+.1f}%" if isinstance(up, (int, float)) else "n/a"
+        gap = val.get("growth_gap_pp")
+        gap_txt = f"{gap:+.1f}pp" if isinstance(gap, (int, float)) else "n/a"
+        disc = peer.get("pe_discount_pct")
+        disc_txt = f"{disc:+.1f}%" if isinstance(disc, (int, float)) else "n/a"
+        miss_txt = ",".join(val.get("missing") or []) or "none"
+        warn_txt = (val.get("warnings") or [""])[0][:120] if val.get("warnings") else ""
+        lines.append(
+            f"VALUATION: status={val.get('status', '?')} verdict={val.get('verdict', '?')} "
+            f"expected_upside={up_txt} growth_vs_implied={gap_txt} peer_PE_discount={disc_txt} "
+            f"confidence={val.get('confidence', '?')} cov={val.get('coverage_pct', 0)}% "
+            f"method={val.get('method', '?')} missing={miss_txt}"
+            + (f" caveat={warn_txt}" if warn_txt else "")
+            + " source=[valuation]"
+        )
+    forensic = card.get("forensics") if isinstance(card.get("forensics"), dict) else None
+    if forensic:
+        fl = ", ".join(f"{f.get('code')}({f.get('severity')})" for f in (forensic.get("flags") or []) if isinstance(f, dict)) or "none"
+        pos = "; ".join(forensic.get("positive_checks") or [])[:180] or "none"
+        fmiss = ",".join(forensic.get("missing") or []) or "none"
+        lines.append(
+            f"FORENSICS: status={forensic.get('status', '?')} cov={forensic.get('coverage_pct', 0)}% "
+            f"critical={bool(forensic.get('has_critical'))} flags={fl} positives={pos} "
+            f"missing={fmiss} source=[forensics]"
         )
     lines += [
         "BULL:",

@@ -219,32 +219,70 @@ def run_reviews(
     as_of: datetime | None = None,
     save: bool = True,
     cache: Any = None,
+    max_entries: int | None = None,
+    max_tickers: int | None = None,
 ) -> dict[str, Any]:
-    """Reusable multi-horizon review pipeline (pure local + read-only Upstox)."""
-    hz = sorted(int(x) for x in (horizons or DEFAULT_HORIZONS))
-    j = journal if journal is not None else ResearchJournal()
+    """Reusable multi-horizon review pipeline (pure local + bounded read-only Upstox)."""
+    valid_hz: set[int] = set()
+    for x in horizons or DEFAULT_HORIZONS:
+        try:
+            xi = int(x)
+        except (TypeError, ValueError):
+            continue
+        if xi in DEFAULT_HORIZONS:
+            valid_hz.add(xi)
+    hz = sorted(valid_hz)
+    if not hz:
+        hz = list(DEFAULT_HORIZONS)
+    j = journal if journal is not None else ResearchJournal(ensure_schema=bool(save))
     errors: list[str] = []
-    all_entries = j.list_due_reviews(horizon_days=min(hz))
+    warnings: list[str] = []
+    entry_cap = int(max_entries if max_entries is not None else getattr(config, "JOURNAL_REVIEW_MAX_ENTRIES", 250) or 250)
+    ticker_cap = int(max_tickers if max_tickers is not None else getattr(config, "JOURNAL_REVIEW_MAX_FETCH_TICKERS", 100) or 100)
+    all_entries = j.list_due_reviews(horizon_days=min(hz), as_of=as_of)
+    truncated_entries = max(0, len(all_entries) - max(1, entry_cap))
+    if truncated_entries:
+        all_entries = all_entries[: max(1, entry_cap)]
+        warnings.append(f"REVIEW_ENTRIES_TRUNCATED: processed {len(all_entries)} of {len(all_entries) + truncated_entries} due entries")
+    cache_obj = cache
+    if fetch_candles is None and cache_obj is None:
+        try:
+            from tl_tools.core.cache import TTLCache
+            cache_obj = TTLCache()
+        except Exception:
+            cache_obj = None
     try:
         if fetch_candles is not None:
             nifty_candles, status = fetch_candles(NIFTY500_KEY)
         else:
-            nifty_candles, status = fetch_daily_candles(NIFTY500_KEY, days=900, cache=cache)
+            nifty_candles, status = fetch_daily_candles(NIFTY500_KEY, days=900, cache=cache_obj)
     except Exception as exc:
         nifty_candles, status = [], f"error:{type(exc).__name__}"
         errors.append(f"benchmark fetch: {type(exc).__name__}")
     if status in ("no_token", "auth_expired"):
         errors.append(f"Upstox benchmark status={status}")
 
+    fetch_memo: dict[str, list[dict[str, Any]]] = {}
+    budget_skipped: set[str] = set()
+
     def _fetch(key: str) -> list[dict[str, Any]]:
+        k = str(key or "")
+        if k in fetch_memo:
+            return fetch_memo[k]
+        if len(fetch_memo) >= max(1, ticker_cap):
+            budget_skipped.add(k)
+            fetch_memo[k] = []
+            return []
         try:
             if fetch_candles is not None:
-                candles, _ = fetch_candles(key)
+                candles, _ = fetch_candles(k)
             else:
-                candles, _ = fetch_daily_candles(key, days=900, cache=cache)
-            return candles or []
+                candles, _ = fetch_daily_candles(k, days=900, cache=cache_obj)
+            fetch_memo[k] = list(candles or [])
+            return fetch_memo[k]
         except Exception as exc:
-            errors.append(f"candle fetch {key}: {type(exc).__name__}")
+            errors.append(f"candle fetch {k}: {type(exc).__name__}")
+            fetch_memo[k] = []
             return []
 
     all_rows: list[dict[str, Any]] = []
@@ -255,6 +293,8 @@ def run_reviews(
                     all_entries, h, candle_fetcher=_fetch, nifty_candles=nifty_candles, as_of=as_of
                 )
             )
+    if budget_skipped:
+        warnings.append(f"REVIEW_FETCH_BUDGET: skipped {len(budget_skipped)} ticker fetch(es) over cap {ticker_cap}")
     md = render_review_markdown(all_rows, token_status=status)
     report_path = ""
     summary_path = ""
@@ -271,6 +311,9 @@ def run_reviews(
         "markdown": md,
         "report_path": report_path,
         "summary_path": summary_path,
+        "warnings": warnings,
+        "truncated_entries": truncated_entries,
+        "fetch_budget_skipped": len(budget_skipped),
         "errors": errors,
     }
 

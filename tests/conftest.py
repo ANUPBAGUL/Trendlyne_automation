@@ -24,7 +24,7 @@ import tool_promoter
 import tool_smith
 import ui_server
 from tl_tools.approved import upstox_data
-from tl_tools.core import atlas, attribution, benchmark, cache, event_extraction, events, evidence, journal, memory, pit, pool_calibration, portfolio, sync_diff, thesis, thesis_calibration, validation
+from tl_tools.core import atlas, attribution, benchmark, cache, event_extraction, events, evidence, journal, maturation, memory, pit, pool_calibration, portfolio, sync_diff, thesis, thesis_calibration, validation
 
 FIXTURE_DATA_DIR = Path(__file__).resolve().parent / "fixtures" / "catalogs"
 FIXTURE_FILES = (
@@ -121,6 +121,7 @@ def _isolate_default_runtime_and_fixture_paths(monkeypatch, tmp_path):
     monkeypatch.setattr(thesis_calibration, "DEFAULT_CALIBRATION_PATH", tmp_data / "calibration.json")
     monkeypatch.setattr(thesis_calibration, "DEFAULT_REVIEWS_PATH", tmp_data / "journal_reviews.json")
     monkeypatch.setattr(thesis_review, "DEFAULT_CALIBRATION_PATH", tmp_data / "calibration.json")
+    monkeypatch.setattr(maturation, "DEFAULT_STATUS_PATH", tmp_data / "maturation_status.json")
     monkeypatch.setattr(platform_scout, "PROPOSALS_PATH", tmp_data / "calibration_proposals.json")
     monkeypatch.setattr(config, "ENABLE_CALIBRATED_PROBABILITIES", False)
     monkeypatch.setattr(upstox_data, "DEFAULT_INSTRUMENT_MAP_PATH", FIXTURE_DATA_DIR / "upstox_nse_map.json")

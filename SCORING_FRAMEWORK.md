@@ -6,6 +6,22 @@ The system splits evaluation into two clean layers:
 
 ---
 
+## Phase 9 Valuation & Forensics Formulas (Deterministic, Zero-Token)
+
+- **Inputs**: normalized Trendlyne/screener metrics (PE TTM, industry PE, ROE/ROCE vs industry, Piotroski, Debt/Equity, Prom Pledge, Sloan Ratio, Altman Z, PAT/Revenue annual & quarterly growth, Market Cap) + snapshot financials absolute levels (quarterly/annual Revenue & PAT Rs Cr) + shareholding/consensus; missing inputs are listed, never fabricated. BFSI companies skip corporate leverage red flags.
+- **Forensics (`valuation.compute_forensics`)**:
+  - Piotroski `<=4` warning; `>=7` positive.
+  - Debt/Equity `>1.5` warning, `>3.0` critical (non-BFSI).
+  - Promoter pledge `>=10%` warning, `>=25%` critical.
+  - Sloan ratio `>0.10` warning, `>0.20` critical (high accruals); `<=0.10` positive.
+  - Altman Z `<1.8` warning, `<1.1` critical; `>=3` positive.
+  - Negative annual/quarterly profit critical; revenue/profit divergence warning when revenue grows but PAT falls or lags by >25pp; earnings deceleration warning when quarter PAT growth is >15pp below annual; ROE `<70%` of industry warning; ROE>45% or ROCE>50% triggers `FORENSIC_HIGH_ROE_REVERSION` warning (cycle/leverage check).
+  - Coverage = present core checks / 9; `OK` at >=6, `PARTIAL` at >=3, else `INSUFFICIENT`. Any `critical` forensic flag hard-caps verifier action to `VERIFY_GAP` (v3 labels) / `ALERT_ONLY` (legacy).
+- **Scenario valuation (`valuation.compute_valuation`)**: v1 two-stage earnings-power proxy (explicitly not a full FCFF DCF until cash-flow data exists). Current EPS anchor = LTP/PE (else PAT/market cap); base growth = weighted annual PAT (0.4), quarterly PAT (0.3), consensus PAT growth (0.3) capped ±15/30%; bear = 0.25×base (negative base: 1.25×base), bull = base + max(5pp, 0.25×|base|), clamped; exit PE base = min(current PE, industry PE) clamped 8–45, bear 0.75×, bull 1.15×. Fair value per scenario = `EPS × (1+g)^horizon × exit_PE / (1+r)^horizon` (r=12%, horizon=2, policy priors 25/50/25; expected value/upside/Annualized derived). `reverse_implied_growth_pct = r − 100/PE`; `growth_gap_pp = base_growth − implied_growth`. Verdict: `UNDERVALUED` if expected upside >=20% and PE not >15% premium; `OVERVALUED` if expected upside <=−10% (or PE premium >=25% with negative upside); else `FAIRLY_VALUED`; `INSUFFICIENT` when EPS/PE/growth anchors missing.
+- **Peer relative**: PE discount vs industry = `(1 − PE/industry_PE) × 100` (>=10% DISCOUNT, <=−10% PREMIUM); ROE/ROCE/PAT-growth spreads in pp; quality vs industry from average available spreads.
+- **FCFF DCF helper**: pure `compute_fcff_dcf` two-stage FCFF (stage 1 growth, terminal growth, WACC > terminal growth, net debt) returns enterprise/equity value and per-share, or explicit `INSUFFICIENT`; not auto-substituted until OCF/capex fields are reliably available.
+- **Confidence/coverage**: coverage = present of 19 key inputs; HIGH confidence only when LTP, PE, industry PE, annual/quarterly PAT, annual/quarterly PAT growth, annual/quarterly revenue growth, market cap are present; warnings always note proxy method/FCF not verified/scenario priors uncalibrated.
+
 ## Phase 7 Calibration Formulas (Deterministic, Zero-Token)
 
 - **Fast loop (30d pool)**: `call_date=scan_date`; mature only when `as_of - call_date >= 30d`; entry = scan evidence LTP else first close on/after `call_date`; exit = first close on/after `call_date+30d`; both entry/exit/benchmark lookups are **clamped to candles dated `<= as_of`** and bounded to a **7-calendar-day max gap** (rejects stale/suspended far-future bars); benchmark = NIFTY 500 cached price-index proxy (`is_tri=false`, no dividend add-back point-to-point); excess = stock return - proxy return; MAE/MFE via `validation.compute_mae_mfe` on clamped candles. Frozen lenses/axes copied from `candidate_evidence` at call time. Unknown lens/axis labels are capped (25 lenses / 20 axes) with omitted counts; axis top/bottom spreads require n>=20.

@@ -252,7 +252,7 @@ def test_calibration_ui_static_cache_and_labels():
     root = Path(__file__).resolve().parents[1]
     html = (root / "ui" / "index.html").read_text(encoding="utf-8")
     js = (root / "ui" / "app.js").read_text(encoding="utf-8")
-    assert "v=20261231a" in html
+    assert "v=20261231b" in html
     assert "Discovery Calibration" in js
     assert "Thesis Calibration" in js
     assert "pool_calibration" in js
