@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -150,29 +151,82 @@ def get_approved_plugin_names(approved_dir: Path | None = None) -> list[str]:
     return [p["name"] for p in discover_approved_plugins(approved_dir=approved_dir) if p["status"] == "ok"]
 
 
-def _record_usage(cache: TTLCache | None, plugin_name: str, hit_count: int) -> None:
+def _record_usage(
+    cache: TTLCache | None,
+    plugin_name: str,
+    hit_count: int,
+    *,
+    status: str = "ok",
+) -> None:
     if cache is None:
         return
     key = f"{_USAGE_PREFIX}{plugin_name}"
     prev = cache.get(key)
-    runs = int(prev.get("runs", 0)) + 1 if isinstance(prev, dict) else 1
-    hits = int(prev.get("hits", 0)) + int(hit_count) if isinstance(prev, dict) else int(hit_count)
-    cache.set(key, {"runs": runs, "hits": hits}, ttl_sec=_USAGE_TTL_SEC)
+    cur = dict(prev) if isinstance(prev, dict) else {}
+    runs = int(cur.get("runs", 0))
+    hits = int(cur.get("hits", 0))
+    missing_cols = int(cur.get("missing_columns_count", 0))
+    consec_missing = int(cur.get("consecutive_missing_columns", 0))
+    errors = int(cur.get("error_count", 0))
+    circ = int(cur.get("circular_skipped_count", 0))
+    if status == "ok":
+        runs += 1
+        hits += int(hit_count)
+        consec_missing = 0
+    elif status == "missing_columns":
+        missing_cols += 1
+        consec_missing += 1
+    elif status == "circular_skipped":
+        circ += 1
+    else:
+        errors += 1
+    cache.set(
+        key,
+        {
+            "runs": runs,
+            "hits": hits,
+            "missing_columns_count": missing_cols,
+            "consecutive_missing_columns": consec_missing,
+            "error_count": errors,
+            "circular_skipped_count": circ,
+            "last_status": str(status),
+            "last_run_at": datetime.now().isoformat(timespec="seconds"),
+        },
+        ttl_sec=_USAGE_TTL_SEC,
+    )
 
 
 def load_tool_usage_stats(
     cache: TTLCache | None = None,
     approved_dir: Path | None = None,
-) -> dict[str, dict[str, int]]:
-    """Return `{plugin_name: {runs, hits}}` for all currently approved plugins."""
+) -> dict[str, dict[str, Any]]:
+    """Return extended telemetry per approved plugin (backward-compatible with legacy `{runs, hits}`)."""
     c_store = cache if cache is not None else TTLCache()
-    stats: dict[str, dict[str, int]] = {}
+    stats: dict[str, dict[str, Any]] = {}
     for name in get_approved_plugin_names(approved_dir=approved_dir):
         val = c_store.get(f"{_USAGE_PREFIX}{name}")
         if isinstance(val, dict):
-            stats[name] = {"runs": int(val.get("runs", 0)), "hits": int(val.get("hits", 0))}
+            stats[name] = {
+                "runs": int(val.get("runs", 0)),
+                "hits": int(val.get("hits", 0)),
+                "missing_columns_count": int(val.get("missing_columns_count", 0)),
+                "consecutive_missing_columns": int(val.get("consecutive_missing_columns", 0)),
+                "error_count": int(val.get("error_count", 0)),
+                "circular_skipped_count": int(val.get("circular_skipped_count", 0)),
+                "last_status": str(val.get("last_status") or ""),
+                "last_run_at": str(val.get("last_run_at") or ""),
+            }
         else:
-            stats[name] = {"runs": 0, "hits": 0}
+            stats[name] = {
+                "runs": 0,
+                "hits": 0,
+                "missing_columns_count": 0,
+                "consecutive_missing_columns": 0,
+                "error_count": 0,
+                "circular_skipped_count": 0,
+                "last_status": "",
+                "last_run_at": "",
+            }
     return stats
 
 
@@ -222,6 +276,7 @@ def run_approved_plugin(
             "top": top_items[:top_n],
         }
     except Exception as exc:
+        _record_usage(cache, name, 0, status="error")
         return {"tool": name, "status": "error", "errors": [f"{type(exc).__name__}: {exc}"], "top": []}
 
 
@@ -235,11 +290,15 @@ def run_matching_approved_plugins(
     approved_dir: Path | None = None,
     cache: TTLCache | None = None,
     allow_tier_b: bool = False,
+    source_screener: str | None = None,
+    source_screeners: list[str] | set[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Execute preferred or track-matched approved plugins & compute multi-tool consensus.
 
     By default only executes `TIER_A_PURE_FILTER` plugins so live browser/network connectors
-    never open Chrome tabs silently off-budget inside `screener_node`.
+    never open Chrome tabs silently off-budget inside `screener_node`. When any key in
+    `source_screener` / `source_screeners` matches a plugin's name, skips it as
+    `circular_skipped` to prevent self-voting consensus (including union secondary screeners).
     """
     all_meta = discover_approved_plugins(approved_dir=approved_dir)
     catalog = [p for p in all_meta if p["status"] == "ok"]
@@ -273,6 +332,14 @@ def run_matching_approved_plugins(
     used: list[dict[str, Any]] = []
     consensus: dict[str, list[str]] = {}
     executed = 0
+    src_norms: set[str] = set()
+    if source_screener:
+        src_norms.add(str(source_screener).strip().lower())
+    if source_screeners:
+        for s_nm in source_screeners:
+            clean_s = str(s_nm or "").strip().lower()
+            if clean_s:
+                src_norms.add(clean_s)
     for meta in selected:
         if not allow_tier_b and meta.get("risk_tier") != "TIER_A_PURE_FILTER":
             used.append(
@@ -280,6 +347,17 @@ def run_matching_approved_plugins(
                     "tool": meta["name"],
                     "status": "skipped_tier_b",
                     "risk_tier": meta.get("risk_tier", "UNKNOWN"),
+                    "top_tickers": [],
+                }
+            )
+            continue
+        if str(meta["name"]).strip().lower() in src_norms:
+            _record_usage(cache, meta["name"], 0, status="circular_skipped")
+            used.append(
+                {
+                    "tool": meta["name"],
+                    "status": "circular_skipped",
+                    "reason": f"matches source_screener '{meta['name']}'",
                     "top_tickers": [],
                 }
             )
@@ -298,6 +376,7 @@ def run_matching_approved_plugins(
                 for r in rows
             )
         if not has_sig or missing_required:
+            _record_usage(cache, meta["name"], 0, status="missing_columns")
             used.append(
                 {
                     "tool": meta["name"],

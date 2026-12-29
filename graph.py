@@ -2824,6 +2824,11 @@ def build_graph(
             if ranked:
                 track_hint = "swing" if (preset == "swing" or key == "momentum_breakout") else "long_term"
                 c_usage = cache_store if cache_store is not None else (TTLCache() if screener_fn is None else None)
+                src_keys: set[str] = {key}
+                for _r in ranked:
+                    for _sk in (_r.get("source_screeners") or []):
+                        if _sk:
+                            src_keys.add(str(_sk))
                 plug_out = run_matching_approved_plugins(
                     ranked,
                     preferred_names=state.get("preferred_plugins") or None,
@@ -2832,6 +2837,7 @@ def build_graph(
                     top_n=5,
                     approved_dir=approved_dir,
                     cache=c_usage,
+                    source_screeners=sorted(src_keys),
                 )
                 disc_errors = plug_out.get("discovery_errors") or []
                 if disc_errors:

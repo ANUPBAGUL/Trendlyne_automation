@@ -806,6 +806,25 @@ def run_scout(
             dynamic_specs.append((dyn, top_fw))
             fresh.insert(0, dyn)
 
+    from tl_tools.core.cache import TTLCache
+    from tl_tools.core.tool_lifecycle import evaluate_tool_lifecycle
+
+    c_fp = Path(cache_db) if cache_db is not None else DEFAULT_CACHE_DB
+    lc_cache: TTLCache | None = None
+    if c_fp.is_file():
+        try:
+            lc_cache = TTLCache(db_path=c_fp)
+        except Exception as exc:
+            audit_errors.append(f"tool_lifecycle cache unavailable: {type(exc).__name__}: {exc}")
+            audit_errors = list(dict.fromkeys(audit_errors))
+    lifecycle_audit = evaluate_tool_lifecycle(
+        approved_dir=approved_dir or APPROVED_DIR,
+        staging_dir=staging_dir or STAGING_DIR,
+        backlog_path=backlog_path or BACKLOG_PATH,
+        cache=lc_cache,
+        journal_db=journal_db or DEFAULT_JOURNAL_DB,
+    )
+
     audit_bundle = {
         "errors": audit_errors,
         "latest_regime": latest_regime,
@@ -822,6 +841,7 @@ def run_scout(
         "fresh_hypotheses": [{"name": s.name, "track": s.track, "description": s.description} for s in fresh],
         "deterministic_tool_gaps": det_gaps,
         "playbook_notes": playbook_notes,
+        "tool_lifecycle": lifecycle_audit,
     }
 
     synthesis: ScoutSynthesis | None = None if offline else _synthesize_with_llm(audit_bundle)
@@ -1189,6 +1209,12 @@ def _render_memo_markdown(
             else:
                 for err in st["errors"]:
                     lines.append(f"  - Error: {err}")
+        lines.append("")
+
+    if audit.get("tool_lifecycle"):
+        from tl_tools.core.tool_lifecycle import render_lifecycle_markdown
+
+        lines.append(render_lifecycle_markdown(audit["tool_lifecycle"]))
         lines.append("")
 
     return "\n".join(lines).strip() + "\n"

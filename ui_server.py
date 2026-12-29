@@ -1262,6 +1262,10 @@ def api_curiosity():
             "signature_columns": list(p.get("signature_columns") or ()),
             "runs": (usage_stats.get(p["name"]) or {}).get("runs", 0),
             "hits": (usage_stats.get(p["name"]) or {}).get("hits", 0),
+            "missing_columns_count": (usage_stats.get(p["name"]) or {}).get("missing_columns_count", 0),
+            "error_count": (usage_stats.get(p["name"]) or {}).get("error_count", 0),
+            "circular_skipped_count": (usage_stats.get(p["name"]) or {}).get("circular_skipped_count", 0),
+            "last_status": (usage_stats.get(p["name"]) or {}).get("last_status", ""),
         }
         for p in plugin_meta
     ]
@@ -3443,6 +3447,30 @@ def api_check_staged_tool(name: str, req: ConfirmRequest | None = None):
     if safe_name != name:
         raise HTTPException(status_code=400, detail="Invalid tool name.")
     return _safe_json(validate_staged_tool(safe_name, run_pytest=True))
+
+
+@app.get("/api/tools/lifecycle")
+def api_tools_lifecycle():
+    """Read-only Tool Lifecycle & Gap Audit (0 LLM tokens, never mutates staging/approved)."""
+    from tl_tools.core.tool_lifecycle import evaluate_tool_lifecycle
+
+    c_store: TTLCache | None = None
+    cache_errors: list[str] = []
+    if CACHE_DB.is_file():
+        try:
+            c_store = TTLCache(db_path=CACHE_DB)
+        except Exception as exc:
+            cache_errors.append(f"cache.db: {type(exc).__name__}: {exc}")
+    out = evaluate_tool_lifecycle(
+        approved_dir=APPROVED_DIR,
+        staging_dir=STAGING_DIR,
+        backlog_path=BACKLOG_PATH,
+        cache=c_store,
+        journal_db=JOURNAL_DB,
+    )
+    if cache_errors:
+        out.setdefault("errors", []).extend(cache_errors)
+    return _safe_json(out)
 
 
 @app.get("/api/tools/search")

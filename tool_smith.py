@@ -368,7 +368,10 @@ def _render_spec_md(spec: OnDemandToolSpec) -> str:
         f"Menu: - {spec.name}(rows, top_n) [0pg]: {spec.menu_summary}\n\n"
         f"- **Track**: `{spec.track}`\n"
         f"- **Rank Preset**: `{spec.rank_preset}`\n"
-        f"- **Description**: {spec.description}\n\n"
+        f"- **Description**: {spec.description}\n"
+        f"Hypothesis: {spec.description}\n"
+        f"Target Blind Spot: Specify the recurring VERIFY_GAP or missing data axis this tool addresses.\n"
+        f"Kill Criterion: Retire if missing_columns >= 50% over 3+ runs, or if mean forward excess <= 0% / IC <= 0 after n >= 30 matured observations.\n\n"
         f"## Rules\n\n{rules_md}\n"
     )
 
