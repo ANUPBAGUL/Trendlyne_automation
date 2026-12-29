@@ -1,26 +1,36 @@
 # Screening & Conviction Scoring Framework
 
+> **Current baseline (2026-12-29)**: **`672 passed, 2 warnings`** offline `pytest` (workspace + clean clone); Phase 8 grounding guards + Phase 9 deterministic valuation/forensics are implemented and wired, while paper-mode flags stay OFF/legacy until calibration gates promote.
+
 The system splits evaluation into two clean layers:
 1. **Deterministic `pandas` pre-filter** (`config.FILTERS` in `config.py`) — strips ~85% of rows using exact math **before** any LLM call.
 2. **Qualitative Analyst scoring** (`graph.py`) — evaluates the top 3–5 deep-dived candidates on a `1–10` `conviction_score` scale using compact snapshots and numeric metrics.
 
 ---
 
+## Phase 8 Signal-Leak & Grounding Guards (Deterministic, Zero-Token)
+
+- **Source-tag scoped numeric grounding (`verifier.py`)**: Stock evidence (metrics, snapshot, sections, valuation/forensics) is always allowed. Market/macro context numbers ground **only** claim lines that cite a market source tag (`[global_macro]`, `[market_pulse]`, `[external_sentiment]`, `[participants_oi]`, `[equi_sector_breadth]`, `[industry_results]`, `[group_insider]`, `[market_events]`). Untagged or stock-tagged lines cannot borrow macro numbers (e.g., a timestamp cannot ground an RSI value).
+- **Numeric-only market context (`graph._market_evidence_context`)**: Recursively strips free text, timestamps, dates, errors, headlines, URLs, and ticker lists, keeping finite numeric sections (`global_macro`, `india_vix`, `fii_dii_net_cr`, `breadth`, `sensex_breadth`, `nifty_trend`, `tickertape_mmi`, `cnn_fear_greed`, `participants_oi`, `equi_sector_breadth`, `industry_results`, `broad_indices`, `group_insider`) plus parsed percentage-only values from index/gift notes and regime numerics. Raw `global_macro` free text is never attached to verifier bundles.
+- **Derived source tags**: `[lenses]`, `[scorecard]`, `[axes]` are accepted only when discovery ran (evaluation/discovery pool present); `[valuation]`/`[forensics]` only when their status is `OK` / `OK|PARTIAL`, and single-stock/LLM runs add them to executed sources only on success.
+- **Report honesty**: Provider errors aggregate into `llm_usage.error_types` and the report LLM line; deterministic fallback evaluations are marked `llm_fallback=True` and called out in reports; watch-only/`NONE`-size picks render `NO ACTIVE ORDER` instead of a misleading LIMIT price.
+
 ## Phase 9 Valuation & Forensics Formulas (Deterministic, Zero-Token)
 
-- **Inputs**: normalized Trendlyne/screener metrics (PE TTM, industry PE, ROE/ROCE vs industry, Piotroski, Debt/Equity, Prom Pledge, Sloan Ratio, Altman Z, PAT/Revenue annual & quarterly growth, Market Cap) + snapshot financials absolute levels (quarterly/annual Revenue & PAT Rs Cr) + shareholding/consensus; missing inputs are listed, never fabricated. BFSI companies skip corporate leverage red flags.
+- **Inputs**: normalized Trendlyne/screener metrics (PE TTM, industry PE, ROE/ROCE vs industry, Piotroski, Debt/Equity, Prom Pledge, Sloan Ratio, Altman Z, PAT/Revenue annual & quarterly growth, Market Cap) + snapshot financials absolute levels (quarterly/annual Revenue & PAT Rs Cr, including negative/parenthesized losses) + shareholding/consensus; missing inputs are listed, never fabricated. BFSI companies (classification/sector/industry detection) skip corporate leverage red flags.
 - **Forensics (`valuation.compute_forensics`)**:
   - Piotroski `<=4` warning; `>=7` positive.
-  - Debt/Equity `>1.5` warning, `>3.0` critical (non-BFSI).
+  - Debt/Equity `>1.5` warning, `>3.0` critical (non-BFSI; unknown/UNKNOWN when BFSI).
   - Promoter pledge `>=10%` warning, `>=25%` critical.
   - Sloan ratio `>0.10` warning, `>0.20` critical (high accruals); `<=0.10` positive.
   - Altman Z `<1.8` warning, `<1.1` critical; `>=3` positive.
   - Negative annual/quarterly profit critical; revenue/profit divergence warning when revenue grows but PAT falls or lags by >25pp; earnings deceleration warning when quarter PAT growth is >15pp below annual; ROE `<70%` of industry warning; ROE>45% or ROCE>50% triggers `FORENSIC_HIGH_ROE_REVERSION` warning (cycle/leverage check).
-  - Coverage = present core checks / 9; `OK` at >=6, `PARTIAL` at >=3, else `INSUFFICIENT`. Any `critical` forensic flag hard-caps verifier action to `VERIFY_GAP` (v3 labels) / `ALERT_ONLY` (legacy).
-- **Scenario valuation (`valuation.compute_valuation`)**: v1 two-stage earnings-power proxy (explicitly not a full FCFF DCF until cash-flow data exists). Current EPS anchor = LTP/PE (else PAT/market cap); base growth = weighted annual PAT (0.4), quarterly PAT (0.3), consensus PAT growth (0.3) capped ±15/30%; bear = 0.25×base (negative base: 1.25×base), bull = base + max(5pp, 0.25×|base|), clamped; exit PE base = min(current PE, industry PE) clamped 8–45, bear 0.75×, bull 1.15×. Fair value per scenario = `EPS × (1+g)^horizon × exit_PE / (1+r)^horizon` (r=12%, horizon=2, policy priors 25/50/25; expected value/upside/Annualized derived). `reverse_implied_growth_pct = r − 100/PE`; `growth_gap_pp = base_growth − implied_growth`. Verdict: `UNDERVALUED` if expected upside >=20% and PE not >15% premium; `OVERVALUED` if expected upside <=−10% (or PE premium >=25% with negative upside); else `FAIRLY_VALUED`; `INSUFFICIENT` when EPS/PE/growth anchors missing.
+  - Coverage = present core checks / 9; `OK` at >=6, `PARTIAL` at >=3, else `INSUFFICIENT`. Any `critical` forensic flag (or `has_critical=true` fail-closed) hard-caps verifier action to `VERIFY_GAP` (v3 labels) / `ALERT_ONLY` (legacy); stronger cap wins over `TRACK_WAIT_FOR_ENTRY` and is appended with codes (or `has_critical_true`).
+- **Scenario valuation (`valuation.compute_valuation`)**: v1 two-stage earnings-power proxy (explicitly not a full FCFF DCF until cash-flow data exists). Current EPS anchor = LTP/PE (else PAT/market cap); annual PAT required only when `LTP/PE` is not usable. Base growth = weighted annual PAT (0.4), quarterly PAT (0.3), consensus PAT growth (0.3), floored at −15% and capped at `VALUATION_MAX_BASE_GROWTH_PCT` (default 30%); bear = 0.25×base (negative base: 1.25×base), bull = base + max(5pp, 0.25×|base|), clamped; exit PE base = min(current PE, industry PE) clamped 8–45 (`VALUATION_EXIT_PE_MIN/MAX`), bear 0.75×, bull 1.15×. Fair value per scenario = `EPS × (1+g)^horizon × exit_PE / (1+r)^horizon` (r=12% bounded 4–40, horizon=2 bounded 1–10, policy priors 25/50/25 normalized; expected value/upside/annualized derived). `reverse_implied_growth_pct = r − 100/PE` (extreme clamped with warning); `growth_gap_pp = base_growth − implied_growth`. Verdict: `UNDERVALUED` if expected upside >=20% and PE premium <=15%; `OVERVALUED` if expected upside <=−10% (or PE premium >=25% with negative upside); else `FAIRLY_VALUED`; `INSUFFICIENT` when EPS/PE/growth anchors are missing or negative earnings. Non-finite/overflow outputs clear scenarios, set `INSUFFICIENT`, and add a warning (`NON_FINITE_VALUATION_OUTPUT`), so strict JSON (`allow_nan=False`) never contains NaN/Inf.
 - **Peer relative**: PE discount vs industry = `(1 − PE/industry_PE) × 100` (>=10% DISCOUNT, <=−10% PREMIUM); ROE/ROCE/PAT-growth spreads in pp; quality vs industry from average available spreads.
-- **FCFF DCF helper**: pure `compute_fcff_dcf` two-stage FCFF (stage 1 growth, terminal growth, WACC > terminal growth, net debt) returns enterprise/equity value and per-share, or explicit `INSUFFICIENT`; not auto-substituted until OCF/capex fields are reliably available.
-- **Confidence/coverage**: coverage = present of 19 key inputs; HIGH confidence only when LTP, PE, industry PE, annual/quarterly PAT, annual/quarterly PAT growth, annual/quarterly revenue growth, market cap are present; warnings always note proxy method/FCF not verified/scenario priors uncalibrated.
+- **FCFF DCF helper**: pure `compute_fcff_dcf` two-stage FCFF (stage 1 growth, terminal growth, WACC > terminal growth, net debt; missing net debt warns and assumes 0; bounds/non-finite guards) returns enterprise/equity value and per-share, or explicit `INSUFFICIENT`; not auto-substituted until OCF/capex fields are reliably available.
+- **Confidence/coverage**: coverage = present of 19 key inputs; HIGH confidence only when LTP, PE, industry PE, annual/quarterly PAT, annual/quarterly PAT growth, annual/quarterly revenue growth, market cap are present; warnings always note proxy method/FCF not verified/scenario priors uncalibrated (`METHOD_LIMITATION`, `EXIT_MULTIPLE_ANCHORED_TO_CURRENT_OR_INDUSTRY_PE`, `OCF_CAPEX_UNAVAILABLE`).
+- **Integration**: Signal Cards include `VALUATION:`/`FORENSICS:` lines with method/missing/caveat; Critic receives compact valuation/forensics; reports and single-stock reports show `- **Valuation**:` / `- **Forensics**:`; `journal_entries` persists bounded strict-JSON `valuation_json`/`forensics_json`.
 
 ## Phase 7 Calibration Formulas (Deterministic, Zero-Token)
 
@@ -65,10 +75,10 @@ Exact CSV column names are locked in after running **Sprint 1 (`sprint1.py`)**. 
 
 ---
 
-## Self-Correcting 2-Pass Retry Rule (v1)
+## Self-Correcting 2-Pass Retry Rule (Opt-In)
 
-- **Pass 1** uses the Commander's chosen screener (default `"quality_growth"`).
-- If Pass 1 returns **fewer than 2 stocks** with `conviction_score >= 7` **and** `recommended_action == "ADD_TO_WATCHLIST"` (and `llm_fallback_used` is `False` and `backup_value` has a distinct non-placeholder URL), `graph.py` automatically runs **Pass 2** using `"backup_value"`.
+- **Pass 1** uses the Commander/playbook chosen screener (default `"quality_growth"`).
+- **Pass 2 is opt-in** (`allow_retry=True` / `--allow-retry` / Run Lab checkbox). It runs only when: `attempt == 1`, `llm_fallback_used` is `False`, market is not defensive (`RISK_OFF` / bear defensive), page budget leaves room (`page_loads_used + 3 <= max_page_loads`), Pass 1 has fewer than `min_opportunities_before_retry=2` stocks with `conviction_score >= min_conviction_for_action=7` and actionable label (`ADD_TO_WATCHLIST`/`PRIORITY_WATCHLIST`), and a distinct backup screener exists. Default: stop cleanly with `NO_ACTION` / wait for triggers.
 - Pass 1 and Pass 2 evaluations are merged/deduplicated by ticker (keeping the higher score) before pausing at `interrupt_before=["executor"]`.
 
 ---
@@ -84,7 +94,8 @@ To minimize LLM tokens and prevent forced bullish picks:
 | `scan_diff(today, prev_run)` | Labels rows `NEW`, `SCORE_UP`, `DROPPED`, `UNCHANGED` via `data/cache.db` |
 | `check_red_flags(bundle)` | YoY-first seasonality + BFSI-specific rules (`CFO/PAT` & `D/E` skipped for BFSI); flags `FALLING_KNIFE`, `EARNINGS_QUALITY_LOW`, `HIGH_DEBT`, `INSTITUTIONAL_EXIT`, `REVENUE_PROFIT_DIVERGENCE`, `BFSI_RICH_PB_VS_ROE` |
 | `classify_quality_and_timing(bundle, flags)` | Splits quality grade (`A/B/C`) from entry timing (`READY`/`WAIT`/`FALLING_KNIFE`) and track (`long_term`/`swing`) |
-| `verifier.py` (Hallucination Guard) | Zero-token numeric grounding (`±1%` relative tol, `0.1` floor), source verification (incl. `filings`, `upstox`, `red_flag`), per-line contradiction rules, and hard deterministic action caps |
+| `verifier.py` (Hallucination Guard) | Zero-token **source-tag scoped** numeric grounding (`±1%` relative tol, `0.1` floor; numeric-only market context grounds only market-tagged lines), source verification (incl. `filings`, `upstox`, `red_flag`, derived `lenses`/`scorecard`/`axes`, `valuation`/`forensics` only when succeeded), per-line contradiction/semantic rules, critical-forensic caps with precedence, and hard deterministic action caps |
+| `valuation.py` (Deterministic Valuation + Forensics) | Two-stage earnings-multiple scenario valuation + forensic flags + FCFF DCF helper; explicit `INSUFFICIENT`/missing/warnings; no LLM arithmetic |
 | Conditional Cross-Model `critic` | Runs `gemini-3.1-flash-lite` red-team review ONLY on finalists with `conviction_score >= 7` (0 tokens when no finalists clear bar) |
 | **5-State Action Taxonomy** | `PRIORITY_WATCHLIST`, `TRACK_WAIT_FOR_ENTRY` (`AI_Research_Radar`), `VERIFY_GAP`, `SKIP`, `NO_ACTION` (plus v1 compatibility) |
 
@@ -144,3 +155,9 @@ To minimize LLM tokens and prevent forced bullish picks:
 - **Error visibility (`platform_scout.py`, `tl_tools/loader.py`, `tl_tools/core/attribution.py`, `ui_server.py`)**: Corrupt backlog/journal/cache/spec/library/playbook/review/shadow inputs and blocked/errored plugins surface explicit `errors` / `discovery_errors` instead of being silently treated as clean/empty.
 - **Hard quant caps & wired sections (`verifier.py`, `scoring.py`, `graph.py`, `stock_section.py`, 2026-12-29)**: `ASM_GSM_SURVEILLANCE` (any severity), `CORP_ACTION_SUSPECT`, and `broken_trend_cap` are hard verifier/action caps (never proposed); `delivery` and `consensus` section payloads persist into snapshots/bundles so delivery scoring and consensus targets actually reach the plan/signal card; deterministic single-stock verdicts use the quant action/score directly.
 - **Staged tool & redirect security (`tool_promoter.py`, `tool_smith.py`, `nse_announcements.py`, `read_only_fetch.py`)**: Staged bundles require an exact file allowlist; `test_tool.py` is AST-audited before pytest runs with `--noconftest`, no cache, scrubbed secret env, and dotenv disabled (AST audit is a guardrail, not an OS sandbox); generated docstrings are escaped; PDF/announcement/browser connectors disable redirects and revalidate final HTTPS hosts.
+- **Phase 8/9 hardening (2026-12-29)**:
+  - **Source-scoped grounding + numeric-only market context**: prevents timestamps/free text/headlines from grounding fabricated numbers; only market-tagged lines can use market/macro numbers; derived tags accepted only when discovery/valuation/forensics actually ran.
+  - **Critical-forensic cap precedence**: `_cap_rank` ensures `VERIFY_GAP`/`PASS` outranks `TRACK_WAIT_FOR_ENTRY`; `has_critical=true` fails closed even with empty flags; reason lists codes (or `has_critical_true`).
+  - **Single-stock parity**: `single_stock_research.py` computes valuation/forensics, passes them to Analyst/Critic, caps deterministic actions on critical forensic flags, and renders `## Valuation & Forensics` (failed sources omitted from citeable tags).
+  - **Bounded maturation/journal review**: `run_reviews` accepts `as_of`, shares `TTLCache`, memoizes per-ticker fetches across horizons, validates horizons, caps entries (`JOURNAL_REVIEW_MAX_ENTRIES=250`) and fetched tickers (`JOURNAL_REVIEW_MAX_FETCH_TICKERS=100`); `run_maturation.py` rejects invalid/future `as_of` (exit 2), returns nonzero on errors, writes atomic strict-JSON `maturation_status.json`.
+  - **Paper-gate execution guard**: `executor` checks `compute_forward_validation_gate(journal_reviews.json)`; when the forward gate is paper-only (`<30` matured 30d actionable reviews), executor forces `dry_run=True` and logs `PAPER_ONLY_FORWARD_VALIDATION` (0 watchlist mutations, report-only). UI executor/force paths also stay dry-run while paper mode is active.

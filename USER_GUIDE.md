@@ -12,15 +12,16 @@
 
 ## Automated Outcome Maturation (Phase 8)
 
-- **CLI**: `python run_maturation.py --offline` (default; skips journal network work) or `python run_maturation.py --online` (bounded read-only Upstox fetch; token from `.env`). Options: `--as-of YYYY-MM-DD`, `--horizons 30 90 180 365`, `--no-save`, `--no-journal`, `--json`.
-- **Script/task**: `.\run_maturation.ps1 -Offline` or `.\run_maturation.ps1 -RegisterWeekdayTask` (registers `TrendlyneOutcomeMaturation`, Mon–Fri 16:15). Writes `data/maturation_status.json`, reports in `exports/`, and logs to `exports/maturation_runs.log`.
-- **Safety**: zero LLM tokens; never mutates watchlists/portfolio/config; writes only outcome tables + calibration/report/status; read-only GETs unchanged. Scheduler card in **Portfolio & Auth** lists the allowlisted task.
+- **CLI**: `python run_maturation.py --offline` (default; skips journal network work) or `python run_maturation.py --online` (bounded read-only Upstox fetch; token from `.env`). Options: `--as-of YYYY-MM-DD` (strict; invalid/future dates exit `2`), `--horizons 30 90 180 365`, `--no-save` (compute-only, no status/report writes), `--no-journal`, `--json`. Exit `0` on clean/partial warnings, `1` when errors are recorded.
+- **What it runs**: `thesis_review.run_thesis_review` (pool + thesis outcomes, `data/calibration.json`, thesis review report) and `journal_review.run_reviews` (shared `TTLCache`, memoized per-ticker fetches across horizons, entry cap `JOURNAL_REVIEW_MAX_ENTRIES=250`, fetch cap `JOURNAL_REVIEW_MAX_FETCH_TICKERS=100`, read-only `as_of` cutoff). Offline mode with no injected fetcher records `journal.status="skipped_offline"`; missing/expired Upstox token under `--online` records `skipped_no_token`/`skipped_auth_expired` as warn-only.
+- **Script/task**: `.\run_maturation.ps1 -Offline` or `.\run_maturation.ps1 -RegisterWeekdayTask` (registers `TrendlyneOutcomeMaturation`, Mon–Fri 16:15; the task runs `-Online`). Writes atomic `data/maturation_status.json` (`schema_version`, `generated_at`, `as_of`, `online`, `save`, `status` `ok|partial`, `thesis`/`journal` summaries, `warnings`, `errors`; `status_path` is returned by the Python API only), reports in `exports/`, and logs to `exports/maturation_runs.log`.
+- **Safety**: zero LLM tokens; never mutates watchlists/portfolio/config; writes only outcome tables + calibration/review/status artifacts; read-only GETs unchanged. Scheduler card in **Portfolio & Auth** lists allowlisted tasks `TrendlyneBenchTracker`, `TrendlynePlatformScout`, and `TrendlyneOutcomeMaturation` (registration requires `confirm=true`).
 
 ## Valuation & Forensics (Phase 9)
 
-- Each finalist bundle now carries deterministic `valuation` (two-stage earnings-multiple scenario model, reverse-implied growth, peer-relative PE/ROE/ROCE/growth, expected upside, explicit proxy warnings) and `forensics` (Piotroski, leverage, pledge, Sloan, Altman, profit divergence, deceleration, ROE reversion, missing/coverage).
-- Signal Cards show `VALUATION:` and `FORENSICS:` lines; Critical forensic flags hard-cap actionable picks to `VERIFY_GAP` (or `ALERT_ONLY`); reports include `- **Valuation**:` and `- **Forensics**:` lines; `journal_entries` persists `valuation_json`/`forensics_json` and Dossier/Journal endpoints expose them via existing journal rows.
-- v1 valuation is explicitly an **earnings-power proxy**, not a full FCFF DCF (OCF/capex not yet reliably present); `valuation.compute_fcff_dcf` is available once cash-flow inputs exist. Always check the `warnings`/`coverage_pct`/`confidence` fields before relying on a valuation.
+- Each finalist bundle now carries deterministic `valuation` (two-stage earnings-multiple scenario model, reverse-implied growth, peer-relative PE/ROE/ROCE/growth, expected value/upside/annualized, `method`, `missing`, warnings/caveat, `INSUFFICIENT` when anchors are missing) and `forensics` (Piotroski, leverage with BFSI exemption, pledge, Sloan, Altman, negative profit, revenue/profit divergence, earnings deceleration, ROE/ROCE reversion, `missing`/coverage, `has_critical`).
+- Signal Cards show `VALUATION:` and `FORENSICS:` lines with method/missing/caveat; Critic receives compact valuation/forensics; critical forensic flags hard-cap actionable picks (`VERIFY_GAP` for v3 labels, `ALERT_ONLY` for legacy; stronger cap wins over `TRACK_WAIT_FOR_ENTRY`, and `has_critical=true` fails closed even if flags are stripped). Reports include `- **Valuation**:` and `- **Forensics**:` lines; `single_stock_research.py` has full parity including callable `## Valuation & Forensics`; `journal_entries` persists additive `valuation_json`/`forensics_json` (strict bounded JSON) and Dossier/Journal endpoints expose them via existing journal rows.
+- v1 valuation is explicitly an **earnings-power proxy**, not a full FCFF DCF (OCF/capex not yet reliably present); `valuation.compute_fcff_dcf` is pure-library and available once cash-flow inputs exist. Always check `status`, `missing`, `warnings`, `coverage_pct`, `confidence` before relying on a valuation. Source tags `[valuation]`/`[forensics]` are considered executed only when status is `OK`/`OK|PARTIAL`; numeric grounding is source-tag scoped (market context numbers only ground lines citing market tags).
 
 ## 1. Pre-Flight Check (Run Before Every Session)
 
@@ -101,7 +102,7 @@ python graph.py --dry-run
 ### Step C — What to Read Honestly in Every Report (`exports/report_*.md`)
 Check these **6 lines** before trusting *any* stock pick:
 1. **Market Regime**: Combines Trendlyne `market_pulse` (NIFTY, breadth, VIX, FII/DII), Upstox `NIFTY50` `50/200 DMA`, **Tickertape MMI** (India `0–100`), and **CNN Fear & Greed** (US macro).
-   - During **`RISK_OFF`**, **`MMI >= 75`** (euphoria), or **`CNN < 25`**, the defensive guardrail automatically blocks `[BREAKOUT]` screeners and Pass 2 chasing retries.
+   - During **`RISK_OFF`** or **`CNN < 25`**, the defensive guardrail blocks `[BREAKOUT]` screeners and Pass 2 chasing retries. **`MMI >= 75`** (euphoria) now applies a **`0.75x` sizing multiplier** instead of hard-blocking breakouts; 2-session regime hysteresis + `VIX >= 22` crash override shape the sub-regime/playbook.
 2. **Applied vs Skipped Filters**: Never assume a filter ran if it's listed under *Skipped Filters* (missing CSV column on Trendlyne).
 3. **Qual/Timing & Action**:
    - `PRIORITY_WATCHLIST` → actionable high-conviction setup
@@ -136,23 +137,30 @@ Every scan pauses at `interrupt_before=["executor"]`.
 
 ## 3. Using the Web UI Tabs (`http://127.0.0.1:8765`)
 
+The SPA has **14 tabs** in the left navigation:
+
 | Tab | What It's For |
 | --- | --- |
-| **Recommended Stocks** | Latest deduplicated verdict per ticker grouped into `Priority`, `Radar`, and `Alert Only`, with `Track` and `Hide Falling Knives` filters. |
-| **Story Replay** | Step-by-step playback of how every agent collaborated (Market Pulse → Orchestrator → Screener → Researcher → Analyst → Critic → Verifier). |
-| **Tracking Bench** | Persistent lifecycle tracker (`WAIT_FOR_ENTRY`, `PULLBACK_ZONE`, `ENTRY_READY`, `HOLDING`, `EXIT_REVIEW`, `PROFIT_REVIEW`, `STALE_REVIEW`, `ARCHIVED`) powered by completed Upstox EOD bars (`0` LLM tokens), 2-close hysteresis, corp-action/liquidity/cyclical/staleness guards, and `Bought / Archive / Log` controls. |
-| **Stock Dossier** | Deep view for any researched ticker, including 90-day Upstox SVG price sparkline and CSV metrics. |
+| **Story Replay** | Zero-token **Executive Brief** (`Buy / Radar / Skip`, `LTP | Trigger | Stop | Size`, ablation strip, Bench pills), full step-by-step agent timeline, Verifier Guard, and HITL `y/n` gate. |
+| **Discovery Desk** | Multi-lens discovery funnel (`L1` lenses / `L0` eligibility gates), lens filters (`eligible_only`), scorecard axes and coverage; backed by read-only `/api/discovery`. |
+| **Market Today** | Cached regime/sub-regime + hysteresis banner + Strategy Playbook, **Alpha Signals** (all 6 Trendlyne feeds), Global Macro, Tickertape MMI / CNN F&G, 9-sector 1M rotation, ASM/GSM & NSE Events lookup. |
+| **Recommended Stocks** | Latest deduplicated verdict per ticker grouped into `Priority`, `Radar`, and `Alert Only`, with `Track` and `Hide Falling Knives` filters and `LTP @ call`. |
+| **Tracking Bench** | Persistent lifecycle tracker (`WAIT_FOR_ENTRY`, `PULLBACK_ZONE`, `ENTRY_READY`, `HOLDING`, `EXIT_REVIEW`, `PROFIT_REVIEW`, `STALE_REVIEW`, `ARCHIVED`) powered by completed Upstox EOD bars (`0` LLM tokens), 2-close hysteresis, corp-action/liquidity/cyclical/staleness guards, thesis pills, and `Bought / Sold / Trim / Archive / Log / Horizon / Note / Audit` confirm-gated controls. |
+| **Theses & Sell State** | Thesis registry/detail (scenarios/KPIs/catalysts/invalidation/exit rules/outcomes), deterministic sell-state recommendations (`HOLD/WATCH/TRIM/EXIT/THESIS_BROKEN/TIME_STOP/ROTATE`), confirm-gated thesis actions, and read-only **Event Timeline** (`/api/events`, linked/context-only flags). |
+| **Stock Dossier** | Deep view for any researched ticker: 90-day Upstox SVG sparkline, CSV metrics, cached Trendlyne sections, filings, journal/evidence history, portfolio context + analytics. |
 | **Radar & Audit** | Latest saved **Event Radar** and **Cross-Source Audit** reports, plus 1-click zero-token runners (`Run Event Radar`, `Run Cross-Source Audit`). |
 | **Backtest Lab** | Forensic 13.8-year leaderboard (`Gross`, `Net 1% RT`, `MaxDD`, `Avg Stks`, `Median`, `Ex-Top5%`, `Ann TO`, `Tax`, `Verdict`), `Refresh Local CSVs`, `Sync From Trendlyne`, and polite `Queue 1 Backtest`. |
-| **Run Lab** | Live SSE scan runner (`Timeline / Horizon` selector + `Auto` or locked screener) + single-ticker read-only probe (`filings`, `upstox`, `snapshot`, `buy_sell_zone`, `shareholding`). |
-| **Curiosity & Tool Lab** | Inspect Scout memos, research backlog, **3 active promoted plugins** with `runs / hits` telemetry, and staged tools. |
-| **Journal & Edge** | Filterable log of all verdicts (`Search`, `Track`, `Timing`, `Decision`) and multi-horizon outcome tracking vs `NIFTY50`. |
+| **Run Lab** | Live SSE scan runner (`Timeline / Horizon` selector, `Allow Pass 2 backup retry` opt-in, `Auto` or locked screener), single-ticker **Research This Stock**, and read-only sandbox probes (`filings`, `upstox`, `snapshot`, `delivery`, `consensus`, `insider_sast`, `buy_sell_zone`, `shareholding`). |
+| **Portfolio & Auth** | Editable local `data/portfolio.json` caps, live read-only Upstox token check + masked updater, `exports/*.md` **Reports Archive**, allowlisted **Windows Task Scheduler** (`TrendlyneBenchTracker`, `TrendlynePlatformScout`, `TrendlyneOutcomeMaturation`), and **Cache Maintenance**. |
+| **Curiosity & Tools** | Trendlyne **Semantic Atlas / PIT Memory / Sync Diff**, Scout memos & research backlog, **5 active promoted plugins** with `runs/hits` telemetry, tool search, prompt memory viewer, and **Staging-Only Builders** (`Tool Smith`, `Screener Builder`, `Page Profiler`, `Verify (AST+pytest)`). |
+| **Journal & Edge** | Scan Quality Scorecard (`Sub-Regime`, `Ablation (PB vs Cmd)`, LLM accounting), filterable verdict history, open Radar triggers, 30/90/180/365d reviews, **Feature Attribution / Ablation / Shadow Lab**, **Discovery Calibration** (fast 30d loop), and **Thesis Calibration & Promotion Gate** (slow loop). |
+| **Guide & Checklist** | Live auto-detected setup checklist (CDP, keys, Upstox, portfolio, scheduled tasks including Outcome Maturation), daily/weekly routine, and tab cheat-sheet. |
 
 ---
 
-## 4. All 9 Live Screener URLs (Configured in `config.py`)
+## 4. All 11 Live Screener URLs (Configured in `config.py`)
 
-The Orchestrator reads `config.SCREENER_PROFILES` to match each screener to today's market regime and mood:
+The Commander/playbook reads `config.SCREENER_PROFILES` (and per-screener `SCREENER_FILTERS`) to match each screener to today's market regime and mood:
 
 | Key | Track | Regime Fit | Live Trendlyne URL |
 | --- | :---: | :---: | --- |
@@ -165,6 +173,8 @@ The Orchestrator reads `config.SCREENER_PROFILES` to match each screener to toda
 | `under_valued` | `long_term` | `RISK_OFF / NEUTRAL` | `.../865818/under-valued-stocks/...` |
 | `momentum_breakout` `[BREAKOUT]` | `swing` | `RISK_ON` | `.../904153/ai-swing-breakouts/` |
 | `rel_momentum_leaders` `[BREAKOUT]` | `swing` | `RISK_ON / NEUTRAL` | `.../904264/ai-rel-momentum-leaders/` |
+| `rising_delivery` | `swing` | `RISK_ON / NEUTRAL` | `.../82566/rising-delivery-.../` |
+| `pre_results_growth` `[BREAKOUT]` | `swing` | `RISK_ON / NEUTRAL` | `.../479184/potential-outperformers-upcoming-results.../` |
 
 **Target Watchlists in Trendlyne**: `AI_Research_Shortlist` (`PRIORITY_WATCHLIST`), `AI_LongTerm_Core` (`LONG_TERM`), `AI_Swing_Setups` (`SWING`), `AI_Research_Radar` (`TRACK_WAIT_FOR_ENTRY`).
 
@@ -205,11 +215,11 @@ python tool_promoter.py --promote rel_sector_compounders   # asks explicit y/n
 - **`TIER_B_LIVE_CONNECTOR`**: Allowlisted HTTPS read-only web/JSON connector (`read_only_fetch.py`). Always requires explicit human `y/n`.
 - **`TIER_C_BLOCKED`**: Failed static AST security check — never promotable.
 
-**Promoted & active in `tl_tools/approved/` (3 plugins — auto-executed on every scan)**:
-- `ocf_compounders_5y`, `rel_sector_compounders`, `self_pe_reset_compounders`
+**Promoted & active in `tl_tools/approved/` (5 plugins — auto-executed on every scan when signature columns exist)**:
+- `cashflow_margin_expanders`, `debt_reduction_rerating`, `ocf_compounders_5y`, `rel_sector_compounders`, `self_pe_reset_compounders` (promoted copies may still appear under `tl_tools/staging/` because promotion copies allowlisted files).
 
-**Still staged in `tl_tools/staging/` (15 remaining, awaiting your `y/n`)**:
-- *Tier A (12)*: `cashflow_margin_expanders`, `debt_reduction_rerating`, `lt_bfsi_quality`, `lt_compounders`, `pe_pbv_buy_zone_quality`, `rel_magic_quality`, `rel_momentum_leaders`, `rel_zulu_garp`, `risk_adjusted_momentum_pro`, `smart_delivery_insider`, `smart_money_accumulation`, `swing_breakouts`
+**Still awaiting your `y/n` in `tl_tools/staging/` (`14` folders)**:
+- *Tier A (11)*: `lt_bfsi_quality`, `lt_compounders`, `pe_pbv_buy_zone_quality`, `pead_earnings_drift_alpha`, `rel_magic_quality`, `rel_momentum_leaders`, `rel_zulu_garp`, `risk_adjusted_momentum_pro`, `smart_delivery_insider`, `smart_money_accumulation`, `swing_breakouts`
 - *Tier B (3)*: `events_calendar`, `insider_trades`, `sector_analysis`
 
 ---
@@ -217,7 +227,7 @@ python tool_promoter.py --promote rel_sector_compounders   # asks explicit y/n
 ## 6. Weekly Maintenance & Real Edge Tracking
 
 ### On-Demand Single-Stock Research (`single_stock_research.py`, click-only)
-Runs the same deterministic guards, `asm_gsm`, `upcoming_events`, `sector_rotation`, `book_context`, Upstox V3 technicals, filings, Analyst/Critic, verifier, and deterministic vol/drawdown sizing for **one** ticker (also triggered via the UI **Research This Stock** button):
+Runs the same deterministic guards, `asm_gsm`, `upcoming_events`, `sector_rotation`, `book_context`, Upstox V3 technicals, filings, deterministic **valuation/forensics** (with critical-forensic caps even in deterministic mode), Analyst/Critic, verifier, and deterministic vol/drawdown sizing for **one** ticker (also triggered via the UI **Research This Stock** button):
 ```powershell
 python single_stock_research.py HINDZINC --horizon long_term
 python single_stock_research.py HINDZINC --horizon long_term --no-llm
@@ -238,7 +248,8 @@ Scheduled as Windows task **`TrendlyneBenchTracker`** (Mon–Fri `16:00`, `run_b
 ### Situational-Awareness Guards (All Deterministic, 0 Extra LLM Calls)
 - **Market Context Brief**: IST date/session/results-season header, NIFTY50/SENSEX A/D breadth, Upstox `india_vix` (+5D chg), FII/DII, 4 broad cap indices, 9-sector 1M rotation, `global_macro` (`USDINR`, `BRENT`, `US10Y`, `DXY`, `GOLD`, `SP500`), MMI/CNN, and 52W extremes.
 - **Red-Flag Guards**: `ASM_GSM_SURVEILLANCE` (`asm_gsm_guard.py`, `803` tickers), `BINARY_EVENT_NEAR` (`upcoming_events.py`, official NSE `/api/event-calendar`, `<=7d`), `SECTOR_HEADWIND` (using snapshot `sector`/`industry` fallback), `SECTOR_CROWDING` (`>=3` active bench tickers in same sector), `LOW_LIQUIDITY` (`<2.0 Cr/day` warn / `<0.5 Cr/day` crit), `EXTREME_VOLATILITY` (`ATR14 >= 5%` or 20d gap-down `<= -8%`), `CYCLICAL_PEAK_RISK`, `QTR_DECEL_WARNING`.
-- **Deterministic Position Sizing**: Pure Python volatility/drawdown sizing (`0.75%` illustrative risk unit ÷ stop distance, `RISK_OFF 0.5x`, warning multipliers, tier-consistent weight clamping; LLMs never guess `size_tier`).
+- **Deterministic Position Sizing**: Pure Python volatility/drawdown sizing (`0.75%` illustrative risk unit ÷ stop distance, `RISK_OFF 0.5x`, warning multipliers, `MMI >= 75` `0.75x` euphoria multiplier, optional portfolio drawdown/sector/cash caps, tier-consistent weight clamping; LLMs never guess `size_tier`).
+- **Valuation/Forensics & Grounding Guard**: `valuation`/`forensics` computed per finalist, exposed in Signal Cards/reports/Dossier; verifier uses source-tag scoped numeric grounding (market/macro numbers ground only lines citing market tags; market context is numeric-only with timestamps/free text stripped) and fail-closed critical-forensic cap precedence. `[valuation]`/`[forensics]` tags are valid only when computation status is `OK`/`OK|PARTIAL`.
 
 ### Offline Backtest Lab (`backtest_lab.py`, 0 LLM tokens)
 Audit Trendlyne backtests honestly (slippage, turnover, `LTCG`/`STCG`, `<₹50` liquidity, `2013–2019` vs `2020+`):
@@ -249,11 +260,17 @@ python backtest_lab.py --run under_valued --freq 12M --group MIDCAP
 ```
 
 ### Check Forward Outcomes (0 LLM tokens)
-Once picks reach `30 / 90 / 180 / 365` days in `data/journal.db`, score real returns vs `NIFTY50`:
+Once picks reach `30 / 90 / 180 / 365` days in `data/journal.db`, score real returns vs the NIFTY 500 price-index proxy:
 ```powershell
 python journal_review.py --horizons 30 90 180 365
+python thesis_review.py --horizons 30 90 180 365 --as-of YYYY-MM-DD   # local-only unless --online
+python run_maturation.py --offline                                   # combined + data/maturation_status.json
 ```
-> Until matured outcomes exist, treat the system as a **disciplined research & trap-avoidance funnel**, not proven alpha.
+`journal_review.run_reviews` shares a TTL cache, memoizes per-ticker fetches across horizons, and bounds work via `JOURNAL_REVIEW_MAX_ENTRIES=250` / `JOURNAL_REVIEW_MAX_FETCH_TICKERS=100`. The scheduled Windows task **`TrendlyneOutcomeMaturation`** (Mon–Fri 16:15) runs `run_maturation.ps1 -Online` (bounded read-only). Check registration with:
+```powershell
+Get-ScheduledTask -TaskName "TrendlyneOutcomeMaturation" | Get-ScheduledTaskInfo
+```
+> Until matured outcomes exist (`calibration.json` `PRIOR_ONLY`, paper gate `PAPER_ONLY`, flags OFF), treat the system as a **disciplined research & trap-avoidance funnel**, not proven alpha.
 
 ### Platform Scout (Weekly Curiosity & Audit)
 Scheduled in Windows Task Scheduler as **`TrendlynePlatformScout`** (**Sundays at 10:00 AM**, `-Dynamic -StageTop 1`).  
@@ -280,7 +297,7 @@ Get-ScheduledTask -TaskName "TrendlynePlatformScout" | Get-ScheduledTaskInfo
 > **Honest caveats**:
 > - **`SMALLCAP 12M #600327` (`43.55%` net / `3.6%` DD) has proven survivorship/lookahead bias**: year-by-year overlap shows Trendlyne filtered 2013–2025 picks using *today's* 2026 surviving smallcaps (dropping losers that blew up and dodging COVID in cash). Trust **`All NSE 12M #600194`** (`28.14%` net, `64.9%` DD) far more, and still haircut to `~15–22%` realistic expectations with steep drawdowns.
 > - Haircut `All NSE` headlines for microcap slippage, circuits, and STCG taxes; never concentrate 100% into 1–2 qualifying names, and watch for `CYCLICAL_PEAK_RISK`.
-> - The other 7 screeners cannot backtest directly on Trendlyne due to non-backtestable fields (e.g. `Relative returns vs Nifty500`, `Industry PE`, `PE 3/5/10Yr Avg`, `MF 3M%`, `Dividend yield 1yr %`, `Gross/Net NPA`).
+> - The remaining 9 configured screeners cannot backtest directly on Trendlyne due to non-backtestable fields (e.g. `Relative returns vs Nifty500`, `Industry PE`, `PE 3/5/10Yr Avg`, `MF 3M%`, `Dividend yield 1yr %`, `Gross/Net NPA`).
 
 ### Offline Verification Suite (After Any Code Edit)
 ```powershell
@@ -296,16 +313,21 @@ Click **`Run Full Analysis`** at the top of the left sidebar (visible on every t
 4. Saves Markdown report + `journal_entries` + `scan_quality` ablation columns + syncs **Tracking Bench**
 5. Clears UI caches, updates `System Status`, and opens **Story Replay → Executive Brief**
 
-### Dashboard Tabs Quick Reference (12 Tabs)
+### Dashboard Tabs Quick Reference (14 Tabs)
 - **Story Replay**: Zero-token **Executive Brief** card (`Buy / Radar / Skip`, `LTP | Trigger | Stop | Size`, ablation strip, clickable **Tracking Bench** pills), full agent timeline, Verifier Guard, and HITL `y/n` gate.
+- **Discovery Desk**: Lens/eligibility funnel and scorecard axes from `/api/discovery` (multi-lens discovery + L0 gates).
 - **Market Today**: Live cached regime (`sub_regime` + `Hysteresis Pending` banner), `Strategy Playbook`, **`Alpha Signals`** card (`F&O Participants OI`, `Equi-Weighted Sector Breadth`, `Industry Earnings Breadth`, `Market Insider/SAST`, `Discover` Risks/Catalysts, `Broker Upgrades/Downgrades`), Global Macro, Tickertape MMI / CNN F&G, 9-sector 1M rotation, ASM/GSM & NSE Events lookup.
 - **Recommended Stocks**: Deduplicated latest actionable picks only (shows `LTP @ call` vs trigger; stale `SKIP`/`NO_ACTION` downgrades excluded).
-- **Run Lab**: Custom SSE scans (with unchecked **`Allow Pass 2 backup retry`** opt-in), Single-Stock Deep Research, and Read-Only Sandbox (`delivery`, `consensus`, `insider_sast` included).
-- **Portfolio & Auth**: Editable local `data/portfolio.json` caps, live read-only Upstox token check + masked updater, `exports/*.md` Reports Archive, allowlisted **Windows Task Scheduler** (`TrendlyneBenchTracker`, `TrendlynePlatformScout`), and **Cache Maintenance**.
-- **Curiosity & Tools**: `Verify (AST+pytest)` per staged tool, `tool_smith` reuse-first search, Trendlyne catalog search, Prompt Memory viewer, and **Staging-Only Builders**.
-- **Journal & Edge**: **`Scan Quality Scorecard`** (incl. `Sub-Regime`, `Ablation (PB vs Cmd)`, LLM calls/attempts, and reported tokens or honest `n/a`), Open Radar triggers, Journal history, and 30/90/180d reviews vs NIFTY.
+- **Tracking Bench**: Lifecycle tracker with thesis pills and confirm-gated `Bought / Sold / Trim / Archive / Log / Horizon / Note / Audit` actions.
+- **Theses & Sell State**: Thesis registry/detail, sell-state recommendations, confirm-gated thesis actions, and read-only **Event Timeline**.
+- **Stock Dossier**: Deep ticker view (sparkline, CSV metrics, sections, filings, journal/evidence history, portfolio analytics).
+- **Radar & Audit**: Saved Event Radar/Cross-Source Audit reports and zero-token runners.
 - **Backtest Lab**: Forensic 13.8Y table + verbatim copy-pasteable Twin 1–3 queries.
-- **Guide & Checklist**: Live auto-detected setup checklist, daily/weekly routine, and tab cheat-sheet.
+- **Run Lab**: Custom SSE scans (with unchecked **`Allow Pass 2 backup retry`** opt-in), Single-Stock Deep Research, and Read-Only Sandbox (`delivery`, `consensus`, `insider_sast` included).
+- **Portfolio & Auth**: Editable local `data/portfolio.json` caps, live read-only Upstox token check + masked updater, `exports/*.md` Reports Archive, allowlisted **Windows Task Scheduler** (`TrendlyneBenchTracker`, `TrendlynePlatformScout`, `TrendlyneOutcomeMaturation`), and **Cache Maintenance**.
+- **Curiosity & Tools**: Trendlyne **Semantic Atlas / PIT Memory / Sync Diff**, `Verify (AST+pytest)` per staged tool, `tool_smith` reuse-first search, Trendlyne catalog search, Prompt Memory viewer, and **Staging-Only Builders**.
+- **Journal & Edge**: **`Scan Quality Scorecard`** (incl. `Sub-Regime`, `Ablation (PB vs Cmd)`, LLM calls/attempts, and reported tokens or honest `n/a`), Open Radar triggers, Journal history, **Feature Attribution / Ablation / Shadow Lab**, **Discovery Calibration** (fast loop), and **Thesis Calibration & Promotion Gate** (slow loop).
+- **Guide & Checklist**: Live auto-detected setup checklist (CDP, keys, Upstox, portfolio, scheduled tasks including Outcome Maturation), daily/weekly routine, and tab cheat-sheet.
 
 ### Optional Real Portfolio Caps (`data/portfolio.json`)
 Copy [portfolio.example.json](portfolio.example.json) to `data/portfolio.json` (gitignored) with your real `total_capital_inr`, `cash_pct`, `current_drawdown_pct`, and `holdings` to activate deterministic drawdown, sector-concentration, cash-floor, max-position, and single-stock add-on caps across both daily scans and **Research This Stock**.
@@ -319,7 +341,9 @@ Copy [portfolio.example.json](portfolio.example.json) to `data/portfolio.json` (
 | `cdp.online: false` | Run `open_chrome.bat`, confirm port `9222` Chrome window is open. |
 | `[AUTH_PAUSED]` / login redirect / CAPTCHA | Sign into Trendlyne manually inside the debug Chrome window (never bypass). |
 | `[upstox] status=auth_expired` | Refresh `UPSTOX_ACCESS_TOKEN` in `.env` (tokens expire daily). |
-| `Skipping filter 'max_pe'` / `'min_valuation_score'` | All 9 live screeners now export `skipped=[]`; if a *new* screener warns, add `PE TTM` and `Trendlyne Valuation Score` display columns inside Trendlyne (`verifier.py` downgrades picks when required filters skip). |
-| UI feels stale after code changes | `ui_server.py` sends `Cache-Control: no-store` on `/` and `/static/*` (`?v=20261228`); restart `ui_server.py` if Python changed and press `Ctrl+Shift+R`. |
-| `run_scout.ps1` blocked by ExecutionPolicy | Run with `-ExecutionPolicy Bypass` (exact command shown above). |
+| `Skipping filter 'max_pe'` / `'min_valuation_score'` | All 11 configured screeners now export `skipped=[]`; if a *new* screener warns, add `PE TTM` and `Trendlyne Valuation Score` display columns inside Trendlyne (`verifier.py` downgrades picks when required filters skip). |
+| `run_maturation.py` exits `2` / status `partial` | `--as-of` must be a valid `YYYY-MM-DD` not in the future; `partial` means an error was recorded (inspect `errors` in `data/maturation_status.json` or CLI output). |
+| Outcome maturation task not registered | Run `.\run_maturation.ps1 -RegisterWeekdayTask` or register `TrendlyneOutcomeMaturation` from **Portfolio & Auth** (requires `confirm=true`). |
+| UI feels stale after code changes | `ui_server.py` sends `Cache-Control: no-store` on `/` and `/static/*` (`?v=20261231b`); restart `ui_server.py` if Python changed and press `Ctrl+Shift+R`. |
+| `run_scout.ps1` blocked by ExecutionPolicy | Run with `-ExecutionPolicy Bypass` (exact command shown above; same for `run_maturation.ps1`). |
 | Git safety check before pushing/committing | Run `git status --short`; **never** commit `.env`, `chrome_profile/`, `data/`, `exports/`, or `*.db`. |

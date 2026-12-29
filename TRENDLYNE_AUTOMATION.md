@@ -1,5 +1,7 @@
 # Trendlyne Chrome CDP Automation Playbook
 
+> **Current baseline (2026-12-29)**: **`672 passed, 2 warnings`** offline `pytest` (workspace + clean clone); read-only Trendlyne automation includes 11 configured screeners, 10 finalist `stock_section` readers, 6 alpha feeds, and the deterministic valuation/forensics + maturation pipeline documented in [ARCHITECTURE.md](ARCHITECTURE.md) and [SYSTEMATIC_RESEARCH_DESK_PLAN.md](SYSTEMATIC_RESEARCH_DESK_PLAN.md).
+
 This playbook covers reliable, polite automation of your **existing standard Trendlyne web subscription** via **Playwright + Chrome DevTools Protocol (`--remote-debugging-port=9222`)**—without Trendlyne's MCP add-on and without bypassing any login, paywall, or anti-bot gate.
 
 ---
@@ -32,14 +34,14 @@ Using Trendlyne's native **CSV Export** is dramatically faster, cleaner, and far
 1. Open a temp tab and navigate to `SCREENERS[screener_key]`.
 2. Wait `2–3s` for the table to settle; check for login redirect or CAPTCHA (pause immediately if seen).
 3. Trigger `page.expect_download()` via `EXPORT_DROPDOWN` (`#exportOptionContainer .react__select__control`) → `EXPORT_THIS_TABLE_OPT` (`This Table`).
-   - **Live finding (2026-12-21)**: Trendlyne's `This Table` option exports only the current **Page Size** (currently `10` rows). Raise `Page Size` on the saved screener (or automate selecting it) if you want larger exports.
+   - **Live finding**: Trendlyne's `This Table` option exports only the current **Page Size**; older `Page Size: 10` exports were truncated. Saved screeners should use **`Page Size: 50`**, and `export_and_filter_screener_with_meta` / two-screener union request up to `max_rows=50` (10-row exports raise a `Data Gaps` warning and legacy-truncation telemetry). Check `truncated_reports_pct` in the Scan Quality scorecard.
 4. Save file into `exports/<screener_key>_<YYYYMMDD_HHMMSS>.csv` and validate it is not an HTML login page (`_validate_csv_file`).
 5. Close the temp tab.
 6. Read CSV via `pandas.read_csv(...)`:
    - Strip leading/trailing whitespace from column headers (`df.columns = df.columns.str.strip()`).
    - Coerce numeric columns cleanly (`_clean_numeric_series`: handles `%`, `,`, `₹`, `Cr.`, parentheses negatives, `-`/`--`; does NOT silently treat `Lakh` as `Cr`).
-   - Apply exact cutoffs from `config.FILTERS` and track `applied_filters` vs `skipped_filters` (missing columns).
-   - Sort by `config.RANK_BY_COLUMN` and return the **top 8–10 rows** as `list[dict]` (including `stock_name`).
+   - Apply per-screener `SCREENER_FILTERS` (fallback `config.FILTERS`) and track `applied_filters` vs `skipped_filters` (missing columns); raw rows are preserved for the Evidence Lake.
+   - Sort by rank preset (`rank_candidates`, whitespace/alias-normalized) and keep filtered candidates + raw pool for the Stage-1 Upstox pre-screen / 2-screener union. `BSE_ONLY` rows are tagged (non-blocking) rather than silently dropped.
 
 ---
 
@@ -72,16 +74,33 @@ Cap deep-dive visits at **3–5 stocks per run** and strictly enforce **`<= 2,50
 | Tool | Source / Page | Default Cache TTL | Status |
 | --- | --- | :---: | --- |
 | `market_pulse()` | `/markets-today-loggedin/` | `30m` | Live-verified |
-| `upstox_technicals(isin)` | Upstox V3 historical candles (`GET`) | `6h` | Live-verified |
-| `nse_announcements(ticker, bse_code)` | BSE public JSON (45d) → NSE fallback | `6h` | Live-verified (finalists only) |
-| `stock_section(url, "shareholding")` | `/equity/share-holding/<id>/<T>/latest/<slug>/` | `24h` | Live-verified (`INFY`) |
-| `stock_section(url, "monthly_mf")` | `/equity/monthly-mutual-fund-share-holding/<id>/<T>/latest/<slug>/` | `24h` | Live-verified (`INFY`, filters arbitrage funds) |
-| `stock_section(url, "financials")` | `/fundamentals/financials/<id>/<T>/<slug>/` | `7d` | Live-verified (`INFY`) |
-| `stock_section(url, "deals")` | `/equity/bulk-block-deals/<T>/<id>/<slug>/` | `12h` | Live-verified (`INFY`, non-intraday) |
-| `stock_section(url, "buy_sell_zone")` | `/tools/buy-sell-zone/<id>/<T>/<slug>/` | `24h` | Live-verified (`INFY`) |
-| `stock_section(url, "research_reports")` | `/research-reports/stock/<id>/<T>/<slug>/` | `24h` | Live-verified (`INFY`, broker targets/recos) |
-| `stock_section(url, "corporate_actions")` | `/equity/corporate-actions/<T>/<id>/<slug>/` | `7d` | Live-verified (`INFY`, bonus/split/dividend) |
+| `upstox_technicals(isin)` | Upstox V3 historical candles (`GET`) | `6h` (map `7d`) | Live-verified |
+| `nse_announcements(ticker, bse_code)` | BSE public JSON (45d) → NSE fallback + top-1 material PDF excerpt | `6h` | Live-verified (finalists only) |
+| `global_macro()` | Public Yahoo Finance chart JSON (`USDINR`, `BRENT`, `US10Y`, `DXY`, `GOLD`, `SP500`) | `1h` | Live-verified (0 Trendlyne pages) |
+| `external_sentiment()` | Tickertape MMI + CNN Fear & Greed public JSON | `1h` | Live-verified (0 Trendlyne pages) |
+| `asm_gsm_guard()` | Trendlyne ASM/GSM active surveillance list (~800 tickers) | `24h` | Live-verified |
+| `upcoming_events()` | Official NSE `/api/event-calendar` JSON | `6h` | Live-verified |
+| `nse_corporate_actions()` | Official NSE corporate-actions JSON | `24h` | Live-verified (large-gap verification) |
+| `stock_section(url, "shareholding")` | `/equity/share-holding/<id>/<T>/latest/<slug>/` | `24h` | Live-verified |
+| `stock_section(url, "monthly_mf")` | `/equity/monthly-mutual-fund-share-holding/<id>/<T>/latest/<slug>/` | `24h` | Live-verified (filters arbitrage funds) |
+| `stock_section(url, "financials")` | `/fundamentals/financials/<id>/<T>/<slug>/` | `7d` | Live-verified (YoY + absolute Rs Cr levels) |
+| `stock_section(url, "deals")` | `/equity/bulk-block-deals/<T>/<id>/<slug>/` | `12h` | Live-verified (skips intraday flips) |
+| `stock_section(url, "buy_sell_zone")` | `/tools/buy-sell-zone/<id>/<T>/<slug>/` | `24h` | Live-verified |
+| `stock_section(url, "research_reports")` | `/research-reports/stock/<id>/<T>/<slug>/` | `24h` | Live-verified (broker targets/recos) |
+| `stock_section(url, "corporate_actions")` | `/equity/corporate-actions/<T>/<id>/<slug>/` | `7d` | Live-verified (bonus/split/dividend) |
+| `stock_section(url, "delivery")` | `/equity/delivery-analysis/<id>/<T>/<slug>/` | `24h` | Live-verified (2026-12-28) |
+| `stock_section(url, "consensus")` | `/equity/consensus-estimates/<id>/<T>/<slug>/` | `24h` | Live-verified (2026-12-28) |
+| `stock_section(url, "insider_sast")` | `/equity/insider-trading-sast/all/<T>/<id>/<slug>/` | `24h` | Live-verified (`180d` recency guard) |
+| `trendlyne_alpha()` (`participants_oi`) | `/futures-options/reports/participants-wise-oi/` | `6h` | Live-verified |
+| `trendlyne_alpha()` (`industry_results`) | `/dashboard/results/industry/` | `24h` | Live-verified |
+| `trendlyne_alpha()` (`broker_actions`) | `/research-reports/recent-upgrades/` + downgrades | `6h` | Live-verified |
+| `trendlyne_alpha()` (`discover_alerts`) | `/discover/` alert feed parser (risk alerts + fresh catalysts) | `4h` | Live-verified |
+| `trendlyne_alpha()` (`group_insider`) | `/equity/group-insider-trading-sast/` | `6h` | Live-verified |
+| `trendlyne_alpha()` (`equi_sector_breadth`) | `/equity/sector-bullish-bearish-breadth/equi-weighted/` | `6h` | Live-verified |
 | `superstars_feed()` | `/portfolio/superstar-shareholders/index/` | `7d` | Live-verified (12 active moves) |
+| `swot_checklist()` (SWOT/checklist + concalls) | Trendlyne SWOT/checklist & concall pages | `24h` / `7d` | Live-verified (Track B) |
+| `discover_bank()` | Parameterized `/discover/?search_phrase=` queries | `4h` | Live-verified (Track B) |
+| `stock_notes()` | HITL thesis mirror `/member/diary/modal/...` | dry-run default | HITL-gated (`confirm=False` default) |
 | `market_events()` (`market_insights`) | `/market-insights/` | `2h` | Live-verified (25 items, filters `Forecaster` hype) |
 | `market_events()` (`rapid_results`) | `/rapid-results/all/` | `4h` | Live-verified (15 quarterly YoY/QoQ cards) |
 | `market_events()` (`conference_calls`) | `/conference-calls/` | `6h` | Live-verified (12 unlocked transcript/PDF cards) |
@@ -128,9 +147,8 @@ Prevents accidentally **un-watchlisting** a stock you already track:
 ## 8. Centralized Selectors (`config.py`)
 
 All CSS/role/text locators live exclusively inside `SELECTORS` in `config.py`:
-- `EXPORT_BTN`
+- `EXPORT_DROPDOWN` / `EXPORT_THIS_TABLE_OPT` / `EXPORT_BTN`
 - `SEARCH_INPUT`
-- `WATCHLIST_BTN`
-- `WATCHLIST_MODAL_ITEM`
+- `WATCHLIST_BTN` / `WATCHLIST_MODAL_ITEM` / `WATCHLIST_SAVE_BTN`
 
-Sprint 1 verifies `EXPORT_BTN` and exact CSV column headers. Sprint 2 verifies `SEARCH_INPUT`, snapshot selectors, `WATCHLIST_BTN`, and `WATCHLIST_MODAL_ITEM` on one test ticker (`INFY` or `TCS`).
+Verified live workflow: CSV export via `This Table` (use `Page Size: 50`), autocomplete navigation with strict `/equity/<id>/` URL verification, snapshot DVM/technical/ownership extraction, visible-only `.dropdown-menu.wldd` watchlist detection with `/relationships/remove/` guard, and DOM fail-closed watchlist adds (zero fallback clicks). For a new or changed page, probe with `python page_profiler.py` into `tl_tools/staging/<name>/` only (never auto-promoted).

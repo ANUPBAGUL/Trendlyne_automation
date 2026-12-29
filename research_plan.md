@@ -1,3 +1,5 @@
+> **Historical note:** This is an early v1 design review kept for context. For the current implemented system, see [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md), [SYSTEMATIC_RESEARCH_DESK_PLAN.md](SYSTEMATIC_RESEARCH_DESK_PLAN.md), and [AGENTS.md](AGENTS.md).
+
 This is a **strong, pragmatic v1 architecture**. Most people building agentic stock researchers fall into the trap of creating bloated multi-agent swarms that burn tokens debating surface-level ratios. Your instinct to put a **0-token deterministic funnel** in front of a lean 3-LLM pipeline—and to separate business quality from entry timing—puts this well ahead of typical LangChain finance projects.
 
 That said, as currently designed, this will behave like a **top 5% quantamental screener**, not a **top 0.01% stock researcher**. Below is what you nailed, where the plan will break in live markets, and how to close the gap.

@@ -10,10 +10,10 @@
 
 ```mermaid
 flowchart BT
-    T1["Tier 1 — Offline Unit Tests (pytest, ~40-50s, 0 tokens, 0 network)\nEvery parser, rule, verifier, cache, AST check, API contract"] --> T2["Tier 2 — Contract & Security Gates\nNo secrets leaked, no .innerHTML, confirm=true, read-only Upstox/BSE/NSE, prompt-injection"]
-    T2 --> T3["Tier 3 — Live Read-Only Smoke Tests (Chrome CDP + Upstox + BSE/NSE)\nDOM drift, CSV double spaces, NULL traps, arbitrage noise, non-bank leaks"]
-    T3 --> T4["Tier 4 — UI End-to-End & Forensic Audit\nDB count match, real SSE stream, dry-run HITL decline, Playwright 0 console errors + screenshots"]
-    T4 --> T5["Tier 5 — Investing Edge Validation (30/90/180/365d)\njournal_review.py vs NIFTY 50 + Trendlyne backtester (NOT pytest!)"]
+    T1["Tier 1 — Offline Unit Tests (pytest, ~70s for 672 tests, 0 tokens, 0 network)\nEvery parser, rule, verifier, valuation/forensics, maturation, cache, AST check, API contract"] --> T2["Tier 2 — Contract & Security Gates\nNo secrets leaked, no .innerHTML, confirm=true, read-only Upstox/BSE/NSE, prompt-injection, source-scoped grounding"]
+    T2 --> T3["Tier 3 — Live Read-Only Smoke Tests (Chrome CDP + Upstox + BSE/NSE)\nDOM drift, CSV double spaces, NULL traps, arbitrage noise, non-bank leaks, live dry-run report valuation/forensics"]
+    T3 --> T4["Tier 4 — UI End-to-End & Forensic Audit\nDB count match, real SSE stream, dry-run HITL decline, scheduler/task checks, Playwright 0 console errors + screenshots"]
+    T4 --> T5["Tier 5 — Investing Edge Validation (30/90/180/365d)\njournal_review.py + thesis_review.py + run_maturation.py vs NIFTY 500 price-index proxy + Trendlyne backtester (NOT pytest!)"]
 ```
 
 | Tier | Proves | Does **NOT** Prove | Required Before |
@@ -22,7 +22,7 @@ flowchart BT
 | **2. Security & Contract** | Zero secret leaks, XSS safety, mutation gates, AST safety | Real-world UX or market edge | Every UI / tool / agent change |
 | **3. Live Read-Only Smoke** | Selectors, URLs, CSV headers, real HTTP 200 JSON, plan tier | Safe watchlist write clicks, profit | Promoting any new scraper/screener |
 | **4. UI Forensic Audit** | No fake/hardcoded stats, real SSE + HITL resume, 0 JS errors | Predictive alpha | Shipping any UI / `ui_server.py` change |
-| **5. Forward Edge (`journal_review.py`)** | Whether strategies actually beat **NIFTY 50** | Nothing before 30–90d mileage | Calling any strategy "effective" |
+| **5. Forward Edge (`journal_review.py`, `thesis_review.py`, `run_maturation.py`)** | Whether strategies actually beat the **NIFTY 500 price-index proxy** | Nothing before 30–100d matured mileage; proxy is not official TRI | Calling any strategy "effective" |
 
 ---
 
@@ -87,12 +87,14 @@ Every UI change must pass **all 4 checks**:
    - Exercise every interactive control (drawer open + `Escape`, Story/Table toggle, run switcher, Journal filters + `Clear`, Light/Dark theme toggle, read-only sandbox probe).
    - **Visually inspect screenshots** (`read_file`) to catch contrast bugs (like unstyled white `<input type="number">` on dark theme!), clipping, or bad defaults (like sorting numeric BSE code `506532` ahead of `HINDZINC`).
 
-### E. Forward Investing-Edge Testing (`journal_review.py` + Trendlyne Backtester)
+### E. Forward Investing-Edge Testing (`journal_review.py` + `thesis_review.py` + `run_maturation.py` + Trendlyne Backtester)
 - Passing `pytest` **never** proves a stock strategy makes money.
 - Treat any new screener or agent thesis as **unproven** until:
   1. Backtestable params (`backtest: true` in `data/trendlyne_params_india_full.json`) are checked inside Trendlyne's native backtester.
-  2. `python journal_review.py` accumulates **30 / 90 / 180 / 365-day** realized excess returns vs **NIFTY 50** in `data/journal_reviews.json`.
-  3. **Rule**: Compare honestly against simply holding a Nifty 50 / Quality 30 index fund. Retire rules that persistently lag.
+  2. `python journal_review.py --horizons 30 90 180 365` accumulates realized excess returns vs the **NIFTY 500 price-index proxy** in `data/journal_reviews.json` (capped/memoized, read-only `as_of` cutoff; not official TRI, no dividends).
+  3. `python thesis_review.py --horizons 30 90 180 365 --as-of YYYY-MM-DD` matures pool/thesis outcomes into `data/calibration.json`; check `calibration.status` (`PRIOR_ONLY` until >=30 matured distinct theses with probabilities, Brier beating base, ECE <=0.10) and `paper_gate.status` (`PAPER_ONLY` until >=100 matured + Brier/ECE/EV IC/net expectancy after costs criteria).
+  4. `python run_maturation.py --offline` (or `--online` bounded) verifies the combined maturation path and atomic `data/maturation_status.json`; offline mode must skip network and record `skipped_offline` honestly.
+  5. **Rule**: Compare honestly against simply holding a Nifty 50 / Quality 30 index fund. Retire rules that persistently lag. Until matured outcomes exist (`0` as of 2026-12-29), executor stays forced dry-run (`PAPER_ONLY_FORWARD_VALIDATION`, `ENABLE_EV_SIZING=False`, `DECISION_POLICY="legacy"`, `ENABLE_CALIBRATED_PROBABILITIES=False`).
 
 ---
 
@@ -102,8 +104,17 @@ Every UI change must pass **all 4 checks**:
 
 ```powershell
 # 1. Syntax + full isolated offline test suite (ignores staging/ drafts via pytest.ini)
-python -m py_compile config.py tools.py graph.py ui_server.py platform_scout.py screener_builder.py journal_review.py
+python -m py_compile config.py tools.py graph.py single_stock_research.py journal_review.py ui_server.py platform_scout.py screener_builder.py run_maturation.py tl_tools/core/valuation.py tl_tools/core/maturation.py tl_tools/core/verifier.py
 python -m pytest -q
+node --check ui/app.js
+git diff --check
+
+# 1b. Clean-clone offline test (uses tracked fixtures, no data/ or exports/)
+$path = python "$env:TEMP\opencode\clean_copy.py"; Push-Location $path; python -m pytest -q; Pop-Location
+
+# 1c. Offline maturation smoke (no network, no watchlist/portfolio/config writes)
+python run_maturation.py --offline
+python run_maturation.py --as-of 2099-01-01 --no-save --no-journal   # expect exit 2
 
 # 2. Check all staged bundles individually (never leave broken drafts)
 python tool_promoter.py --list
@@ -143,6 +154,11 @@ Keep this log short and real — every item below actually happened in this repo
 | Staged `test_tool.py`, sibling `conftest.py`/`helper.py`, and raw LLM `"""` docstrings could execute/inject during promotion | Tier 1/Code review (hardening Phase 5) | Exact staged-bundle allowlist + AST audit of `test_tool.py` before pytest + `--noconftest` + scrubbed env/dotenv disable; repr-safe generated docstrings; redirect guards on PDF/browser fetches |
 | Corrupt `journal_reviews.json`/backlog/cache/spec silently looked like `0` matured reviews or clean backlog; manual single-stock rows polluted rotation/bench enrollment | Tier 1/Code review (hardening Phase 6) | Explicit `errors`/`discovery_errors` surfacing in Scout/API/scorecard; manual single rows excluded from scanner freshness + bench sync; bench audit clears only after financials refresh |
 | Scans with zero evaluations left no `scan_quality` log; no LLM timeout/token accounting | Tier 1/Code review (hardening Phase 7) | Always log `scan_quality` (incl. zero-eval scans); provider request timeouts + `llm_usage` calls/attempts/retries/timeouts/latency and nullable provider token counts persisted to reports/`scan_quality` (honest `tokens=n/a`) |
+| Timestamp/free text in market context could ground fabricated stock numbers; raw `global_macro` leaked dates/URLs into verifier bundles | Security review + Tier 1 (Phase 8) | Numeric-only `_market_evidence_context` (drops timestamps/free text/errors/headlines/URLs) + source-tag scoped numeric grounding; regression test proves `29` from a timestamp cannot ground `[screener]` RSI claim while `[market_pulse]` macro claim remains grounded |
+| Critic `DOWNGRADE_TO_WAIT` masked a critical forensic cap (`VERIFY_GAP` should win); `has_critical=true` with stripped flags could pass | Tier 1/Code review (Phase 9) | `_cap_rank` cap precedence + fail-closed `has_critical` check + reason formatting (`forensic_critical=...` / `has_critical_true`) tests |
+| `single_stock_research.py` bypassed valuation/forensics + critical gate that `graph.py` had | Python/security review (Phase 9) | Single-stock parity wiring + deterministic-mode critical forensic cap + report section + test; failed computation statuses not advertised as citeable sources |
+| `journal_review.run_reviews` refetched candles per horizon/ticker with no budget and ignored `as_of` in due queries; maturation had no nonzero error exit | Security review + Tier 1 (Phase 8) | Shared `TTLCache`, per-key memoization, `as_of` read-only queries, validated horizons, entry/fetch caps, maturation strict `as_of` + nonzero exit + tests |
+| Negative/parenthesized Rs Cr loss lines were dropped; extreme PE/growth inputs could produce NaN/Inf in valuation JSON | Python review + Tier 1 (Phase 9) | Parser handles negative/parenthesized amounts; finite/bounds guards + scenario clear + strict JSON (`allow_nan=False`) tests |
 
 ---
 
