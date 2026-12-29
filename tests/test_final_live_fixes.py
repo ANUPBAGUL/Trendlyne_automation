@@ -676,8 +676,8 @@ def test_graph_analyst_bundle_carries_consensus_and_delivery_into_quant_plan():
     assert bundle["consensus"]["target_price"] == 125.0
     assert bundle["delivery"]["rising"] is True
     ev = out["raw_evaluations"][0]
-    assert ev["target_price"] == 125.0
-    assert ev["target_source"] == "consensus_target"
+    assert ev["consensus_reference"] == 125.0
+    assert ev["target_source"] != "consensus_target"
     assert ev["quant_components"]["delivery_adj"] == 0.25
     assert "ENTRY:" in signal_card.format_signal_card_prompt(out["signal_cards"]["TEST"])
 
@@ -733,7 +733,8 @@ def test_delivery_and_consensus_sections_wire_into_plan_scoring_and_signal_card(
         "classification": {"entry_timing": "READY", "track": "long_term"},
     }
     plan = scoring.compute_trade_plan(bundle, track="long_term")
-    assert plan["target_price"] == 125.0 and plan["target_source"] == "consensus_target"
+    assert plan["target_price"] == 130.0 and plan["target_source"] == "high_52w"
+    assert plan["consensus_reference"] == 125.0
     q = scoring.compute_quant_score(bundle)
     assert q["quant_components"]["delivery_adj"] == 0.25
     assert q["quant_components"]["consensus_adj"] == 0.25

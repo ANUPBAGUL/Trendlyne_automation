@@ -10,7 +10,8 @@ import ui_server
 
 
 def test_horizon_profiles_respect_filter_bounds_and_ui_config():
-    assert set(config.HORIZON_PROFILES.keys()) == {"auto", "swing_1w", "positional_1m", "long_term"}
+    expected_horizons = {"auto", "event_1d", "swing_1w", "positional_1m", "long_term", "multibagger"}
+    assert set(config.HORIZON_PROFILES.keys()) == expected_horizons
     for name, prof in config.HORIZON_PROFILES.items():
         merged = graph._safe_merge_filters(config.FILTERS, prof["filters"])
         for k, val in merged.items():
@@ -24,7 +25,7 @@ def test_horizon_profiles_respect_filter_bounds_and_ui_config():
 
     payload = ui_server.api_config_screeners()
     assert "horizons" in payload
-    assert set(payload["horizons"].keys()) == {"auto", "swing_1w", "positional_1m", "long_term"}
+    assert set(payload["horizons"].keys()) == expected_horizons
 
     app_js = (Path(__file__).resolve().parents[1] / "ui" / "app.js").read_text(encoding="utf-8")
     assert ".innerHTML" not in app_js

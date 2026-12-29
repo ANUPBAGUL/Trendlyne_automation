@@ -13,6 +13,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+import config
 from tl_tools.core.rules import _to_float
 
 _IST = timezone(timedelta(hours=5, minutes=30))
@@ -223,22 +224,64 @@ def _is_trigger_already_satisfied(
     return False
 
 
+def _extract_consensus_reference(
+    bundle: dict[str, Any],
+    snap: dict[str, Any],
+    ltp: float | None,
+) -> tuple[float | None, float | None]:
+    """Return (consensus_price, consensus_gap_pct) strictly as a diagnostic reference.
+
+    Sell-side consensus targets are lagging public expectations, NEVER intrinsic fair value.
+    """
+    cons = bundle.get("consensus") if isinstance(bundle.get("consensus"), dict) else {}
+    cons_metrics = cons.get("metrics") if isinstance(cons.get("metrics"), dict) else {}
+    snap_cons_metrics = snap.get("consensus_metrics") if isinstance(snap.get("consensus_metrics"), dict) else {}
+    for raw in (
+        cons.get("target_price"),
+        cons_metrics.get("target_price"),
+        snap.get("consensus_target"),
+        snap_cons_metrics.get("target_price"),
+    ):
+        px = _to_float(raw)
+        if px is not None and px > 0:
+            gap = round(((px - ltp) / ltp) * 100.0, 2) if (ltp is not None and ltp > 0) else None
+            return round(px, 2), gap
+    return None, None
+
+
+def _extract_valuation_base_target(bundle: dict[str, Any], ltp: float) -> float | None:
+    """Extract earnings-power base/expected fair value from valuation engine when OK."""
+    val = bundle.get("valuation")
+    if not isinstance(val, dict) or str(val.get("status") or "").upper() != "OK":
+        return None
+    # Prefer explicit base scenario fair value over blended expected value
+    for sc in val.get("scenarios") or []:
+        if isinstance(sc, dict) and str(sc.get("name") or "").strip().lower() == "base":
+            fv = _to_float(sc.get("fair_value") if sc.get("fair_value") is not None else sc.get("target_price"))
+            if fv is not None and fv > ltp * 1.03 and fv <= ltp * 2.0:
+                return round(fv, 2)
+    up_pct = _to_float(val.get("expected_upside_pct"))
+    if up_pct is not None and 3.0 < up_pct <= 100.0:
+        return round(ltp * (1.0 + up_pct / 100.0), 2)
+    return None
+
+
 def _derive_target(
     bundle: dict[str, Any],
     snap: dict[str, Any],
     ut: dict[str, Any],
     ltp: float,
 ) -> tuple[float | None, str]:
-    """Derive objective upside target strictly from observed data (> 3% above LTP)."""
+    """Derive objective upside target strictly from earnings power or market resistance.
+
+    Sell-side consensus is intentionally NOT used as #1 target (it is exposed
+    separately as ``consensus_reference`` for expectations comparison).
+    """
     min_target = ltp * 1.03
-    cons = bundle.get("consensus") if isinstance(bundle.get("consensus"), dict) else {}
-    cons_metrics = cons.get("metrics") if isinstance(cons.get("metrics"), dict) else {}
-    snap_cons_metrics = snap.get("consensus_metrics") if isinstance(snap.get("consensus_metrics"), dict) else {}
+    val_base = _extract_valuation_base_target(bundle, ltp)
+    if val_base is not None and val_base > min_target:
+        return val_base, "valuation_base"
     candidates = (
-        ("consensus_target", cons.get("target_price")),
-        ("consensus_target", cons_metrics.get("target_price")),
-        ("consensus_target", snap.get("consensus_target")),
-        ("consensus_target", snap_cons_metrics.get("target_price")),
         ("high_52w", ut.get("high_52w")),
         ("swing_high_20d", ut.get("swing_high_20d")),
     )
@@ -298,6 +341,404 @@ def _pick_metric(metrics: dict[str, Any], *aliases: str) -> float | None:
             if val is not None:
                 return val
     return None
+
+
+def compute_business_score(bundle: dict[str, Any]) -> dict[str, Any]:
+    """Score Ownable Business Quality & Valuation (0-100) with ZERO technical/timing inputs."""
+    m = bundle.get("metrics") or {}
+    fin = bundle.get("financials") or {}
+    forensics = bundle.get("forensics") if isinstance(bundle.get("forensics"), dict) else {}
+    val_mod = bundle.get("valuation") if isinstance(bundle.get("valuation"), dict) else {}
+    flags = bundle.get("red_flags") or []
+    flag_codes = {str(f.get("code") or "") for f in flags}
+
+    dur = _pick_metric(m, "Durability Score")
+    val_s = _pick_metric(m, "Valuation Score")
+    pe = _pick_metric(m, "PE TTM")
+    roe = _pick_metric(m, "ROE Annual %", "ROE Ann %")
+    roce = _pick_metric(m, "ROCE Annual %", "ROCE Ann %")
+    rev_yoy = _pick_metric(
+        m,
+        "Revenue YoY Growth %",
+        "Revenue Growth Annual YoY %",
+        "Rev Growth Ann YoY %",
+        "Rev Growth Qtr YoY %",
+        "Rev YoY Gr Qtr%",
+    )
+    if rev_yoy is None:
+        rev_yoy = _to_float(fin.get("revenue_yoy_pct"))
+    pat_yoy = _pick_metric(
+        m,
+        "Net Profit YoY Growth %",
+        "Net Profit Annual YoY Growth %",
+        "Net Profit Ann YoY Growth %",
+        "PAT YoY Gr FY%",
+        "PAT YoY Gr Qtr%",
+    )
+    if pat_yoy is None:
+        pat_yoy = _to_float(fin.get("pat_yoy_pct"))
+    piotroski = _pick_metric(m, "Piotroski Score")
+    de = _pick_metric(m, "Debt/Equity", "Debt to Equity", "Total Debt to Total Equity Annual")
+    pledge = _pick_metric(m, "Prom Pledge Qtr%", "Promoter Pledge %")
+
+    weights = {"quality": 0.35, "growth": 0.25, "valuation": 0.20, "forensics": 0.20}
+    parts: dict[str, float] = {}
+
+    q_vals: list[float] = []
+    if dur is not None:
+        q_vals.append(_lin(dur, 40.0, 90.0))
+    if roe is not None:
+        q_vals.append(_lin(roe, 8.0, 28.0))
+    if roce is not None:
+        q_vals.append(_lin(roce, 10.0, 30.0))
+    if q_vals:
+        parts["quality"] = sum(q_vals) / len(q_vals)
+
+    g_vals: list[float] = []
+    if rev_yoy is not None:
+        g_vals.append(_lin(rev_yoy, -10.0, 30.0))
+    if pat_yoy is not None:
+        g_vals.append(_lin(pat_yoy, -15.0, 40.0))
+    if g_vals:
+        parts["growth"] = sum(g_vals) / len(g_vals)
+
+    v_vals: list[float] = []
+    if val_s is not None:
+        v_vals.append(_lin(val_s, 25.0, 80.0))
+    if pe is not None and pe > 0:
+        v_vals.append(1.0 - _lin(pe, 10.0, 60.0))
+    verdict = str(val_mod.get("verdict") or "").upper()
+    if verdict == "UNDERVALUED":
+        v_vals.append(0.9)
+    elif verdict == "FAIRLY_VALUED":
+        v_vals.append(0.55)
+    elif verdict == "OVERVALUED":
+        v_vals.append(0.15)
+    if v_vals:
+        parts["valuation"] = sum(v_vals) / len(v_vals)
+
+    f_vals: list[float] = []
+    if piotroski is not None:
+        f_vals.append(_lin(piotroski, 2.0, 9.0))
+    if de is not None:
+        f_vals.append(1.0 - _lin(de, 0.0, 2.0))
+    if pledge is not None:
+        f_vals.append(1.0 - _lin(pledge, 0.0, 20.0))
+    for_flags = forensics.get("flags") or []
+    if str(forensics.get("status") or "").upper() == "OK" and not for_flags:
+        f_vals.append(0.9)
+    if f_vals:
+        parts["forensics"] = sum(f_vals) / len(f_vals)
+
+    total_w = sum(weights[k] for k in parts)
+    if total_w <= 0:
+        return {"score": 0, "grade": "D", "coverage_pct": 0.0, "ownable": False, "components": {}}
+    raw = (sum(parts[k] * weights[k] for k in parts) / total_w) * 100.0
+    # Strictly fundamental / governance penalties only (NO technical/RSI/macro penalties!)
+    crit_fund_flags = {
+        "EARNINGS_QUALITY_LOW", "HIGH_PROMOTER_PLEDGE", "GOVERNANCE_RISK",
+        "FORENSIC_ACCRUAL_RISK", "FORENSIC_DISTRESS_RISK", "FORENSIC_GOVERNANCE_RISK",
+        "ASM_GSM_SURVEILLANCE",
+    }
+    has_for_crit = bool(forensics.get("has_critical")) or any(
+        isinstance(ff, dict) and ff.get("severity") == "critical" for ff in for_flags
+    )
+    has_fund_crit = has_for_crit or bool(flag_codes & crit_fund_flags)
+    penalty = 25.0 if has_fund_crit else 0.0
+    if "CYCLICAL_PEAK_RISK" in flag_codes:
+        penalty += 10.0
+    if "QTR_DECEL_WARNING" in flag_codes:
+        penalty += 5.0
+    score = int(round(max(0.0, min(100.0, raw - penalty))))
+    grade = "A" if score >= 75 else ("B" if score >= 60 else ("C" if score >= 45 else "D"))
+    ownable = bool(score >= 65 and not has_fund_crit)
+    return {
+        "score": score,
+        "grade": grade,
+        "coverage_pct": round(total_w * 100.0, 1),
+        "ownable": ownable,
+        "has_fundamental_blocker": has_fund_crit,
+        "components": {k: round(v * 100.0, 1) for k, v in parts.items()},
+    }
+
+
+def compute_timing_score(
+    bundle: dict[str, Any],
+    *,
+    regime: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Score Tactical Entry Timing (0-100) with ZERO fundamental ROE/ROCE/PE inputs."""
+    m = bundle.get("metrics") or {}
+    snap = bundle.get("snapshot") or {}
+    ut = snap.get("upstox_tech") or {}
+    flags = bundle.get("red_flags") or []
+    flag_codes = {str(f.get("code") or "") for f in flags}
+
+    mom = _pick_metric(m, "Momentum Score")
+    pct50 = _to_float(ut.get("pct_vs_dma50"))
+    pct200 = _to_float(ut.get("pct_vs_dma200"))
+    rsi = _to_float(ut.get("rsi_14"))
+    rs_raw = snap.get("rs_vs_nifty_1m")
+    if rs_raw is None:
+        rs_raw = ut.get("rs_vs_nifty_1m") if ut.get("rs_vs_nifty_1m") is not None else ut.get("rs_1m_pct")
+    rs1m = _to_float(rs_raw)
+    vol_ratio = _to_float(ut.get("vol_ratio_20d"))
+    vol_partial = bool(ut.get("volume_partial"))
+
+    weights = {"trend": 0.45, "rs": 0.25, "oscillator": 0.15, "volume": 0.15}
+    parts: dict[str, float] = {}
+
+    t_vals: list[float] = []
+    if mom is not None:
+        t_vals.append(_lin(mom, 30.0, 80.0))
+    if pct50 is not None:
+        t_vals.append(0.9 if 0.0 <= pct50 <= 12.0 else (0.5 if pct50 > 12.0 else _lin(pct50, -18.0, 0.0) * 0.45))
+    if pct200 is not None:
+        t_vals.append(0.9 if pct200 >= 0.0 else _lin(pct200, -25.0, 0.0) * 0.4)
+    if t_vals:
+        parts["trend"] = sum(t_vals) / len(t_vals)
+    if rs1m is not None:
+        parts["rs"] = _lin(rs1m, -10.0, 12.0)
+    if rsi is not None:
+        if 50.0 <= rsi <= 68.0:
+            parts["oscillator"] = 0.92
+        elif 40.0 <= rsi < 50.0:
+            parts["oscillator"] = 0.55
+        elif 68.0 < rsi <= 76.0:
+            parts["oscillator"] = 0.45
+        else:
+            parts["oscillator"] = 0.18
+    if not vol_partial and vol_ratio is not None:
+        parts["volume"] = _lin(vol_ratio, 0.4, 1.8)
+
+    total_w = sum(weights[k] for k in parts)
+    if total_w <= 0:
+        return {"score": 0, "label": "UNKNOWN", "coverage_pct": 0.0, "components": {}}
+    raw = (sum(parts[k] * weights[k] for k in parts) / total_w) * 100.0
+    penalty = 0.0
+    if "FALLING_KNIFE" in flag_codes:
+        penalty += 22.0
+    if "BEARISH_MOMENTUM" in flag_codes:
+        penalty += 10.0
+    if "ALREADY_PRICED_IN" in flag_codes or "SELL_THE_NEWS_RISK" in flag_codes:
+        penalty += 12.0
+    if "FRESH_CATALYST_SETUP" in flag_codes:
+        penalty -= 8.0
+    reg_d = regime or {}
+    if str(reg_d.get("stance") or "").upper() == "RISK_OFF" or str(reg_d.get("tape_1d") or "").upper() == "RISK_OFF":
+        penalty += 10.0
+    score = int(round(max(0.0, min(100.0, raw - penalty))))
+    if "FALLING_KNIFE" in flag_codes or (pct200 is not None and pct200 < 0 and rs1m is not None and rs1m < -5.0):
+        label = "BROKEN"
+    elif rsi is not None and rsi >= 72.0:
+        label = "EXTENDED"
+    elif score >= 62:
+        label = "READY"
+    else:
+        label = "WAIT"
+    return {
+        "score": score,
+        "label": label,
+        "coverage_pct": round(total_w * 100.0, 1),
+        "components": {k: round(v * 100.0, 1) for k, v in parts.items()},
+    }
+
+
+def classify_two_score_bucket(
+    business: dict[str, Any],
+    timing: dict[str, Any],
+    bundle: dict[str, Any],
+) -> str:
+    """Separate ownable-business decisions from entry-timing decisions."""
+    flags = bundle.get("red_flags") or []
+    flag_codes = {str(f.get("code") or "") for f in flags}
+    ut = (bundle.get("snapshot") or {}).get("upstox_tech") or {}
+    hard_block = (
+        bool(business.get("has_fundamental_blocker"))
+        or bool(ut.get("corp_action_suspect"))
+        or bool(flag_codes & {"LOW_LIQUIDITY", "ASM_GSM_SURVEILLANCE", "CORP_ACTION_SUSPECT"})
+    )
+    if hard_block:
+        return "BLOCKED"
+    b_own = bool(business.get("ownable"))
+    t_score = int(timing.get("score") or 0)
+    t_label = str(timing.get("label") or "WAIT")
+    if b_own and t_score >= 60 and t_label == "READY":
+        return "ACT_NOW"
+    if b_own:
+        # Grade-A / ownable business in a pullback stays on CORE_WATCH — NEVER discarded!
+        return "CORE_WATCH"
+    if t_score >= 65 and t_label == "READY":
+        return "TACTICAL_SWING_ONLY"
+    return "PASS"
+
+
+def assess_multibagger_profile(bundle: dict[str, Any]) -> dict[str, Any]:
+    """Screen for asymmetric long-term multibagger seeds (strict, zero-hype diagnostics).
+
+    Grounded in reinvestment-runway + capital-efficiency + clean-forensics base rates.
+    Hard-disqualifies illiquid, surveillance, or accrual-risk stocks.
+    """
+    m = bundle.get("metrics") or {}
+    snap = bundle.get("snapshot") or {}
+    ut = snap.get("upstox_tech") or {}
+    fin = bundle.get("financials") or {}
+    val_mod = bundle.get("valuation") if isinstance(bundle.get("valuation"), dict) else {}
+    forensics = bundle.get("forensics") if isinstance(bundle.get("forensics"), dict) else {}
+    flags = bundle.get("red_flags") or []
+    flag_codes = {str(f.get("code") or "") for f in flags}
+
+    mcap = _pick_metric(m, "Market Cap", "Market Capitalization", "Mkt Cap Cr")
+    roe = _pick_metric(m, "ROE Annual %", "ROE Ann %")
+    roce = _pick_metric(m, "ROCE Annual %", "ROCE Ann %")
+    rev_yoy = _pick_metric(m, "Revenue YoY Growth %", "Revenue Growth Annual YoY %", "Rev Growth Ann YoY %", "Rev YoY Gr Qtr%")
+    if rev_yoy is None:
+        rev_yoy = _to_float(fin.get("revenue_yoy_pct"))
+    pat_yoy = _pick_metric(m, "Net Profit YoY Growth %", "Net Profit Annual YoY Growth %", "Net Profit Ann YoY Growth %", "PAT YoY Gr FY%")
+    if pat_yoy is None:
+        pat_yoy = _to_float(fin.get("pat_yoy_pct"))
+    pe = _pick_metric(m, "PE TTM")
+    de = _pick_metric(m, "Debt/Equity", "Debt to Equity", "Total Debt to Total Equity Annual")
+    pledge = _pick_metric(m, "Prom Pledge Qtr%", "Promoter Pledge %")
+    adv = _to_float(ut.get("avg_tv_cr_20d"))
+
+    met: list[str] = []
+    failed: list[str] = []
+    missing: list[str] = []
+
+    # Hard blockers first (no penny/operator/accrual traps)
+    has_hard_block = bool(
+        forensics.get("has_critical")
+        or (flag_codes & {"LOW_LIQUIDITY", "ASM_GSM_SURVEILLANCE", "CORP_ACTION_SUSPECT", "FORENSIC_ACCRUAL_RISK", "GOVERNANCE_RISK"})
+    )
+    if has_hard_block:
+        failed.append("HARD_BLOCKER")
+
+    if mcap is None:
+        missing.append("market_cap")
+    elif 500.0 <= mcap <= 20000.0:
+        met.append("runway_mcap_500_20000cr")
+    elif mcap > 20000.0:
+        failed.append("mega_cap_lower_runway")
+    else:
+        failed.append("micro_cap_under_500cr")
+
+    eff = max([x for x in (roe, roce) if x is not None], default=None)
+    if eff is None:
+        missing.append("roe_or_roce")
+    elif eff >= 18.0:
+        met.append("high_capital_efficiency>=18%")
+    else:
+        failed.append("capital_efficiency<18%")
+
+    if rev_yoy is None:
+        missing.append("rev_yoy")
+    elif rev_yoy >= 15.0:
+        met.append("rev_growth>=15%")
+    else:
+        failed.append("rev_growth<15%")
+
+    if pat_yoy is None:
+        missing.append("pat_yoy")
+    elif pat_yoy >= 20.0:
+        met.append("pat_growth>=20%")
+    else:
+        failed.append("pat_growth<20%")
+
+    if de is None:
+        missing.append("debt_equity")
+    elif de <= 0.5:
+        met.append("low_leverage<=0.5")
+    else:
+        failed.append("debt_equity>0.5")
+
+    if pledge is None:
+        missing.append("promoter_pledge")
+    elif pledge <= 1.0:
+        met.append("clean_pledge<=1%")
+    else:
+        failed.append("pledge>1%")
+
+    if pe is None:
+        missing.append("pe_ttm")
+    elif 0 < pe <= 45.0 or str(val_mod.get("verdict") or "").upper() == "UNDERVALUED":
+        met.append("reasonable_entry_multiple")
+    else:
+        failed.append("expensive_multiple>45x")
+
+    if adv is None:
+        missing.append("avg_tv_cr_20d")
+    elif adv >= 2.0:
+        met.append("liquid>=2Cr_day")
+    else:
+        failed.append("illiquid<2Cr_day")
+
+    # Score reflects met / total evaluated criteria (0-100)
+    total_eval = len(met) + len([f for f in failed if f != "HARD_BLOCKER"])
+    score = int(round((len(met) / total_eval) * 100.0)) if total_eval > 0 else 0
+    if has_hard_block:
+        candidate = False
+        tier = "NOT_MULTIBAGGER"
+    elif len(met) >= 6 and len(failed) == 0:
+        candidate = True
+        tier = "HIGH_CONVICTION_SEED"
+    elif len(met) >= 5 and len(failed) <= 1 and "mega_cap_lower_runway" not in failed and "illiquid<2Cr_day" not in failed:
+        candidate = True
+        tier = "WATCH_COMPOUNDER"
+    else:
+        candidate = False
+        tier = "NOT_MULTIBAGGER"
+    return {
+        "candidate": candidate,
+        "tier": tier,
+        "score": score,
+        "market_cap_cr": round(mcap, 1) if mcap is not None else None,
+        "met_criteria": met,
+        "failed_criteria": failed,
+        "missing_criteria": missing,
+        "caveat": "Base-rate warning: most multibagger seeds deliver modest returns or fail; size conservatively and hold only while thesis KPIs hold.",
+    }
+
+
+def evaluate_sleeve_hurdle(
+    horizon: str,
+    *,
+    avg_tv_cr_20d: float | None = None,
+    rr_ratio: float | None = None,
+    regime_stance: str = "NEUTRAL",
+) -> dict[str, Any]:
+    """Enforce honest tax/friction-aware sleeve rules per investment horizon."""
+    hz = str(horizon or "auto").strip().lower()
+    rules = getattr(config, "SLEEVE_RULES", {}) or {}
+    rule = rules.get(hz) or rules.get("long_term") or {
+        "diagnostic_only": False,
+        "min_adv_cr": 2.0,
+        "min_rr_ratio": 1.5,
+        "allowed_regimes": ("RISK_ON", "NEUTRAL", "RISK_OFF"),
+        "tax_note": "LTCG-advantaged (12M+)",
+    }
+    failures: list[str] = []
+    min_adv = float(rule.get("min_adv_cr", 2.0))
+    min_rr = float(rule.get("min_rr_ratio", 1.5))
+    allowed = tuple(str(x).upper() for x in (rule.get("allowed_regimes") or ("RISK_ON", "NEUTRAL", "RISK_OFF")))
+    stance_u = str(regime_stance or "NEUTRAL").upper()
+    if rule.get("diagnostic_only"):
+        failures.append("diagnostic_only_no_buy_calls")
+    if stance_u not in allowed:
+        failures.append(f"regime_{stance_u}_blocked")
+    if avg_tv_cr_20d is not None and avg_tv_cr_20d < min_adv:
+        failures.append(f"adv_{avg_tv_cr_20d:.2f}Cr<min_{min_adv:g}Cr")
+    if rr_ratio is not None and rr_ratio < min_rr:
+        failures.append(f"rr_{rr_ratio:.2f}<min_{min_rr:g}")
+    return {
+        "sleeve": hz,
+        "diagnostic_only": bool(rule.get("diagnostic_only")),
+        "min_adv_cr": min_adv,
+        "min_rr_ratio": min_rr,
+        "passed": len(failures) == 0,
+        "failures": failures,
+        "tax_note": str(rule.get("tax_note") or ""),
+    }
 
 
 def compute_quant_score(
@@ -433,6 +874,12 @@ def compute_quant_score(
             "broken_trend_cap": False,
             "surveillance_cap": "ASM_GSM_SURVEILLANCE" in flag_codes,
             "corp_action_suspect": bool(ut.get("corp_action_suspect") or "CORP_ACTION_SUSPECT" in flag_codes),
+            "business_score": 0,
+            "business_grade": "D",
+            "business_ownable": False,
+            "timing_score": 0,
+            "timing_label": "UNKNOWN",
+            "two_score_bucket": "BLOCKED" if ("ASM_GSM_SURVEILLANCE" in flag_codes or bool(ut.get("corp_action_suspect") or "CORP_ACTION_SUSPECT" in flag_codes)) else "PASS",
         }
 
     base_0_10 = (sum(factors[k] * weights[k] for k in factors) / total_w) * 10.0
@@ -506,12 +953,18 @@ def compute_quant_score(
     track = "swing" if horizon == "swing_1w" else ("long_term" if horizon == "long_term" else str(cls.get("track") or "long_term"))
 
     # Deterministic action gate (matches verifier.py hard caps)
+    business = compute_business_score(bundle)
+    timing_obj = compute_timing_score(bundle, regime=regime)
+    two_bucket = classify_two_score_bucket(business, timing_obj, bundle)
     if corp_action_cap:
         action = "VERIFY_GAP"
     elif has_critical or "MISSING_VERIFIED_SNAPSHOT" in flag_codes:
         action = "VERIFY_GAP" if final_score >= 5 else "SKIP"
     elif surveillance_cap:
         action = "ALERT_ONLY" if final_score >= 4 else "SKIP"
+    elif two_bucket == "CORE_WATCH" and track == "long_term":
+        # Protect Grade-A / ownable compounders from being SKIPped on temporary pullbacks!
+        action = "TRACK_WAIT_FOR_ENTRY"
     elif "FALLING_KNIFE" in flag_codes or "ALREADY_PRICED_IN" in flag_codes or "SELL_THE_NEWS_RISK" in flag_codes:
         action = "TRACK_WAIT_FOR_ENTRY" if final_score >= 5 else "SKIP"
     elif final_score >= 7 and timing == "READY" and tape_1d != "RISK_OFF" and stance != "RISK_OFF":
@@ -537,6 +990,12 @@ def compute_quant_score(
         "broken_trend_cap": broken_trend_cap,
         "surveillance_cap": surveillance_cap,
         "corp_action_suspect": corp_action_cap,
+        "business_score": business["score"],
+        "business_grade": business["grade"],
+        "business_ownable": business["ownable"],
+        "timing_score": timing_obj["score"],
+        "timing_label": timing_obj["label"],
+        "two_score_bucket": two_bucket,
     }
 
 
@@ -666,6 +1125,7 @@ def compute_trade_plan(
             target_price, target_source = None, ""
     rr_ref = pullback_ref if (pullback_ref is not None and 0 < pullback_ref < ltp) else ltp
     risk_pct, reward_pct, rr_ratio = _compute_rr(rr_ref, invalidation_price, target_price)
+    cons_ref, cons_gap = _extract_consensus_reference(bundle, snap, ltp)
 
     plan_out = {
         "entry_zone": entry_zone,
@@ -674,6 +1134,8 @@ def compute_trade_plan(
         "trigger_rule": trigger_rule,
         "target_price": target_price,
         "target_source": target_source,
+        "consensus_reference": cons_ref,
+        "consensus_gap_pct": cons_gap,
         "risk_pct": risk_pct,
         "reward_pct": reward_pct,
         "rr_ratio": rr_ratio,
@@ -820,4 +1282,19 @@ def apply_quant_layer(
     eff_entry = rr_base if rr_base is not None else ltp
     item["partial_exits"] = compute_partial_exit_plan(eff_entry, _to_float(item.get("invalidation_price")), _to_float(item.get("target_price")))
     item["entry_discipline"] = evaluate_entry_discipline(bundle, {**plan, "entry_zone": str(item.get("entry_zone") or plan.get("entry_zone") or "")})
+    item["business_score"] = q["business_score"]
+    item["business_grade"] = q["business_grade"]
+    item["business_ownable"] = q["business_ownable"]
+    item["timing_score"] = q["timing_score"]
+    item["timing_label"] = q["timing_label"]
+    item["two_score_bucket"] = q["two_score_bucket"]
+    item["consensus_reference"] = plan.get("consensus_reference")
+    item["consensus_gap_pct"] = plan.get("consensus_gap_pct")
+    item["multibagger_profile"] = assess_multibagger_profile(bundle)
+    item["sleeve_hurdle"] = evaluate_sleeve_hurdle(
+        horizon if horizon != "auto" else q["track"],
+        avg_tv_cr_20d=_to_float(ut.get("avg_tv_cr_20d")),
+        rr_ratio=_to_float(item.get("rr_ratio")),
+        regime_stance=str((regime or {}).get("stance") or "NEUTRAL"),
+    )
     return item

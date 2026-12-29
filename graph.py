@@ -1848,6 +1848,29 @@ def format_markdown_report(state: ResearchState, execution_logs: list[str] | Non
                     f"- **Quant Model (0 tokens)**: {item['quant_score']}/10 "
                     f"(`{item.get('quant_action', '?')}`{cov_txt})"
                 )
+            if item.get("business_score") is not None and item.get("timing_score") is not None:
+                _mb = item.get("multibagger_profile") if isinstance(item.get("multibagger_profile"), dict) else {}
+                _ts_bits = [
+                    f"Business {item['business_score']}/100 (Grade {item.get('business_grade', '?')})",
+                    f"Timing {item['timing_score']}/100 ({item.get('timing_label', '?')})",
+                    f"Bucket `{item.get('two_score_bucket', '?')}`",
+                ]
+                if item.get("consensus_reference") is not None:
+                    _cg = item.get("consensus_gap_pct")
+                    _cg_txt = f" ({_cg:+.1f}%)" if isinstance(_cg, (int, float)) else ""
+                    _ts_bits.append(f"Consensus Ref {item['consensus_reference']}{_cg_txt} [expectations only]")
+                lines.append("- **Two-Score**: " + " | ".join(_ts_bits))
+                if _mb.get("candidate"):
+                    lines.append(
+                        f"- **Multibagger Seed**: `{_mb.get('tier')}` ({_mb.get('score')}/100, "
+                        f"MCap ₹{_mb.get('market_cap_cr')}Cr) — {', '.join(_mb.get('met_criteria') or [])} "
+                        f"| caveat: {_mb.get('caveat', '')}"
+                    )
+                _sh = item.get("sleeve_hurdle") if isinstance(item.get("sleeve_hurdle"), dict) else {}
+                if _sh and not _sh.get("passed", True):
+                    lines.append(
+                        f"- **Sleeve Hurdle (`{_sh.get('sleeve')}`)**: FAILED ({', '.join(_sh.get('failures') or [])}) — {_sh.get('tax_note', '')}"
+                    )
             if item.get("thesis_id") or item.get("ev_status") or item.get("ev_return_pct") is not None:
                 _ev_bits: list[str] = []
                 if item.get("ev_status"):
@@ -3055,11 +3078,26 @@ def build_graph(
                 logs.append(f"[discovery] Skipped ({type(exc).__name__})")
 
         if live_prescreen:
+            cooldown_seen: set[str] = set()
+            try:
+                from tl_tools.core.universe import get_hard_block_cooldowns
+
+                _cd_db = getattr(journal_store, "db_path", None) if journal_store is not None else None
+                cd_map = get_hard_block_cooldowns(_cd_db, days=14)
+                cooldown_seen = set(cd_map.keys())
+                if cooldown_seen:
+                    logs.append(
+                        f"[cooldown] Deprioritized {len(cooldown_seen)} recently hard-blocked ticker(s): "
+                        + ", ".join(sorted(cooldown_seen)[:6])
+                    )
+            except Exception as exc:
+                logs.append(f"[cooldown] Skipped ({type(exc).__name__})")
+            merged_seen = set(recently_seen or ()) | cooldown_seen
             picked, slate_logs = lenses.pick_snapshot_slate(
                 inv_pool,
                 disc,
                 max_snaps=max_snaps,
-                recently_seen=recently_seen,
+                recently_seen=merged_seen,
                 excluded_rows=excl_pool,
                 pool_tag_by_t=pool_tag_by_t,
                 pead_scores=pead_score_by_t,

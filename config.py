@@ -208,16 +208,89 @@ SCREENER_FILTERS: dict[str, dict[str, float | int | None]] = {
     },
 }
 
+# Explicit strategy identity separation (core LTCG compounders vs opt-in tactical screens)
+CORE_LONG_TERM_SCREENERS: tuple[str, ...] = (
+    "quality_growth",
+    "ocf_compounders_5y",
+    "rel_sector_compounders",
+    "self_pe_reset_compounders",
+    "backup_value",
+)
+OPT_IN_TACTICAL_SCREENERS: tuple[str, ...] = (
+    "momentum_breakout",
+    "rel_momentum_leaders",
+    "rising_delivery",
+    "pre_results_growth",
+)
+
+# Tax- & friction-aware sleeve rules per investment horizon
+SLEEVE_RULES: dict[str, dict[str, object]] = {
+    "event_1d": {
+        "diagnostic_only": True,
+        "min_adv_cr": 0.0,
+        "min_rr_ratio": 99.0,
+        "allowed_regimes": (),
+        "tax_note": "1-Day EOD stack has no intraday alpha edge: Event & Risk Desk only (no buy calls).",
+    },
+    "swing_1w": {
+        "diagnostic_only": False,
+        "min_adv_cr": 10.0,
+        "min_rr_ratio": 2.5,
+        "allowed_regimes": ("RISK_ON",),
+        "tax_note": "STCG + turnover drag (~8-12%/yr extra hurdle); liquid RISK_ON setups only.",
+    },
+    "swing": {
+        "diagnostic_only": False,
+        "min_adv_cr": 10.0,
+        "min_rr_ratio": 2.2,
+        "allowed_regimes": ("RISK_ON", "NEUTRAL"),
+        "tax_note": "STCG-adjusted hurdle (~2.2x R:R minimum on liquid setups).",
+    },
+    "positional_1m": {
+        "diagnostic_only": False,
+        "min_adv_cr": 5.0,
+        "min_rr_ratio": 2.0,
+        "allowed_regimes": ("RISK_ON", "NEUTRAL"),
+        "tax_note": "STCG applies under 12M; prefer earnings-inflection/PEAD catalysts.",
+    },
+    "long_term": {
+        "diagnostic_only": False,
+        "min_adv_cr": 2.0,
+        "min_rr_ratio": 1.5,
+        "allowed_regimes": ("RISK_ON", "NEUTRAL", "RISK_OFF"),
+        "tax_note": "LTCG-advantaged (12M+, ~7x lower tax/churn drag vs STCG).",
+    },
+    "multibagger": {
+        "diagnostic_only": False,
+        "min_adv_cr": 2.0,
+        "min_rr_ratio": 2.0,
+        "allowed_regimes": ("RISK_ON", "NEUTRAL", "RISK_OFF"),
+        "tax_note": "LTCG multi-year compounding (6-36M+); small/mid-cap runway, strict forensics.",
+    },
+}
+
 # Investment Timeline / Horizon Profiles (selectable from UI Run Lab & CLI --horizon)
 HORIZON_PROFILES: dict[str, dict[str, object]] = {
     "auto": {
-        "label": "Auto (Balanced by Regime)",
+        "label": "Auto (Core Long-Term Default)",
         "track_default": "long_term",
         "rank_preset": "quality",
         "filters": dict(FILTERS),
-        "preferred_screeners": [],
+        "preferred_screeners": list(CORE_LONG_TERM_SCREENERS),
         "journal_horizons": [30, 90, 180],
-        "analyst_guidance": "Match recommendation horizon naturally to each stock's quality and timing.",
+        "analyst_guidance": "Default to coherent long-term LTCG compounders/value screens unless user explicitly selects a tactical sleeve.",
+    },
+    "event_1d": {
+        "label": "1-Day Event & Risk Desk (No Buy Calls)",
+        "track_default": "long_term",
+        "rank_preset": "quality",
+        "filters": dict(FILTERS),
+        "preferred_screeners": list(CORE_LONG_TERM_SCREENERS),
+        "journal_horizons": [1, 5],
+        "analyst_guidance": (
+            "1-DAY EVENT & RISK DESK ONLY (NO BUY CALLS): Summarize material filings, results, "
+            "governance risks, surveillance, and unusual volume/delivery changes. Do NOT recommend buys."
+        ),
     },
     "swing_1w": {
         "label": "1-Week Swing (3–7 trading days)",
@@ -275,6 +348,26 @@ HORIZON_PROFILES: dict[str, dict[str, object]] = {
         "analyst_guidance": (
             "LONG-TERM HORIZON (6-24m+): Prioritize durable ROE/ROCE, 5Y operating cashflow, "
             "low debt/pledge, healthy ICR, and self-PE reset vs historical average."
+        ),
+    },
+    "multibagger": {
+        "label": "Potential Multibagger Seeds (12–36m+)",
+        "track_default": "long_term",
+        "rank_preset": "long_term",
+        "filters": {
+            "min_dvm_durability": 55,
+            "min_valuation_score": 35,
+            "max_pe": 55.0,
+            "min_market_cap": 500.0,
+            "min_roe": None,
+            "min_volume_shock": None,
+        },
+        "preferred_screeners": ["quality_growth", "ocf_compounders_5y", "rel_sector_compounders", "self_pe_reset_compounders", "smart_money"],
+        "journal_horizons": [180, 365],
+        "analyst_guidance": (
+            "POTENTIAL MULTIBAGGER SEED (12-36m+): Require Rs 500-20,000 Cr runway, ROCE/ROE >= 18%, "
+            "Rev YoY >= 15%, PAT YoY >= 20%, D/E <= 0.5, pledge <= 1%, clean forensics, and ADV >= Rs 2 Cr/d. "
+            "Never waive forensic/liquidity blocks; size conservatively with base-rate humility."
         ),
     },
 }

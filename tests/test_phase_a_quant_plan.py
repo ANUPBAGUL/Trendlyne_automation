@@ -89,34 +89,44 @@ class TestVolatilityStopFloor:
 
 
 class TestTargetsAndRR:
-    def test_priority_consensus_top_level(self):
+    def test_consensus_is_reference_only_not_primary_target(self):
         b = _base_bundle(ltp=100.0, atr_14_pct=2.0, high_52w=130.0, swing_high_20d=115.0)
         b["consensus"] = {"target_price": 125.0}
         plan = compute_trade_plan(b)
-        assert plan["target_price"] == 125.0
-        assert plan["target_source"] == "consensus_target"
-        assert plan["reward_pct"] == 25.0
+        # Consensus is strictly expectations reference; target comes from valuation_base or structural resistance
+        assert plan["target_price"] == 130.0
+        assert plan["target_source"] == "high_52w"
+        assert plan["consensus_reference"] == 125.0
+        assert plan["consensus_gap_pct"] == 25.0
 
-    def test_priority_consensus_nested_metrics(self):
-        b = _base_bundle(ltp=100.0, high_52w=140.0)
+    def test_priority_valuation_base_over_resistance_and_consensus(self):
+        b = _base_bundle(ltp=100.0, high_52w=140.0, swing_high_20d=115.0)
         b["consensus"] = {"metrics": {"target_price": 118.5}}
+        b["valuation"] = {
+            "status": "OK",
+            "expected_upside_pct": 22.0,
+            "scenarios": [{"name": "base", "fair_value": 124.0}],
+        }
         plan = compute_trade_plan(b)
-        assert plan["target_price"] == 118.5
-        assert plan["target_source"] == "consensus_target"
+        assert plan["target_price"] == 124.0
+        assert plan["target_source"] == "valuation_base"
+        assert plan["consensus_reference"] == 118.5
 
-    def test_priority_snapshot_consensus_target(self):
+    def test_snapshot_consensus_stored_as_reference_only(self):
         b = _base_bundle(ltp=100.0, high_52w=140.0)
         b["snapshot"]["consensus_target"] = 122.0
         plan = compute_trade_plan(b)
-        assert plan["target_price"] == 122.0
-        assert plan["target_source"] == "consensus_target"
+        assert plan["target_price"] == 140.0
+        assert plan["target_source"] == "high_52w"
+        assert plan["consensus_reference"] == 122.0
 
     def test_skips_targets_within_3pct_and_falls_back(self):
         b = _base_bundle(ltp=100.0, high_52w=102.5, swing_high_20d=112.0)
-        b["consensus"] = {"target_price": 103.0}  # not strictly > 103.0
+        b["consensus"] = {"target_price": 103.0}
         plan = compute_trade_plan(b)
         assert plan["target_price"] == 112.0
         assert plan["target_source"] == "swing_high_20d"
+        assert plan["consensus_reference"] == 103.0
 
     def test_no_fabricated_target_when_absent(self):
         b = _base_bundle(ltp=100.0)
@@ -141,7 +151,13 @@ class TestBrokenTrendCapAndVCPDryUp:
         q = compute_quant_score(b, horizon="long_term")
         assert q["broken_trend_cap"] is True
         assert q["quant_score"] <= 5
-        assert q["quant_action"] not in ("PRIORITY_WATCHLIST", "TRACK_WAIT_FOR_ENTRY")
+        # Long-term Grade-A compounder is NEVER PRIORITY_WATCHLIST on a broken trend,
+        # but protected on CORE_WATCH -> TRACK_WAIT_FOR_ENTRY (wait for reclaim, never SKIP).
+        assert q["two_score_bucket"] == "CORE_WATCH"
+        assert q["quant_action"] == "TRACK_WAIT_FOR_ENTRY"
+        # Swing horizon never puts a broken trend into actionable/wait lists.
+        q_sw = compute_quant_score(b, horizon="swing_1w")
+        assert q_sw["quant_action"] not in ("PRIORITY_WATCHLIST", "TRACK_WAIT_FOR_ENTRY")
         assert all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in q["quant_components"].values())
 
         out = apply_quant_layer({"ticker": "ABC"}, b, horizon="long_term")
