@@ -10,10 +10,13 @@ const state = {
   activeTicker: null,
   screenersCfg: null,
   activeSource: null,
+  discoveryLens: "",
+  discoveryEligibleOnly: false,
 };
 
 const VIEW_META = {
   story: ["Research Story", "Honest step-by-step conversation across nodes, critics, and zero-token guards"],
+  discovery: ["Discovery Desk", "Layered gates, six discovery lenses, and sector-relative multi-axis scorecard from the Evidence Lake"],
   market: ["Market Today", "Cached snapshot of Trendlyne pulse, Upstox rotation, global macro, sentiment, ASM/GSM & NSE events"],
   shortlist: ["Recommended Stocks", "All unique flagged picks grouped by Priority, Radar (Wait-for-Entry), and Alert Only"],
   bench: ["Tracking Bench", "Persistent lifecycle tracker (0 LLM tokens, completed Upstox EOD bars, 2-close hysteresis)"],
@@ -161,6 +164,7 @@ function switchView(name) {
   clear(document.getElementById("topbar-actions"));
 
   if (name === "story") renderStoryView();
+  else if (name === "discovery") renderDiscoveryView();
   else if (name === "market") renderMarketView();
   else if (name === "shortlist") renderShortlistView();
   else if (name === "bench") renderBenchView();
@@ -3103,6 +3107,108 @@ function init() {
   refreshHealth();
   setInterval(refreshHealth, 30000);
   switchView("story");
+}
+
+async function renderDiscoveryView() {
+  const host = document.getElementById("view-discovery");
+  clear(host);
+  host.appendChild(el("div", { class: "muted", text: "Loading Discovery Desk..." }));
+  const qp = [];
+  if (state.discoveryLens) qp.push(`lens=${encodeURIComponent(state.discoveryLens)}`);
+  if (state.discoveryEligibleOnly) qp.push("eligible_only=true");
+  const url = `/api/discovery${qp.length ? `?${qp.join("&")}` : ""}`;
+  let data;
+  try {
+    data = await api(url);
+  } catch (err) {
+    clear(host);
+    host.appendChild(el("div", { class: "card", text: `Discovery unavailable: ${err.message}` }));
+    return;
+  }
+  clear(host);
+  const scan = data.latest_scan || {};
+  const counts = data.lens_counts || {};
+  const gates = data.gate_counts || {};
+  const summary = data.summary || {};
+  const labels = data.lens_labels || {};
+  const lensesList = data.lenses || [];
+  host.appendChild(el("div", { class: "grid-4" }, [
+    makeStat("Universe / Eligible / Union", `${scan.universe_size ?? 0} / ${scan.eligible_count ?? 0} / ${scan.union_size ?? 0}`, scan.scan_id ? `Scan ${String(scan.scan_id).slice(0, 28)}` : "No scan evidence yet"),
+    makeStat("Eligible / Excluded", `${scan.eligible_count ?? 0} / ${scan.excluded_count ?? 0}`, "Hard gates are safety/liquidity only"),
+    makeStat("Lens Members", Object.values(counts).reduce((a, b) => a + Number(b || 0), 0), Object.keys(counts).length ? Object.entries(counts).map(([k, v]) => `${k}:${v}`).join(" | ") : "Run a scan to populate evidence"),
+    makeStat("Evidence Lake", String(summary.candidates ?? 0), `${summary.scans ?? 0} scan(s), ${summary.unique_tickers ?? 0} ticker(s)`),
+  ]));
+  if (Array.isArray(data.errors) && data.errors.length) host.appendChild(renderErrorBanner(data.errors, "Discovery Error"));
+  host.appendChild(el("div", { class: "card", style: "margin-top:12px;" }, [
+    el("strong", { text: "Workflow Funnel" }),
+    el("div", { class: "muted", style: "font-size:12px;margin-top:4px;", text: "Discovery Desk (pool + lenses) -> Stock Dossier (deep evidence) -> Tracking Bench / Portfolio (thesis tracking). One narrow pre-filter never decides the pool." }),
+  ]));
+  const filterChips = [
+    el("button", {
+      class: state.discoveryLens ? "ghost-btn" : "btn",
+      text: `All lenses (${scan.universe_size ?? 0})`,
+      onclick: () => { state.discoveryLens = ""; renderDiscoveryView(); },
+    }),
+  ];
+  for (const lensKey of lensesList) {
+    filterChips.push(el("button", {
+      class: state.discoveryLens === lensKey ? "btn" : "ghost-btn",
+      text: `${labels[lensKey] || lensKey} (${counts[lensKey] ?? 0})`,
+      onclick: () => { state.discoveryLens = lensKey; renderDiscoveryView(); },
+    }));
+  }
+  filterChips.push(el("button", {
+    class: state.discoveryEligibleOnly ? "btn" : "ghost-btn",
+    text: state.discoveryEligibleOnly ? "Eligible only: ON" : "Eligible only: OFF",
+    onclick: () => { state.discoveryEligibleOnly = !state.discoveryEligibleOnly; renderDiscoveryView(); },
+  }));
+  filterChips.push(el("button", {
+    class: "ghost-btn",
+    text: "Refresh",
+    onclick: () => renderDiscoveryView(),
+  }));
+  host.appendChild(el("div", { class: "card", style: "margin-top:12px;" }, [
+    el("strong", { text: "Lens Filters" }),
+    el("div", { class: "badges-row", style: "margin-top:6px;flex-wrap:wrap;" }, filterChips),
+  ]));
+  if (gates && Object.keys(gates).length) {
+    host.appendChild(el("div", { class: "card", style: "margin-top:12px;" }, [
+      el("strong", { text: "Hard Eligibility Gates" }),
+      el("div", { class: "badges-row", style: "margin-top:6px;" }, Object.entries(gates).map(([k, v]) => el("span", { class: "badge amber", text: `${k}: ${v}` }))),
+      el("div", { class: "muted", style: "font-size:12px;margin-top:6px;", text: "Excluded candidates remain visible below with reasons; gates are safety/liquidity only (never LLM-relaxed)." }),
+    ]));
+  }
+  const cands = data.candidates || [];
+  if (!cands.length) {
+    host.appendChild(el("div", { class: "card empty", style: "margin-top:12px;", text: state.discoveryLens || state.discoveryEligibleOnly ? "No candidates match the active discovery filter." : "No evidence lake scan yet. Run a report-only analysis to populate discovery evidence." }));
+    return;
+  }
+  const tbody = el("tbody");
+  for (const c of cands.slice(0, 200)) {
+    const ev = c.evidence || {};
+    const axes = c.axes || ev.axes || {};
+    const lensNames = (c.lenses || []).map((x) => (typeof x === "string" ? x : x.lens || "")).filter(Boolean);
+    const axTxt = ["quality", "valuation", "growth", "momentum", "money_flow", "narrative", "risk"].map((a) => {
+      const v = typeof axes[a] === "number" ? axes[a] : (axes[a] && axes[a].score);
+      return typeof v === "number" ? v.toFixed(0) : "-";
+    }).join(" / ");
+    tbody.appendChild(el("tr", { class: c.eligible ? "" : "row-warn" }, [
+      el("td", { class: "mono", text: c.ticker || "" }),
+      el("td", { text: (c.sector || "") + (c.industry ? ` / ${c.industry}` : "") }),
+      el("td", {}, el("span", { class: `badge ${c.eligible ? "green" : "rose"}`, text: c.eligible ? "ELIGIBLE" : (c.gate_reasons || []).join(",") || "BLOCKED" })),
+      el("td", {}, el("div", { class: "badges-row" }, (lensNames.length ? lensNames : ["none"]).map((l) => el("span", { class: "badge sky", text: l })))),
+      el("td", { class: "mono", style: "font-size:11px;", text: axTxt }),
+      el("td", { class: "mono", text: `${c.confidence || "-"} (${c.coverage_pct ?? 0}%)` }),
+    ]));
+  }
+  host.appendChild(el("div", { class: "card", style: "margin-top:12px;" }, [
+    el("strong", { text: `Discovery Pool (${cands.length}) - axes: Q / V / G / M / Flow / News / Risk` }),
+    el("div", { class: "muted", style: "font-size:12px;margin:4px 0 8px;", text: "Axes are sector-relative percentiles shrunk toward 50 for missing data; no single axis gates action. Composite is diagnostic only." }),
+    el("div", { class: "table-wrap" }, el("table", {}, [
+      el("thead", {}, el("tr", {}, ["Ticker", "Sector / Industry", "Gate", "Lenses", "Axes (0-100)", "Conf / Cov"].map((h) => el("th", { text: h })))),
+      tbody,
+    ])),
+  ]));
 }
 
 init();

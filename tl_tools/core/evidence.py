@@ -200,6 +200,15 @@ def _extract_features(row: dict[str, Any], snapshot: dict[str, Any] | None, cont
         if deliv.get("up_day") is not None:
             f["delivery_up_day"] = bool(deliv.get("up_day"))
 
+    # Valuation zone (from buy/sell-zone section enrichment; additive, honest)
+    vz = str(snap.get("valuation_zone") or "").strip()
+    if vz:
+        f["valuation_zone"] = vz[:180]
+        if re.search(r"\b(sell|avoid|overvalued|expiry)\b", vz, re.I) and not re.search(r"\b(buy|undervalued|accumulate)\b", vz, re.I):
+            f["in_buy_zone"] = 0.0
+        elif re.search(r"\b(buy|undervalued|accumulate)\b", vz, re.I):
+            f["in_buy_zone"] = 1.0
+
     # Shareholding / insider / consensus / sections
     sh = snap.get("shareholding") if isinstance(snap.get("shareholding"), dict) else {}
     if sh:
@@ -796,6 +805,12 @@ def persist_evidence_from_state(
             row, snap, context=ctx, gate_info=gate_info, lens_info=lens_info, score_axes=axes
         )
         vt = str((snap.get("upstox_tech") or {}).get("as_of") or scan_date)[:10] if isinstance(snap.get("upstox_tech"), dict) else scan_date
+        rank_val = row.get("rank_score")
+        if rank_val is None:
+            _scores = list((mem.get("scores") or {}).values()) if isinstance(mem.get("scores"), dict) else []
+            _lens_n = len(mem.get("lenses") or []) if isinstance(mem.get("lenses"), list) else 0
+            if _lens_n or _scores:
+                rank_val = round(_lens_n * 100.0 + max((float(x) for x in _scores if isinstance(x, (int, float))), default=0.0), 2)
         candidates.append(
             {
                 "ticker": tk,
@@ -810,7 +825,7 @@ def persist_evidence_from_state(
                 "axes": axes or {},
                 "confidence": str(sc_stocks.get(tk, {}).get("confidence") or "LOW") if isinstance(sc_stocks.get(tk), dict) else "LOW",
                 "coverage_pct": float(sc_stocks.get(tk, {}).get("overall_coverage_pct") or 0.0) if isinstance(sc_stocks.get(tk), dict) else 0.0,
-                "rank_score": row.get("rank_score"),
+                "rank_score": rank_val,
                 "red_flags": record.get("flags") or [],
                 "missing": record.get("missing") or [],
                 "evidence": record,

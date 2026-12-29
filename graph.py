@@ -47,6 +47,7 @@ from tl_tools.core.atlas import format_semantic_prompt_rules
 from tl_tools.core.cache import TTLCache
 from tl_tools.core.db import open_db
 from tl_tools.core.journal import ResearchJournal
+from tl_tools.core import evidence_scorecard, lenses
 from tl_tools.core.divergence import compute_pit_velocities
 from tl_tools.core.memory import load_examples_snippet, load_matching_playbook_rules
 from tl_tools.core.pead_ranker import rank_pead_universe
@@ -1425,6 +1426,67 @@ def format_markdown_report(state: ResearchState, execution_logs: list[str] | Non
         f"**Deep Snapshots**: {len(total_snaps)} | "
         f"**Proposed Adds**: {len(proposed)}"
     )
+    _disc_md = state.get("discovery_pool") if isinstance(state.get("discovery_pool"), dict) else {}
+    _disc_members = _disc_md.get("members") if isinstance(_disc_md.get("members"), dict) else {}
+    if _disc_md:
+        lc = _disc_md.get("lens_counts") or {}
+        gc = _disc_md.get("gate_counts") or {}
+        lines.append(
+            f"**Layered Discovery**: universe={_disc_md.get('universe_size', 0)} | "
+            f"eligible={_disc_md.get('eligible_count', 0)} | excluded={_disc_md.get('excluded_count', 0)} | "
+            f"union={_disc_md.get('union_size', 0)} | lenses={json.dumps(lc)} | gates={json.dumps(gc)}"
+        )
+    _sc_md = state.get("evidence_scorecard") if isinstance(state.get("evidence_scorecard"), dict) else {}
+    _sc_stocks = _sc_md.get("stocks") if isinstance(_sc_md, dict) else None
+    if _disc_md:
+        lines.extend(["", "## Discovery Lenses (Layered Gates)", ""])
+        gc = _disc_md.get("gate_counts") or {}
+        gate_txt = ", ".join(f"{k}={v}" for k, v in gc.items()) if gc else "none"
+        lines.append(
+            f"- **Universe**: {_disc_md.get('universe_size', 0)} | "
+            f"**Eligible**: {_disc_md.get('eligible_count', 0)} | "
+            f"**Excluded**: {_disc_md.get('excluded_count', 0)} | "
+            f"**Union Pool**: {_disc_md.get('union_size', 0)} | **Gate Blocks**: {gate_txt}"
+        )
+        _lc = _disc_md.get("lens_counts") or {}
+        _tops_raw = _disc_md.get("lens_tops") or {}
+        for _lens in lenses.LENS_ORDER:
+            _top_items = _tops_raw.get(_lens) if isinstance(_tops_raw.get(_lens), list) else None
+            if not _top_items:
+                _cand2: list[tuple[str, float]] = []
+                for _tk2, _m2 in _disc_members.items():
+                    if isinstance(_m2, dict) and _lens in (_m2.get("lenses") or []):
+                        _sc2 = max(
+                            (float(v) for v in (_m2.get("scores") or {}).values() if isinstance(v, (int, float))),
+                            default=0.0,
+                        )
+                        _cand2.append((_tk2, _sc2))
+                _cand2.sort(key=lambda kv: (-kv[1], kv[0]))
+                _top_items = [{"ticker": a, "score": b} for a, b in _cand2[:3]]
+            _top_txt = ", ".join(
+                f"{x.get('ticker')}({float(x.get('score') or 0):.0f})" for x in _top_items[:3] if isinstance(x, dict) and x.get("ticker")
+            ) or "none"
+            lines.append(f"- `{_lens}` ({int(_lc.get(_lens) or 0)} member(s)): top {_top_txt}")
+    if isinstance(_sc_stocks, dict) and _sc_stocks:
+        lines.extend(["", "## Multi-Axis Scorecard (Sector-Relative, Diagnostic)", ""])
+        lines.append("| Ticker | Q | V | G | M | Flow | News | Risk | Conf | Cov% | Lenses | Conflicts |")
+        lines.append("| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | --- | --- |")
+        _order = ("quality", "valuation", "growth", "momentum", "money_flow", "narrative", "risk")
+        for _tk, _rec in list(_sc_stocks.items())[:10]:
+            _ax = _rec.get("axes") or {}
+            _vals = []
+            for _a in _order:
+                _v = (_ax.get(_a) or {}).get("score") if isinstance(_ax.get(_a), dict) else _ax.get(_a)
+                _vals.append(f"{float(_v):.0f}" if isinstance(_v, (int, float)) else "-")
+            _cf = ", ".join(str(c.get("code")) for c in (_rec.get("axis_conflicts") or []) if isinstance(c, dict)) or "-"
+            _mem = _disc_members.get(_tk) if isinstance(_disc_members.get(_tk), dict) else {}
+            _lens_txt = ", ".join(str(x) for x in (_mem.get("lenses") or [])) or "-"
+            lines.append(
+                f"| **{_tk}** | " + " | ".join(_vals)
+                + f" | {_rec.get('confidence', '-')} | {_rec.get('overall_coverage_pct', '-')} | {_lens_txt} | {_cf} |"
+            )
+        lines.append("")
+        lines.append("_Axes are sector-relative percentiles shrunk toward 50 for missing data; composite is diagnostic only and never gates action._")
     if not proposed:
         lines.append("**Decision**: `NO_ACTION` (0 stocks passed conviction + verification gates today)")
     lines.extend(["", "## Evaluations", ""])
@@ -1453,6 +1515,20 @@ def format_markdown_report(state: ResearchState, execution_logs: list[str] | Non
             heading = f"{ticker} — {stock_name}" if stock_name and stock_name.upper() != ticker.upper() else ticker
             lines.append(f"### {heading} ({item.get('conviction_score', '?')}/10)")
             lines.append(f"- **Verdict**: {item.get('one_line_verdict', '')}")
+            _ev_lenses = item.get("lenses") if isinstance(item.get("lenses"), list) else []
+            _ev_axes = item.get("scorecard_axes") if isinstance(item.get("scorecard_axes"), dict) else {}
+            if _ev_lenses or _ev_axes:
+                _ax_txt_bits = []
+                for _label, _key in (("Q", "quality"), ("V", "valuation"), ("G", "growth"), ("M", "momentum"), ("Flow", "money_flow"), ("News", "narrative"), ("Risk", "risk")):
+                    _raw_ax = _ev_axes.get(_key)
+                    _ax_val = _raw_ax.get("score") if isinstance(_raw_ax, dict) else _raw_ax
+                    if isinstance(_ax_val, (int, float)):
+                        _ax_txt_bits.append(f"{_label} {float(_ax_val):.0f}")
+                _conf_txt = item.get("evidence_confidence") or "-"
+                lines.append(
+                    f"- **Layered Discovery**: Lenses: {', '.join(str(x) for x in _ev_lenses) or 'none'} | "
+                    f"Axes: {' / '.join(_ax_txt_bits) if _ax_txt_bits else 'n/a'} (conf {_conf_txt})"
+                )
             if item.get("quant_score"):
                 q_cov = item.get("quant_coverage_pct")
                 cov_txt = f", {q_cov:.0f}% data" if isinstance(q_cov, (int, float)) else ""
@@ -2470,19 +2546,27 @@ def build_graph(
         prefetched_tech: dict[str, dict[str, Any]] = {}
         prefetched_nifty: list[Any] | None = None
         pool_tag_by_t: dict[str, str] = {}
+        pool_ctx: dict[str, Any] = {}
+        sc_pool: dict[str, Any] = {}
+        disc: dict[str, Any] = {}
+        asm_ctx_pre = state.get("asm_gsm_data")
+        recently_seen: set[str] = set()
+        inv_pool: list[dict[str, Any]] = list(all_pool)
+        excl_pool: list[dict[str, Any]] = []
+        pead_score_by_t: dict[str, float] = {}
 
         # Stage-1 Opportunity Discovery Pre-Screen (0 Trendlyne pages, live mode only):
         # Classify all candidates into ACTIVE_SETUP vs REVERSAL_WATCH (risky/oversold kept!)
         # and rotate past recently-analyzed tickers so scans stop repeating the same 5 stocks.
-        if snapshot_fn is None and max_snaps > 0 and len(all_pool) > max_snaps:
+        live_prescreen = snapshot_fn is None and max_snaps > 0 and len(all_pool) > max_snaps
+        if live_prescreen:
             j_path = getattr(journal_store, "db_path", None) if journal_store is not None else config.DATA_DIR / "journal.db"
             fresh_errors: list[str] = []
-            recently_seen: set[str] = _recently_seen_tickers(j_path, days=3, errors_out=fresh_errors)
+            recently_seen = _recently_seen_tickers(j_path, days=3, errors_out=fresh_errors)
             for ferr in fresh_errors:
                 gaps.append(f"Freshness rotation degraded: {ferr}")
                 logs.append(f"[discovery] {ferr}")
 
-            asm_ctx_pre = state.get("asm_gsm_data")
             if upstox_data.get_upstox_token():
                 c_pre = cache_store if cache_store is not None else TTLCache()
                 nc, n_st = upstox_data.fetch_daily_candles(upstox_data.NIFTY50_KEY, days=365, cache=c_pre)
@@ -2527,7 +2611,6 @@ def build_graph(
                 )
 
             # Continuous sector-neutral PEAD ranking over investable pool (0 extra Trendlyne pages)
-            pead_score_by_t: dict[str, float] = {}
             if inv_pool:
                 me_ctx = state.get("market_events") or {}
                 mp_ctx = state.get("market_pulse") or {}
@@ -2544,39 +2627,59 @@ def build_graph(
                     top_pead = ", ".join(f"{r['ticker']}({r['pead_score']:.0f})" for r in pead_ranked[:5])
                     logs.append(f"[discovery] PEAD ranked {len(pead_ranked)} investable ticker(s): top={top_pead}")
 
-            def _by_pead(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-                return sorted(
-                    rows,
-                    key=lambda r: pead_score_by_t.get(str(r.get("ticker", "")).strip().upper(), 0.0),
-                    reverse=True,
+        # Layered discovery: pool context -> canonical evidence -> multi-axis scorecard -> lenses/gates.
+        # Zero network calls; runs for every pool size (live or offline) so state/report/API stay consistent.
+        if all_pool:
+            try:
+                from tl_tools.core.evidence import normalize_candidate_evidence
+
+                pool_ctx = lenses.build_pool_context(all_pool, state)
+                ctx_by_t = (pool_ctx.get("by_ticker") or {}) if isinstance(pool_ctx, dict) else {}
+                ev_map: dict[str, Any] = {}
+                for _row in all_pool:
+                    _tk = str(_row.get("ticker") or "").strip().upper()
+                    if not _tk:
+                        continue
+                    _tech = prefetched_tech.get(_tk) or {}
+                    _snap = {"ticker": _tk, "upstox_tech": _tech} if _tech else {"ticker": _tk}
+                    ev_map[_tk] = normalize_candidate_evidence(_row, _snap, context=ctx_by_t.get(_tk) or {})
+                sc_pool = evidence_scorecard.assess_candidates(
+                    all_pool,
+                    evidence_by_ticker=ev_map,
+                    context_by_ticker=ctx_by_t,
                 )
+                disc = lenses.discover_candidates(
+                    all_pool,
+                    context=pool_ctx,
+                    asm_data=asm_ctx_pre,
+                    tech_by_ticker=prefetched_tech,
+                    pead_scores=pead_score_by_t,
+                    scorecard=sc_pool,
+                    regime=state.get("market_regime"),
+                    sector_rotation=(state.get("market_pulse") or {}).get("sector_rotation"),
+                    evidence_by_ticker=ev_map,
+                )
+                logs.append(
+                    f"[discovery] Lenses={json.dumps(disc.get('lens_counts') or {})} "
+                    f"gates={json.dumps(disc.get('gate_counts') or {})} "
+                    f"union={disc.get('union_size', 0)}/{disc.get('eligible_count', 0)}"
+                )
+            except Exception as exc:
+                pool_ctx, sc_pool, disc = {}, {}, {}
+                gaps.append(f"Layered discovery skipped: {type(exc).__name__}")
+                logs.append(f"[discovery] Skipped ({type(exc).__name__})")
 
-            fresh_active = _by_pead([r for r in inv_pool if str(r.get("ticker", "")).upper() not in recently_seen and pool_tag_by_t.get(str(r.get("ticker", "")).upper()) == "ACTIVE_SETUP"])
-            fresh_rev = _by_pead([r for r in inv_pool if str(r.get("ticker", "")).upper() not in recently_seen and pool_tag_by_t.get(str(r.get("ticker", "")).upper()) != "ACTIVE_SETUP"])
-            seen_active = _by_pead([r for r in inv_pool if str(r.get("ticker", "")).upper() in recently_seen and pool_tag_by_t.get(str(r.get("ticker", "")).upper()) == "ACTIVE_SETUP"])
-            seen_rev = _by_pead([r for r in inv_pool if str(r.get("ticker", "")).upper() in recently_seen and pool_tag_by_t.get(str(r.get("ticker", "")).upper()) != "ACTIVE_SETUP"])
-
-            picked: list[dict[str, Any]] = []
-            picked_t: set[str] = set()
-            def _take(src: list[dict[str, Any]], cap: int) -> None:
-                for item in src:
-                    if len(picked) >= max_snaps or cap <= 0:
-                        break
-                    tk_u = str(item.get("ticker", "")).strip().upper()
-                    if tk_u and tk_u not in picked_t:
-                        picked.append(item)
-                        picked_t.add(tk_u)
-                        cap -= 1
-
-            # Balanced opportunity slate: up to 3 active setups + 2 reversal/risky plays, preferring fresh tickers
-            _take(fresh_active, min(3, max_snaps))
-            _take(fresh_rev, min(2, max_snaps - len(picked)))
-            _take(fresh_active + fresh_rev + seen_active + seen_rev, max_snaps - len(picked))
-            if len(picked) < max_snaps and excl_pool:
-                before_bf = len(picked)
-                _take(excl_pool, max_snaps - len(picked))
-                if len(picked) > before_bf:
-                    logs.append(f"[discovery] Backfilled {len(picked) - before_bf} excluded ticker(s) because clean pool was smaller than {max_snaps}")
+        if live_prescreen:
+            picked, slate_logs = lenses.pick_snapshot_slate(
+                inv_pool,
+                disc,
+                max_snaps=max_snaps,
+                recently_seen=recently_seen,
+                excluded_rows=excl_pool,
+                pool_tag_by_t=pool_tag_by_t,
+                pead_scores=pead_score_by_t,
+            )
+            logs.extend(slate_logs)
             cands = picked
             if prefetched_tech or recently_seen:
                 n_act = sum(1 for r in cands if pool_tag_by_t.get(str(r.get("ticker", "")).upper()) == "ACTIVE_SETUP")
@@ -2902,10 +3005,86 @@ def build_graph(
         if snapshots and "snapshot" not in sources:
             sources.append("snapshot")
         logs.append(f"[researcher] Collected {len(snapshots)} compact stock snapshots")
+        _compact_tech = {
+            tk: {
+                k: tech.get(k)
+                for k in ("ltp", "pct_vs_dma50", "pct_vs_dma200", "rsi_14", "macd", "macd_signal", "vol_ratio_20d", "avg_tv_cr_20d", "atr_14_pct", "swing_low_20d", "swing_high_20d", "max_gap_down_20d_pct", "rs_vs_nifty_1m", "rs_vs_nifty_3m", "as_of", "corp_action_suspect", "swing_signal")
+                if isinstance(tech, dict) and tech.get(k) is not None
+            }
+            for tk, tech in prefetched_tech.items()
+        }
+        _compact_sc = {
+            "stocks": {
+                tk: {
+                    "axes": {
+                        ax: {
+                            "score": (rec.get("axes") or {}).get(ax, {}).get("score"),
+                            "coverage_pct": (rec.get("axes") or {}).get(ax, {}).get("coverage_pct"),
+                            "basis": (rec.get("axes") or {}).get(ax, {}).get("basis"),
+                        }
+                        for ax in (rec.get("axes") or {})
+                    },
+                    "confidence": rec.get("confidence"),
+                    "overall_coverage_pct": rec.get("overall_coverage_pct"),
+                    "composite_score": rec.get("composite_score"),
+                    "axis_conflicts": rec.get("axis_conflicts") or [],
+                }
+                for tk, rec in ((sc_pool.get("stocks") or {}) if isinstance(sc_pool, dict) else {}).items()
+            },
+            "not_exported_components": (sc_pool or {}).get("not_exported_components") or [],
+            "errors": (sc_pool or {}).get("errors") or [],
+        } if isinstance(sc_pool, dict) and sc_pool else {}
+        # Pass-2 merge per ticker: keep pass-1 discovery/scorecard candidates visible
+        _prev_disc = state.get("discovery_pool") if isinstance(state.get("discovery_pool"), dict) else {}
+        _new_disc = lenses.compact_discovery(disc) if isinstance(disc, dict) and disc else {}
+        _merged_disc: dict[str, Any] = _new_disc
+        if _prev_disc and _new_disc:
+            _mm = dict(_prev_disc.get("members") or {})
+            _mm.update(_new_disc.get("members") or {})
+            _lens_counts_m = {
+                _l: sum(1 for _m in _mm.values() if isinstance(_m, dict) and _l in (_m.get("lenses") or []))
+                for _l in lenses.LENS_ORDER
+            }
+            _gate_counts_m: dict[str, int] = dict(_prev_disc.get("gate_counts") or {})
+            for _gk, _gv in (_new_disc.get("gate_counts") or {}).items():
+                _gate_counts_m[_gk] = max(int(_gate_counts_m.get(_gk, 0) or 0), int(_gv or 0))
+            _merged_disc = {
+                **_new_disc,
+                "universe_size": len(_mm),
+                "eligible_count": sum(1 for _m in _mm.values() if isinstance(_m, dict) and _m.get("eligible")),
+                "excluded_count": sum(1 for _m in _mm.values() if isinstance(_m, dict) and not _m.get("eligible")),
+                "union_size": sum(1 for _m in _mm.values() if isinstance(_m, dict) and _m.get("lenses")),
+                "lens_counts": _lens_counts_m,
+                "gate_counts": _gate_counts_m,
+                "lens_tops": {**(_prev_disc.get("lens_tops") or {}), **(_new_disc.get("lens_tops") or {})},
+                "members": _mm,
+            }
+        elif _prev_disc and not _new_disc:
+            _merged_disc = _prev_disc
+        _prev_sc_state = state.get("evidence_scorecard") if isinstance(state.get("evidence_scorecard"), dict) else {}
+        _merged_sc_state: dict[str, Any] = _compact_sc
+        if _prev_sc_state and _compact_sc:
+            _merged_sc_stocks = dict(_prev_sc_state.get("stocks") or {})
+            _merged_sc_stocks.update(_compact_sc.get("stocks") or {})
+            _merged_sc_state = {
+                **_prev_sc_state,
+                **_compact_sc,
+                "stocks": _merged_sc_stocks,
+                "errors": list(dict.fromkeys([*(_prev_sc_state.get("errors") or []), *(_compact_sc.get("errors") or [])])),
+            }
+        elif _prev_sc_state and not _compact_sc:
+            _merged_sc_state = _prev_sc_state
+        _prev_tech = state.get("prefilter_tech") if isinstance(state.get("prefilter_tech"), dict) else {}
+        _merged_tech = {**_prev_tech, **_compact_tech}
+        if len(_merged_tech) > 25:
+            _merged_tech = dict(list(_merged_tech.items())[-25:])
         return {
             "deep_snapshots": snapshots,
             "all_snapshots": _merge_by_ticker(state.get("all_snapshots") or [], snapshots),
             "fired_radar_triggers": fired_radar,
+            "prefilter_tech": _merged_tech,
+            "discovery_pool": _merged_disc,
+            "evidence_scorecard": _merged_sc_state,
             "page_loads_used": pages_used,
             "executed_sources": sources,
             "data_gaps": gaps,
@@ -2971,6 +3150,8 @@ def build_graph(
             get_ticker_portfolio_context = None  # type: ignore[assignment]
         evidence_by_ticker: dict[str, dict[str, Any]] = {}
         cards_by_ticker: dict[str, dict[str, Any]] = {}
+        prepared_order: list[str] = []
+        prepared_artifacts: dict[str, dict[str, Any]] = {}
         valid_names: dict[str, str] = {}
         try:
             _pit_db_an = (getattr(journal_store, "db_path", None) if journal_store is not None else config.DATA_DIR / "journal.db").parent / "pit_snapshots.db"
@@ -3046,19 +3227,131 @@ def build_graph(
                         _pit_velocity_hits += 1
                 except Exception:
                     pit_vel = None
-            card = build_signal_card(
-                bundle,
-                quant_result=q_res,
-                trade_plan=t_plan,
+            _pool_mem = ((state.get("discovery_pool") or {}).get("members") or {}).get(t) or {}
+            _sc_row = ((state.get("evidence_scorecard") or {}).get("stocks") or {}).get(t) or {}
+            bundle["lenses"] = list(_pool_mem.get("lenses") or [])
+            bundle["scorecard_axes"] = _sc_row.get("axes") or {}
+            bundle["evidence_confidence"] = str(_sc_row.get("confidence") or "")
+            evidence_by_ticker[t] = bundle
+            prepared_order.append(t)
+            prepared_artifacts[t] = {"q_res": q_res, "t_plan": t_plan, "pit_vel": pit_vel}
+
+        # Recompute finalist scorecard/lenses from full snapshot + section evidence (0 network/LLM tokens)
+        merged_sc: dict[str, Any] = {}
+        try:
+            from tl_tools.core.evidence import normalize_candidate_evidence
+
+            base_ctx_an = lenses.build_pool_context(candidates, state)
+            base_by = (base_ctx_an.get("by_ticker") or {}) if isinstance(base_ctx_an, dict) else {}
+            ctx_an: dict[str, Any] = {}
+            ev_an: dict[str, Any] = {}
+            rf_an: dict[str, Any] = {}
+            for _t in prepared_order:
+                _b = evidence_by_ticker[_t]
+                _snap_payload = dict(_b.get("snapshot") or {})
+                _snap_payload["ticker"] = _t
+                _snap_payload["red_flags"] = _b.get("red_flags") or []
+                for _bk, _sk in (("financials", "financials"), ("shareholding", "shareholding"), ("consensus", "consensus_metrics"), ("delivery", "delivery")):
+                    if _b.get(_bk) and not _snap_payload.get(_sk):
+                        _snap_payload[_sk] = _b.get(_bk)
+                _c = dict(base_by.get(_t) or {})
+                _c["red_flags"] = _b.get("red_flags") or []
+                if "surveillance" in _b:
+                    _c["surveillance"] = {"is_surveillance": bool(_b.get("surveillance"))}
+                ctx_an[_t] = _c
+                rf_an[_t] = _b.get("red_flags") or []
+                ev_an[_t] = normalize_candidate_evidence(_b.get("metrics") or {}, _snap_payload, context=_c)
+            _finalist_rows = [dict(evidence_by_ticker[_t].get("metrics") or {}, ticker=_t) for _t in prepared_order]
+            sc_final = evidence_scorecard.assess_candidates(
+                _finalist_rows,
+                evidence_by_ticker=ev_an,
+                context_by_ticker=ctx_an,
+                red_flags_by_ticker=rf_an,
+            )
+            ctx_wrap = dict(base_ctx_an) if isinstance(base_ctx_an, dict) else {}
+            ctx_wrap["by_ticker"] = ctx_an
+            lens_final = lenses.evaluate_lens_scores(
+                _finalist_rows,
+                evidence_by_ticker=ev_an,
+                context=ctx_wrap,
+                scorecard=sc_final,
+                regime=state.get("market_regime"),
+                red_flags_by_ticker=rf_an,
+            )
+            _prev_sc = state.get("evidence_scorecard") if isinstance(state.get("evidence_scorecard"), dict) else {}
+            _merged_stocks = dict(_prev_sc.get("stocks") or {})
+            for _t in prepared_order:
+                _b = evidence_by_ticker[_t]
+                _sc_row_f = (sc_final.get("stocks") or {}).get(_t)
+                _lens_row_f = lens_final.get(_t) if isinstance(lens_final, dict) else None
+                _pool_mem = (((state.get("discovery_pool") or {}).get("members") or {}).get(_t) or {})
+                _pool_sc = (((state.get("evidence_scorecard") or {}).get("stocks") or {}).get(_t) or {})
+                _raw_axes = (_sc_row_f.get("axes") if isinstance(_sc_row_f, dict) else None) or _pool_sc.get("axes") or {}
+                _axes_simple: dict[str, Any] = {}
+                for _ax_k, _ax_v in _raw_axes.items():
+                    if isinstance(_ax_v, dict):
+                        _axes_simple[_ax_k] = {
+                            "score": _ax_v.get("score"),
+                            "coverage_pct": _ax_v.get("coverage_pct"),
+                            "basis": _ax_v.get("basis"),
+                        }
+                    else:
+                        _axes_simple[_ax_k] = {"score": _ax_v}
+                _b["scorecard_axes"] = _axes_simple
+                if isinstance(_sc_row_f, dict) and _sc_row_f:
+                    _b["axis_conflicts"] = _sc_row_f.get("axis_conflicts") or []
+                    _b["evidence_confidence"] = str(_sc_row_f.get("confidence") or "")
+                    _b["evidence_coverage_pct"] = _sc_row_f.get("overall_coverage_pct")
+                    _merged_stocks[_t] = {
+                        "axes": _axes_simple,
+                        "confidence": _sc_row_f.get("confidence"),
+                        "overall_coverage_pct": _sc_row_f.get("overall_coverage_pct"),
+                        "composite_score": _sc_row_f.get("composite_score"),
+                        "axis_conflicts": _sc_row_f.get("axis_conflicts") or [],
+                    }
+                else:
+                    _b["axis_conflicts"] = _pool_sc.get("axis_conflicts") or []
+                    _b["evidence_confidence"] = str(_pool_sc.get("confidence") or "")
+                    _b["evidence_coverage_pct"] = _pool_sc.get("overall_coverage_pct")
+                if isinstance(_lens_row_f, dict):
+                    _b["lenses"] = list(_lens_row_f.get("lens_membership") or [])
+                    _b["lens_scores"] = _lens_row_f.get("lens_scores") or {}
+                else:
+                    _b["lenses"] = list(_pool_mem.get("lenses") or [])
+            merged_sc = {
+                **_prev_sc,
+                "stocks": _merged_stocks,
+                "not_exported_components": (sc_final.get("not_exported_components") if isinstance(sc_final, dict) else None) or _prev_sc.get("not_exported_components") or [],
+                "errors": (sc_final.get("errors") if isinstance(sc_final, dict) else None) or [],
+            }
+        except Exception as exc:
+            gaps.append(f"Finalist scorecard recompute skipped: {type(exc).__name__}")
+            logs.append(f"[discovery] Finalist recompute skipped ({type(exc).__name__})")
+            for _t in prepared_order:
+                evidence_by_ticker[_t].setdefault("axis_conflicts", [])
+
+        # Build Signal Cards after finalist scorecard/lens attach (one bounded AXES line when populated)
+        for _t in prepared_order:
+            _b = evidence_by_ticker[_t]
+            _art = prepared_artifacts.get(_t) or {}
+            _card_sc = {
+                "axes": _b.get("scorecard_axes") or {},
+                "confidence": _b.get("evidence_confidence") or "",
+                "overall_coverage_pct": _b.get("evidence_coverage_pct"),
+            }
+            cards_by_ticker[_t] = build_signal_card(
+                _b,
+                quant_result=_art.get("q_res"),
+                trade_plan=_art.get("t_plan"),
                 industry_results=ind_results_ctx,
                 group_insider=group_insider_ctx,
                 # Strictly pre-matched in bundle["discover_risk_alerts"] (avoids substring collisions)
                 discover_alerts=None,
                 global_macro=global_macro_ctx,
-                pit_velocities=pit_vel,
+                pit_velocities=_art.get("pit_vel"),
+                lenses=_b.get("lenses"),
+                scorecard=_card_sc,
             )
-            cards_by_ticker[t] = card
-            evidence_by_ticker[t] = bundle
 
         if _pit_velocity_hits:
             executed_sources.add("pit_velocity")
@@ -3185,6 +3478,10 @@ def build_graph(
                 item["news_reaction_detail"] = nr.get("detail", "")
             bundle_t = evidence_by_ticker.get(t)
             if bundle_t:
+                item["lenses"] = list(bundle_t.get("lenses") or [])
+                item["scorecard_axes"] = bundle_t.get("scorecard_axes") or {}
+                item["axis_conflicts"] = bundle_t.get("axis_conflicts") or []
+                item["evidence_confidence"] = str(bundle_t.get("evidence_confidence") or "")
                 item.update(
                     apply_quant_layer(
                         item,
@@ -3194,7 +3491,7 @@ def build_graph(
                     )
                 )
 
-        return {
+        out_state: dict[str, Any] = {
             "raw_evaluations": raw_evals,
             "signal_cards": cards_by_ticker,
             "evidence_bundles": list(evidence_by_ticker.values()),
@@ -3202,6 +3499,9 @@ def build_graph(
             "llm_usage": llm_usage,
             "execution_logs": logs,
         }
+        if merged_sc:
+            out_state["evidence_scorecard"] = merged_sc
+        return out_state
 
     def critic_node(state: ResearchState) -> dict[str, Any]:
         """Conditional cross-model Red-Team Critic + zero-token verifier hard caps."""
@@ -3319,6 +3619,10 @@ def build_graph(
                         "book_context": b.get("book_context") or {},
                         "red_flags": b.get("red_flags", []),
                         "classification": b.get("classification", {}),
+                        "lenses": b.get("lenses") or [],
+                        "scorecard_axes": b.get("scorecard_axes") or {},
+                        "axis_conflicts": b.get("axis_conflicts") or [],
+                        "evidence_confidence": b.get("evidence_confidence") or "",
                     }
                     if card_t.get("quant_prior"):
                         f_bundle["quant_prior"] = card_t["quant_prior"]
@@ -3422,6 +3726,10 @@ def build_graph(
                 for f in (_ev_bundle.get("red_flags") or [])
                 if isinstance(f, dict) and f.get("code")
             ]
+            _item["lenses"] = list(_ev_bundle.get("lenses") or _item.get("lenses") or [])
+            _item["scorecard_axes"] = _ev_bundle.get("scorecard_axes") or _item.get("scorecard_axes") or {}
+            _item["axis_conflicts"] = _ev_bundle.get("axis_conflicts") or _item.get("axis_conflicts") or []
+            _item["evidence_confidence"] = str(_ev_bundle.get("evidence_confidence") or _item.get("evidence_confidence") or "")
         proposed = _build_proposed_actions(combined_evals, min_score)
         logs.append(f"[analyst] Proposed {len(proposed)} watchlist action(s)")
         min_opps = int(config.LIMITS["min_opportunities_before_retry"])

@@ -1076,6 +1076,14 @@ def api_stock_dossier(ticker: str):
 
     sec_guess = str((csv_row or {}).get("Sector") or (csv_row or {}).get("Sector Name") or (journal_rows[0].get("sector") if journal_rows else "") or "")
     pf_ctx = portfolio_mod.get_ticker_portfolio_context(sym, sec_guess)
+    evidence_history: list[dict[str, Any]] = []
+    if JOURNAL_DB.is_file():
+        try:
+            from tl_tools.core.evidence import EvidenceStore
+
+            evidence_history = EvidenceStore(JOURNAL_DB).get_ticker_history(sym, limit=30)
+        except Exception as exc:
+            errors.append(f"evidence_history: {exc}")
 
     return {
         "ticker": sym,
@@ -1087,6 +1095,7 @@ def api_stock_dossier(ticker: str):
         "sections": _safe_json(sections),
         "filings": _safe_json(filings),
         "journal_history": _safe_json(journal_rows),
+        "evidence_history": _safe_json(evidence_history),
         "portfolio_context": _safe_json(pf_ctx),
         "errors": errors,
     }
@@ -1251,12 +1260,31 @@ def api_journal(
         except Exception as exc:
             errors.append(f"journal_reviews.json: {exc}")
 
+    discovery_summary: dict[str, Any] = {"latest_scan": None, "lens_counts": {}, "gate_counts": {}}
+    if JOURNAL_DB.is_file():
+        try:
+            from tl_tools.core.evidence import EvidenceStore
+
+            _ev_latest = EvidenceStore(JOURNAL_DB).latest_scan()
+            if _ev_latest:
+                discovery_summary = {
+                    "latest_scan": {
+                        k: _ev_latest.get(k)
+                        for k in ("scan_id", "scan_date", "knowledge_time", "universe_size", "eligible_count", "excluded_count", "union_size")
+                    },
+                    "lens_counts": _ev_latest.get("lens_counts") or {},
+                    "gate_counts": _ev_latest.get("gate_counts") or {},
+                }
+        except Exception as exc:
+            errors.append(f"discovery: {exc}")
+
     return {
         "entries": rows,
         "open_radar": open_radar,
         "scan_quality": _safe_json(scan_quality),
         "reviews": reviews,
         "available_decisions": available_decisions,
+        "discovery": discovery_summary,
         "errors": errors,
     }
 
@@ -2511,6 +2539,16 @@ def api_get_atlas():
     pit_sum = get_pit_summary()
     drift = check_screener_schema_drift()
     bench_tickers = load_active_bench_tickers(JOURNAL_DB)
+    evidence_summary: dict[str, Any] = {"scans": 0, "candidates": 0, "unique_tickers": 0, "latest_scan": None, "errors": []}
+    if JOURNAL_DB.is_file():
+        try:
+            from tl_tools.core.evidence import get_evidence_summary
+
+            evidence_summary = get_evidence_summary(JOURNAL_DB)
+            if evidence_summary.get("errors"):
+                errors.extend(str(e) for e in evidence_summary["errors"])
+        except Exception as exc:
+            errors.append(f"evidence_summary: {exc}")
     return _safe_json({
         "summary": summary,
         "semantic_rules": atlas_doc.get("semantic_rules") or [],
@@ -2518,6 +2556,7 @@ def api_get_atlas():
         "pit_summary": pit_sum,
         "screener_drift": drift,
         "bench_tickers": bench_tickers,
+        "evidence_summary": evidence_summary,
         "errors": errors,
     })
 
@@ -2565,6 +2604,60 @@ def api_get_attribution():
     res = compute_attribution_scorecard(journal_db=JOURNAL_DB, reviews_path=REVIEWS_JSON_PATH)
     res["errors"] = list(res.get("errors") or [])
     return _safe_json(res)
+
+
+@app.get("/api/discovery")
+def api_get_discovery(
+    scan_id: str | None = None,
+    lens: str | None = None,
+    eligible_only: bool = False,
+    limit: int = Query(100, ge=1, le=500),
+):
+    """Read-only Evidence Lake / layered discovery view (hard gates, lenses, scorecard axes)."""
+    from tl_tools.core.evidence import EvidenceStore, get_evidence_summary
+    from tl_tools.core.lenses import LENS_LABELS, LENS_ORDER
+
+    errors: list[str] = []
+    if lens and lens not in LENS_ORDER:
+        raise HTTPException(status_code=400, detail=f"Unknown lens: {lens}. Allowed: {', '.join(LENS_ORDER)}")
+    latest: dict[str, Any] | None = None
+    scans: list[dict[str, Any]] = []
+    candidates: list[dict[str, Any]] = []
+    if JOURNAL_DB.is_file():
+        try:
+            store = EvidenceStore(JOURNAL_DB)
+            latest = store.get_scan(scan_id) if scan_id else store.latest_scan()
+            scans = store.list_scans(limit=20)
+            sid = scan_id or (latest.get("scan_id") if latest else None)
+            if sid:
+                candidates = store.list_candidates(
+                    scan_id=sid, lens=lens, eligible_only=eligible_only, limit=limit
+                )
+        except Exception as exc:
+            errors.append(f"evidence lake: {type(exc).__name__}: {exc}")
+    summary: dict[str, Any] = {
+        "scans": 0, "candidates": 0, "unique_tickers": 0, "latest_scan": None, "errors": [],
+    }
+    if JOURNAL_DB.is_file():
+        try:
+            summary = get_evidence_summary(JOURNAL_DB)
+            if summary.get("errors"):
+                errors.extend(str(e) for e in summary["errors"])
+        except Exception as exc:
+            errors.append(f"evidence summary: {type(exc).__name__}: {exc}")
+    return _safe_json(
+        {
+            "latest_scan": latest,
+            "scans": scans,
+            "lenses": list(LENS_ORDER),
+            "lens_labels": dict(LENS_LABELS),
+            "lens_counts": (latest or {}).get("lens_counts") or {},
+            "gate_counts": (latest or {}).get("gate_counts") or {},
+            "candidates": candidates,
+            "summary": summary,
+            "errors": errors,
+        }
+    )
 
 
 @app.get("/api/validation")

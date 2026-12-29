@@ -1,7 +1,7 @@
 # Honest Testing Strategy — Agents, Tools & UI
 
 > **Audience**: Future coding agents and human contributors working in `d:\Projects\trendlyne_automation_researcher`.  
-> **Baseline**: Current offline suite **`539 passed, 2 warnings`** (workspace + clean clone, `2026-12-29`; historical live UI at `http://127.0.0.1:8765`, Windows PowerShell 5.1).
+> **Baseline**: Current offline suite **`562 passed, 2 warnings`** (workspace + clean clone, `2026-12-29`; historical live UI at `http://127.0.0.1:8765`, Windows PowerShell 5.1).
 > **Golden Rule**: **Never claim something "works live" based only on mocked unit tests.** Report offline tests, live read-only checks, live mutations, and investing-edge validation as **four separate statuses**.
 
 ---

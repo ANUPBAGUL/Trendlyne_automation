@@ -99,6 +99,8 @@ def build_signal_card(
     discover_alerts: dict[str, Any] | list[Any] | None = None,
     global_macro: dict[str, Any] | None = None,
     pit_velocities: dict[str, Any] | None = None,
+    lenses: list[str] | None = None,
+    scorecard: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a compact zero-LLM atomic Signal Card with explicit conflict detection."""
     b = bundle if isinstance(bundle, dict) else {}
@@ -277,6 +279,16 @@ def build_signal_card(
     if corp_suspect:
         conflicts.append("CONFLICT: CORP_ACTION_SUSPECT price discontinuity present; levels suspended.")
 
+    axes = {}
+    sc = scorecard if isinstance(scorecard, dict) else {}
+    sc_axes = sc.get("axes") if isinstance(sc.get("axes"), dict) else {}
+    for k in ("quality", "valuation", "growth", "momentum", "money_flow", "narrative", "risk"):
+        v = sc_axes.get(k)
+        if isinstance(v, dict):
+            v = v.get("score")
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            axes[k] = round(float(v), 1)
+    lens_list = [str(x) for x in (lenses or []) if str(x).strip()][:4]
     return {
         "ticker": ticker,
         "track": track,
@@ -287,6 +299,10 @@ def build_signal_card(
         "conflicts": conflicts,
         "data_gaps": list(dict.fromkeys(gaps)),
         "signals_used": sorted(used),
+        "axes": axes,
+        "lenses": lens_list,
+        "evidence_confidence": str(sc.get("confidence") or ""),
+        "evidence_coverage_pct": sc.get("overall_coverage_pct"),
     }
 
 
@@ -301,6 +317,22 @@ def format_signal_card_prompt(card: dict[str, Any]) -> str:
         f"STOCK_ID: {card.get('ticker', 'UNKNOWN')} | TRACK: {card.get('track', 'long_term')} | "
         f"QUANT_PRIOR: {qp.get('score', 0)}/10 ({qp.get('action', 'VERIFY_GAP')}, cov {qp.get('coverage_pct', 0):.0f}%) | "
         f"ENTRY: {entry} | STOP/TARGET/R:R: {stop}/{tgt}/{rr}",
+    ]
+    card_axes = card.get("axes") if isinstance(card.get("axes"), dict) else {}
+    card_lenses = card.get("lenses") if isinstance(card.get("lenses"), list) else []
+    if card_axes or card_lenses:
+        ax_txt = " ".join(
+            f"{label}{card_axes[key]:.0f}"
+            for label, key in (("Q", "quality"), ("V", "valuation"), ("G", "growth"), ("M", "momentum"), ("F", "money_flow"), ("N", "narrative"), ("R", "risk"))
+            if isinstance(card_axes.get(key), (int, float))
+        )
+        conf = str(card.get("evidence_confidence") or "")
+        cov = card.get("evidence_coverage_pct")
+        cov_txt = f", cov {cov:.0f}%" if isinstance(cov, (int, float)) else ""
+        lines.append(
+            f"AXES: {ax_txt or 'n/a'} ({conf or 'LOW'}{cov_txt}) | LENSES: {', '.join(card_lenses) or 'none'}"
+        )
+    lines += [
         "BULL:",
         *(f"  - {s}" for s in (card.get("bull_signals") or ["none"])),
         "BEAR:",

@@ -80,6 +80,21 @@ def test_validation_backtest_gate_endpoints_and_confirm_guards():
     assert "Robustness Gate" in js
 
 
+def test_discovery_api_empty_state_and_unknown_lens():
+    r = client.get("/api/discovery")
+    assert r.status_code == 200
+    j = r.json()
+    assert j["errors"] == []
+    assert j["candidates"] == []
+    assert j["latest_scan"] is None
+    assert "quality_compounder" in j["lenses"]
+    bad = client.get("/api/discovery?lens=not_a_lens")
+    assert bad.status_code == 400
+    assert "data-view=\"discovery\"" in client.get("/").text
+    js = client.get("/static/app.js").text
+    assert "renderDiscoveryView" in js and "Discovery Desk" in js
+
+
 def test_format_markdown_report_symbol_and_ui_filters():
     assert hasattr(ui_server.graph, "format_markdown_report")
     assert callable(ui_server.graph.format_markdown_report)

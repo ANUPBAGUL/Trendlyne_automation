@@ -1,6 +1,6 @@
 # Concrete Implementation Plan — Systematic Research Desk
 
-> Status: **plan only** (no workflow code changed yet; draft `tl_tools/core/scorecard.py` is untracked and scheduled to be renamed/refined in Phase 0).
+> Status: **implementation in progress** (Phases 0–2 complete and tested; Phase 3 thesis engine/EV next). Phase 0–1 added the evidence scorecard, Evidence Lake, unified deterministic events, and raw screener rows; Phase 2 added six discovery lenses, hard gates, Discovery Desk API/UI, and finalist scorecard/lens wiring.
 > Goal: move from "one narrow pre-filter -> 4 finalists -> arbitrary 1-10 score" to a systematic research desk that uses all collected market/stock/story data through **layered filtering**, **multi-axis evidence**, **probabilistic theses**, **risk-first sizing**, **continuous tracking**, and **trim/sell recommendations**.
 >
 > Hard constraints: paper mode + HITL retained; no live watchlist/portfolio mutation without `confirm=true`; no raw HTML/screenshots to LLMs; deterministic Python owns all math/gates/risk; no Trendlyne login/CAPTCHA/paywall bypass; no new dependencies.
