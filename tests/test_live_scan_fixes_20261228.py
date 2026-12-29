@@ -99,9 +99,12 @@ class TestPullbackStopAndRREntry:
         assert plan["pullback_entry"] is not None
         assert plan["invalidation_price"] is not None
         assert plan["invalidation_price"] < plan["pullback_entry"] < 3868.0
-        # Risk% computed relative to pullback entry (~7.08%), NOT LTP (~20%)
-        assert 6.5 <= plan["risk_pct"] <= 7.5
+        # Long-term structural stop: 2.5 * 4.72% = 11.8% below pullback entry (3266), NOT LTP
+        assert 11.0 <= plan["risk_pct"] <= 12.5
         assert plan["reward_pct"] is not None and plan["reward_pct"] > 20.0
+        # Swing track keeps tighter tactical 1.5 * 4.72% = 7.08% stop
+        swing_plan = compute_trade_plan(b, track="swing")
+        assert 6.5 <= swing_plan["risk_pct"] <= 7.5
 
     def test_wait_pullback_stop_strictly_below_dma50(self):
         # EMUDHRA-like setup: LTP ~580, 50-DMA ~436, timing=WAIT

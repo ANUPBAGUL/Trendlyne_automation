@@ -54,30 +54,38 @@ class TestVolatilityStopFloor:
         assert plan["invalidation_price"] == 94.0
         assert plan["risk_pct"] == 6.0
 
-    def test_missing_atr_uses_three_percent_floor(self):
+    def test_missing_atr_uses_horizon_matched_floor(self):
         b = _base_bundle(ltp=200.0, atr_14_pct=None, swing_low_20d=198.5)
-        plan = compute_trade_plan(b, track="long_term")
-        assert plan["invalidation_price"] == 194.0
-        assert plan["risk_pct"] == 3.0
+        swing_plan = compute_trade_plan(b, track="swing")
+        assert swing_plan["invalidation_price"] == 194.0
+        assert swing_plan["risk_pct"] == 3.0
+        lt_plan = compute_trade_plan(b, track="long_term")
+        # Long-term compounders use wider 8% floor so routine weekly noise does not stop out
+        assert lt_plan["invalidation_price"] == 184.0
+        assert lt_plan["risk_pct"] == 8.0
 
     def test_valid_wider_stop_preserved(self):
-        # ATR 2% -> floor 97.0; ATR*2 stop = 96.0; swing_low = 91.0 -> max(91, 96) = 96.0 <= 97.0
+        # Swing: ATR 2% -> floor 97.0; ATR*2 stop = 96.0; swing_low = 91.0 -> max(91, 96) = 96.0
         b = _base_bundle(ltp=100.0, atr_14_pct=2.0, swing_low_20d=91.0)
-        plan = compute_trade_plan(b, track="long_term")
-        assert plan["invalidation_price"] == 96.0
-        assert plan["risk_pct"] == 4.0
+        plan_sw = compute_trade_plan(b, track="swing")
+        assert plan_sw["invalidation_price"] == 96.0
+        assert plan_sw["risk_pct"] == 4.0
+        # Long-term: floor is 8% -> 92.0
+        plan_lt = compute_trade_plan(b, track="long_term")
+        assert plan_lt["invalidation_price"] == 92.0
+        assert plan_lt["risk_pct"] == 8.0
 
     def test_apply_quant_layer_widens_tight_llm_stop(self):
         b = _base_bundle(ltp=100.0, atr_14_pct=3.0, swing_low_20d=99.2, high_52w=115.0)
         ev = {"ticker": "ABC", "conviction_score": 8, "invalidation_price": 99.0}
         out = apply_quant_layer(ev, b)
-        # min_stop_pct = 4.5% -> floor = 95.5
-        assert out["invalidation_price"] == 95.5
-        assert out["risk_pct"] == 4.5
+        # Default long_term track -> min_stop_pct = max(2.5*3.0, 8.0) = 8.0% -> floor = 92.0
+        assert out["invalidation_price"] == 92.0
+        assert out["risk_pct"] == 8.0
         assert out["target_price"] == 115.0
         assert out["target_source"] == "high_52w"
         assert out["reward_pct"] == 15.0
-        assert out["rr_ratio"] == round(15.0 / 4.5, 2)
+        assert out["rr_ratio"] == round(15.0 / 8.0, 2)
 
 
 class TestTargetsAndRR:

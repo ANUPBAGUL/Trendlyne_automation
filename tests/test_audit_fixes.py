@@ -322,6 +322,7 @@ def test_degenerate_bull_base_spread_marks_ev_incomplete_and_thesis_basis() -> N
         target=None,
         high_52w=None,
         atr_pct=2.5,
+        use_consensus_as_base=True,
     )
     assert anchors["basis"]["bull"] == "collapsed_to_base"
     assert anchors["bull"] == pytest.approx(463.01, abs=0.01)

@@ -466,14 +466,30 @@ def match_discover_alerts(
     return hits[:3]
 
 
-def parse_group_insider_rows(table_rows: list[list[str]], *, max_items: int = 20) -> dict[str, Any]:
+MATERIAL_INSIDER_MIN_CR = 1.0
+
+
+def parse_group_insider_rows(
+    table_rows: list[list[str]],
+    *,
+    max_items: int = 20,
+    material_min_cr: float = MATERIAL_INSIDER_MIN_CR,
+) -> dict[str, Any]:
     """Parse market-wide Insider Trading & SAST table (verified live 2026-12-28).
 
     Columns (14): [STOCK, CLIENT, CATEGORY, ACTION, REPORTED, QTY, POST_HOLD, TRADED%, AVG_PX, VALUE, PERIOD, REG, SEC_TYPE, MODE]
+    Deduplicates repeated (stock, client, action, rounded_value) disclosures and filters
+    explicitly tiny trades (< material_min_cr Cr, e.g. Rs 0.01 Cr noise) from the material
+    lists while preserving disclosures with unknown numeric value.
     """
     prom_buys: list[dict[str, Any]] = []
     prom_sells: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str, str, float | None]] = set()
     total_rows = 0
+    deduped_count = 0
+    immaterial_filtered = 0
+    all_prom_buys = 0
+    all_prom_sells = 0
     for row in table_rows or []:
         if len(row) < 10:
             continue
@@ -496,6 +512,19 @@ def parse_group_insider_rows(table_rows: list[list[str]], *, max_items: int = 20
         val_num = _to_float(row[9]) if len(row) > 9 else None
         mode = str(row[13] or "").strip() if len(row) > 13 else ""
 
+        value_cr = round(val_num / 1e7, 2) if val_num is not None and val_num >= 1e5 else None
+        raw_value_cr = (val_num / 1e7) if val_num is not None else None
+        dedupe_key = (
+            stock.upper()[:45],
+            client.upper(),
+            action.lower()[:20],
+            round(raw_value_cr, 2) if raw_value_cr is not None else None,
+        )
+        if dedupe_key in seen_keys:
+            deduped_count += 1
+            continue
+        seen_keys.add(dedupe_key)
+
         is_prom = "promoter" in category.lower()
         is_mkt = "market" in mode.lower()
         is_buy = any(w in action.lower() for w in ("acquis", "buy", "purchase"))
@@ -508,28 +537,54 @@ def parse_group_insider_rows(table_rows: list[list[str]], *, max_items: int = 20
             "reported": reported,
             "traded_pct": traded_pct,
             "avg_px": avg_px,
-            "value_cr": round(val_num / 1e7, 2) if val_num is not None and val_num >= 1e5 else None,
+            "value_cr": value_cr,
             "mode": mode[:24],
         }
-        if is_prom and is_mkt and is_buy and len(prom_buys) < max_items:
-            prom_buys.append(entry)
-        elif is_prom and is_sell and len(prom_sells) < max_items:
-            prom_sells.append(entry)
+        is_immaterial = (raw_value_cr is not None) and (raw_value_cr < max(0.0, float(material_min_cr)))
+        if is_prom and is_mkt and is_buy:
+            all_prom_buys += 1
+            if is_immaterial:
+                immaterial_filtered += 1
+            elif len(prom_buys) < max_items:
+                prom_buys.append(entry)
+        elif is_prom and is_sell:
+            all_prom_sells += 1
+            if is_immaterial:
+                immaterial_filtered += 1
+            elif len(prom_sells) < max_items:
+                prom_sells.append(entry)
 
     if total_rows == 0:
-        return {"source": "group_insider", "status": "empty", "promoter_market_buys": [], "promoter_disposals": [], "total_rows": 0, "summary": "No market-wide insider disclosures"}
+        return {
+            "source": "group_insider",
+            "status": "empty",
+            "promoter_market_buys": [],
+            "promoter_disposals": [],
+            "total_rows": 0,
+            "deduped_count": 0,
+            "immaterial_filtered": 0,
+            "material_min_cr": float(material_min_cr),
+            "summary": "No market-wide insider disclosures",
+        }
 
     top_b = ", ".join(f"{x['stock']}" + (f" (₹{x['value_cr']}Cr)" if x.get("value_cr") else "") for x in prom_buys[:4])
-    top_s = ", ".join(x["stock"] for x in prom_sells[:3])
+    top_s = ", ".join(f"{x['stock']}" + (f" (₹{x['value_cr']}Cr)" if x.get("value_cr") else "") for x in prom_sells[:3])
     bits = [f"{total_rows} disclosures"]
     if prom_buys:
         bits.append(f"Promoter Mkt Buys [{top_b}]")
     if prom_sells:
         bits.append(f"Promoter Disposals [{top_s}]")
+    if immaterial_filtered:
+        bits.append(f"filtered<{material_min_cr:g}Cr:{immaterial_filtered}")
     return {
         "source": "group_insider",
         "status": "ok",
         "total_rows": total_rows,
+        "deduped_count": deduped_count,
+        "immaterial_filtered": immaterial_filtered,
+        "material_min_cr": float(material_min_cr),
+        "all_promoter_buys_count": all_prom_buys,
+        "all_promoter_disposals_count": all_prom_sells,
         "promoter_market_buys": prom_buys,
         "promoter_disposals": prom_sells,
         "summary": " | ".join(bits),

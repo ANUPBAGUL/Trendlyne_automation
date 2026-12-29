@@ -394,14 +394,14 @@ LIMITS: dict[str, float | int] = {
 }
 
 # Free-tier LLM models (gemini-3.1-flash-lite promoted to Analyst primary after 2026-12-28
-# standalone 10-case counterfactual eval: Gemini 8/8 non-timeout vs Groq governance_shock fail + 429 TPM;
-# eval_agent_comprehension.py is a diagnostic harness, not the production prompt path).
+# standalone 10-case counterfactual eval; Critic runs genuinely cross-provider with Groq
+# primary -> Gemini fallback to avoid same-model blind-spot correlation).
 MODELS: dict[str, str] = {
     "commander": "gemini-3.1-flash-lite",
     "analyst": "gemini-3.1-flash-lite",
     "analyst_fallback": "openai/gpt-oss-120b",
-    "critic": "gemini-3.1-flash-lite",
-    "critic_fallback": "openai/gpt-oss-120b",
+    "critic": "openai/gpt-oss-120b",
+    "critic_fallback": "gemini-3.1-flash-lite",
 }
 
 # Phase 3 thesis / EV / sizing flags (defaults OFF; human-only flip after calibration PROMOTABLE)

@@ -159,11 +159,24 @@ _HIGH_52W_RE = re.compile(r"\b52\s*[- ]?\s*(?:w|wk|week)\s*high\b", re.I)
 _ABOVE_50DMA_RE = re.compile(r"\babove\s+50\s*[- ]?\s*dma\b", re.I)
 
 
-def _volatility_floor_stop(ltp: float, atr_pct: float | None) -> float | None:
-    """Minimum distance stop floor: max(1.5 * ATR14%, 3.0%) strictly inside (0, ltp)."""
+def _volatility_floor_stop(
+    ltp: float,
+    atr_pct: float | None,
+    *,
+    track: str = "swing",
+) -> float | None:
+    """Horizon-matched minimum distance stop floor strictly inside (0, ltp).
+
+    - ``swing``: tactical noise floor ``max(1.5 * ATR14%, 3.0%)``.
+    - ``long_term``: wider structural floor ``min(25.0%, max(2.5 * ATR14%, 8.0%))``
+      so 12-24M compounders are not shaken out by routine weekly noise.
+    """
     if ltp <= 0:
         return None
-    min_stop_pct = max((atr_pct * 1.5) if (atr_pct is not None and atr_pct > 0) else 3.0, 3.0)
+    if str(track or "").strip().lower() == "long_term":
+        min_stop_pct = min(25.0, max((atr_pct * 2.5) if (atr_pct is not None and atr_pct > 0) else 8.0, 8.0))
+    else:
+        min_stop_pct = max((atr_pct * 1.5) if (atr_pct is not None and atr_pct > 0) else 3.0, 3.0)
     floor_stop = round(ltp * (1.0 - min_stop_pct / 100.0), 2)
     return floor_stop if 0 < floor_stop < ltp else None
 
@@ -582,7 +595,7 @@ def compute_trade_plan(
         if 0 < atr_stop < ltp:
             stop_candidates.append(atr_stop)
     invalidation_price = round(max(stop_candidates), 2) if stop_candidates else None
-    floor_stop = _volatility_floor_stop(ltp, atr_pct)
+    floor_stop = _volatility_floor_stop(ltp, atr_pct, track=track)
     if floor_stop is not None and (invalidation_price is None or invalidation_price > floor_stop):
         invalidation_price = floor_stop
     if invalidation_price is not None and not (0 < invalidation_price < ltp):
@@ -627,7 +640,7 @@ def compute_trade_plan(
 
     # Anchor stop strictly below pullback entry so reports never emit Invalidation > Entry
     if pullback_ref is not None and 0 < pullback_ref < ltp:
-        pb_floor_stop = _volatility_floor_stop(pullback_ref, atr_pct)
+        pb_floor_stop = _volatility_floor_stop(pullback_ref, atr_pct, track=track)
         if pb_floor_stop is not None and (invalidation_price is None or invalidation_price >= pb_floor_stop):
             invalidation_price = pb_floor_stop
         if invalidation_price is not None and not (0 < invalidation_price < pullback_ref):
@@ -738,7 +751,7 @@ def apply_quant_layer(
     ut = (bundle.get("snapshot") or {}).get("upstox_tech") or {}
     ltp = _to_float(ut.get("ltp") if ut.get("ltp") is not None else (bundle.get("snapshot") or {}).get("ltp"))
     atr_pct = _to_float(ut.get("atr_14_pct"))
-    floor_stop = _volatility_floor_stop(ltp, atr_pct) if (ltp is not None and ltp > 0) else None
+    floor_stop = _volatility_floor_stop(ltp, atr_pct, track=q["track"]) if (ltp is not None and ltp > 0) else None
 
     # Deterministically repair missing/too-tight/contradictory LLM stops, entry zones & trigger rules
     pb_entry = _to_float(plan.get("pullback_entry"))

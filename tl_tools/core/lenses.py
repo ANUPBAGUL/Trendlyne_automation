@@ -174,11 +174,27 @@ def build_pool_context(rows: list[dict[str, Any]], state_like: dict[str, Any] | 
         name = str(row.get("stock_name") or row.get("Stock") or row.get("Stock Name") or "")
         sec_txt = " ".join(str(x) for x in (row.get("Sector"), row.get("Sector Name"), row.get("Industry"), row.get("Industry Name")) if x).strip()
         c: dict[str, Any] = {"ticker": tk, "stock_name": name, "feeds_fetched": feeds_fetched}
-        # broker actions
-        if ta_mod is not None and isinstance(broker_actions, dict):
+        # broker actions (supports dict {upgrades, downgrades} or flat list of action rows)
+        if ta_mod is not None and isinstance(broker_actions, (dict, list)):
             try:
-                up_payload = {"upgrades": broker_actions.get("upgrades") or []}
-                dn_payload = {"downgrades": broker_actions.get("downgrades") or []}
+                if isinstance(broker_actions, dict):
+                    up_payload = {"upgrades": broker_actions.get("upgrades") or []}
+                    dn_payload = {"downgrades": broker_actions.get("downgrades") or []}
+                else:
+                    norm_ba: list[dict[str, Any]] = []
+                    for x in broker_actions:
+                        if not isinstance(x, dict):
+                            continue
+                        row_x = dict(x)
+                        if not row_x.get("ticker") and row_x.get("symbol"):
+                            row_x["ticker"] = row_x["symbol"]
+                        if not row_x.get("stock"):
+                            row_x["stock"] = row_x.get("ticker") or row_x.get("symbol") or ""
+                        norm_ba.append(row_x)
+                    up_items = [x for x in norm_ba if any(w in str(x.get("action") or "").lower() for w in ("upgrade", "buy", "outperform", "add", "initiat"))]
+                    dn_items = [x for x in norm_ba if any(w in str(x.get("action") or "").lower() for w in ("downgrade", "sell", "underperform", "reduce"))]
+                    up_payload = {"upgrades": up_items}
+                    dn_payload = {"downgrades": dn_items}
                 up = ta_mod.match_broker_actions(tk, name, up_payload) or []
                 down = ta_mod.match_broker_actions(tk, name, dn_payload) or []
                 c["broker_upgrades"] = len(up) if isinstance(up, list) else 0

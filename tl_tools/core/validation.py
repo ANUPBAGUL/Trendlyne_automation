@@ -7,11 +7,12 @@ and paper_mode stays True. Pure metric helpers are deterministic and unit-tested
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import statistics
 from collections import defaultdict
-from datetime import date as _date
+from datetime import date as _date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -830,6 +831,7 @@ def compute_validation_scorecard(
     bench_nav = 100.0
     strat_pts: list[tuple[str, float]] = []
     bench_pts: list[tuple[str, float]] = []
+    cohort_excess_series: list[float] = []
     for (h, d), rs in sorted(groups.items(), key=lambda kv: (kv[0][1], kv[0][0])):
         sr = [_finite(x.get("stock_ret_pct")) for x in rs]
         sr = [x for x in sr if x is not None]
@@ -839,14 +841,26 @@ def compute_validation_scorecard(
         br = [x for x in br if x is not None]
         if not sr:
             continue
-        strat_nav *= 1.0 + (statistics.mean(sr) / 100.0)
+        mean_sr = statistics.mean(sr)
+        strat_nav *= 1.0 + (mean_sr / 100.0)
         strat_pts.append((d, round(strat_nav, 4)))
         if br:
-            bench_nav *= 1.0 + (statistics.mean(br) / 100.0)
+            mean_br = statistics.mean(br)
+            bench_nav *= 1.0 + (mean_br / 100.0)
             bench_pts.append((d, round(bench_nav, 4)))
+            cohort_excess_series.append(mean_sr - mean_br)
+        else:
+            cohort_excess_series.append(mean_sr)
     portfolio = compute_portfolio_metrics(strat_pts, benchmark_points=bench_pts)
     portfolio["method"] = "grouped_horizon_equal_weight_proxy"
     portfolio["note"] = "Provisional cohort-compounded series across review run dates; not daily portfolio NAV. Benchmark is NIFTY 500 price index/proxy, not official TRI."
+    dsr_summary = deflated_sharpe_ratio(
+        cohort_excess_series,
+        num_trials=1,
+        benchmark_sr=0.0,
+        annualization=12.0,
+        min_obs=20,
+    )
     pool_calibration: dict[str, Any] = {"status": "NO_DATA", "errors": []}
     try:
         from tl_tools.core.pool_calibration import compute_pool_calibration_scorecard
@@ -872,6 +886,7 @@ def compute_validation_scorecard(
         "forward_gate": gate,
         "trade_stats": compute_trade_stats(all_matured),
         "portfolio": portfolio,
+        "deflated_sharpe": dsr_summary,
         "calibration": compute_calibration(all_matured, min_n=min(20, max(2, n))) if n else {"status": "INSUFFICIENT_DATA", "n": 0},
         "downgrade_calibration": compute_downgrade_calibration(all_matured),
         "cohorts": compute_cohort_stats(all_matured, min_n=5),
@@ -879,4 +894,299 @@ def compute_validation_scorecard(
         "journal_db": str(journal_db) if journal_db is not None else str(config.DATA_DIR / "journal.db"),
         "pool_calibration": pool_calibration,
         "errors": errors,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Institutional validation primitives (Lopez de Prado, zero external deps)
+# ---------------------------------------------------------------------------
+
+_EULER_GAMMA = 0.5772156649015329
+
+
+def _norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def _norm_ppf(p: float) -> float:
+    """Inverse standard normal CDF (Acklam rational approximation, ~1e-9 accuracy)."""
+    p = max(1e-12, min(1.0 - 1e-12, float(p)))
+    a = (
+        -3.969683028665376e01, 2.209460984245205e02, -2.759285104469687e02,
+        1.383577518672690e02, -3.066479806614716e01, 2.506628277459239e00,
+    )
+    b = (
+        -5.447609879822406e01, 1.615858368580409e02, -1.556989798598866e02,
+        6.680131188771972e01, -1.328068155288572e01,
+    )
+    c = (
+        -7.784894002430293e-03, -3.223964580411365e-01, -2.400758277161838e00,
+        -2.549732539343734e00, 4.374664141464968e00, 2.938163982698783e00,
+    )
+    d = (
+        7.784695709041462e-03, 3.224671290700398e-01, 2.445134137142996e00,
+        3.754408661907416e00,
+    )
+    p_low = 0.02425
+    p_high = 1.0 - p_low
+    if p < p_low:
+        q = math.sqrt(-2.0 * math.log(p))
+        return (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / (
+            (((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0
+        )
+    if p <= p_high:
+        q = p - 0.5
+        r = q * q
+        return (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q / (
+            ((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0
+        )
+    q = math.sqrt(-2.0 * math.log(1.0 - p))
+    return -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / (
+        (((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0
+    )
+
+
+def deflated_sharpe_ratio(
+    returns: list[float],
+    *,
+    num_trials: int = 1,
+    benchmark_sr: float = 0.0,
+    annualization: float = 252.0,
+    sr_trials_std: float | None = None,
+    min_obs: int = 20,
+) -> dict[str, Any]:
+    """Compute Probabilistic & Deflated Sharpe Ratio (Bailey & Lopez de Prado, 2014).
+
+    Adjusts observed Sharpe for skewness, excess kurtosis, sample length, and
+    multiple-testing selection bias across ``num_trials`` strategy variants.
+    """
+    clean = [float(x) for x in (returns or []) if _finite(x) is not None]
+    n = len(clean)
+    trials = max(1, int(num_trials))
+    ann = max(1.0, float(annualization))
+    if n < max(5, int(min_obs)):
+        return {
+            "status": "INSUFFICIENT_DATA",
+            "n_obs": n,
+            "min_obs": int(min_obs),
+            "num_trials": trials,
+            "dsr": None,
+            "psr": None,
+            "sharpe_annualized": None,
+            "sr_star_annualized": None,
+            "is_significant_95": False,
+        }
+    mu = statistics.mean(clean)
+    sd = statistics.stdev(clean)
+    if sd <= 1e-12:
+        return {
+            "status": "DEGENERATE_ZERO_VOL",
+            "n_obs": n,
+            "min_obs": int(min_obs),
+            "num_trials": trials,
+            "dsr": None,
+            "psr": None,
+            "sharpe_annualized": None,
+            "sr_star_annualized": None,
+            "is_significant_95": False,
+        }
+    sr_per_period = mu / sd
+    sr_ann = sr_per_period * math.sqrt(ann)
+    centered = [(x - mu) / sd for x in clean]
+    skew = sum(z ** 3 for z in centered) / n
+    raw_kurt = sum(z ** 4 for z in centered) / n
+    excess_kurt = raw_kurt - 3.0
+
+    denom_var = 1.0 - skew * sr_per_period + ((raw_kurt - 1.0) / 4.0) * (sr_per_period ** 2)
+    denom = math.sqrt(max(1e-9, denom_var))
+    sqrt_nm1 = math.sqrt(n - 1)
+
+    bench_per_period = float(benchmark_sr) / math.sqrt(ann)
+    psr = _norm_cdf(((sr_per_period - bench_per_period) * sqrt_nm1) / denom)
+
+    if trials > 1:
+        sig_sr = float(sr_trials_std) / math.sqrt(ann) if (sr_trials_std is not None and sr_trials_std > 0) else (1.0 / sqrt_nm1)
+        z1 = _norm_ppf(1.0 - 1.0 / trials)
+        z2 = _norm_ppf(1.0 - 1.0 / (trials * math.e))
+        expected_max_sr = bench_per_period + sig_sr * ((1.0 - _EULER_GAMMA) * z1 + _EULER_GAMMA * z2)
+    else:
+        expected_max_sr = bench_per_period
+
+    dsr = _norm_cdf(((sr_per_period - expected_max_sr) * sqrt_nm1) / denom)
+    return {
+        "status": "OK",
+        "n_obs": n,
+        "min_obs": int(min_obs),
+        "num_trials": trials,
+        "sharpe_per_period": round(sr_per_period, 4),
+        "sharpe_annualized": round(sr_ann, 4),
+        "sr_star_annualized": round(expected_max_sr * math.sqrt(ann), 4),
+        "skew": round(skew, 4),
+        "excess_kurtosis": round(excess_kurt, 4),
+        "psr": round(psr, 4),
+        "dsr": round(dsr, 4),
+        "is_significant_95": bool(dsr >= 0.95),
+    }
+
+
+def purged_embargoed_splits(
+    dates: list[str],
+    *,
+    horizon_days: int = 30,
+    n_splits: int = 5,
+    embargo_pct: float = 0.02,
+) -> list[dict[str, Any]]:
+    """Build chronological purged + embargoed CV splits preventing label overlap leakage.
+
+    Each returned split dict has ``fold``, ``train_indices``, ``test_indices``,
+    ``purged_count``, and ``embargoed_count``.
+    """
+    parsed: list[tuple[int, _date]] = []
+    for idx, raw in enumerate(dates or []):
+        s = _parse_date(raw)
+        if not s:
+            continue
+        try:
+            parsed.append((idx, _date.fromisoformat(s)))
+        except ValueError:
+            continue
+    parsed.sort(key=lambda pair: (pair[1], pair[0]))
+    n = len(parsed)
+    k = max(2, int(n_splits))
+    if n < k:
+        return []
+    horizon = max(0, int(horizon_days))
+    embargo_n = max(0, math.ceil(n * max(0.0, float(embargo_pct))))
+    h_delta = timedelta(days=horizon)
+
+    fold_sizes = [n // k + (1 if i < (n % k) else 0) for i in range(k)]
+    splits: list[dict[str, Any]] = []
+    start = 0
+    for fold_i, f_size in enumerate(fold_sizes):
+        end = start + f_size
+        test_slice = parsed[start:end]
+        test_indices = [p[0] for p in test_slice]
+        test_min_d = test_slice[0][1]
+        test_max_d = test_slice[-1][1]
+        test_window_end = test_max_d + h_delta
+
+        train_indices: list[int] = []
+        purged_count = 0
+        embargoed_count = 0
+        for pos, (orig_idx, d_j) in enumerate(parsed):
+            if start <= pos < end:
+                continue
+            label_end_j = d_j + h_delta
+            if d_j <= test_window_end and label_end_j >= test_min_d:
+                purged_count += 1
+                continue
+            if end <= pos < end + embargo_n:
+                embargoed_count += 1
+                continue
+            train_indices.append(orig_idx)
+        splits.append(
+            {
+                "fold": fold_i,
+                "train_indices": train_indices,
+                "test_indices": test_indices,
+                "purged_count": purged_count,
+                "embargoed_count": embargoed_count,
+                "test_start_date": test_min_d.isoformat(),
+                "test_end_date": test_max_d.isoformat(),
+            }
+        )
+        start = end
+    return splits
+
+
+def _col_sharpe(rows: list[list[float]], col: int) -> float:
+    vals = [r[col] for r in rows]
+    n = len(vals)
+    if n < 2:
+        return vals[0] if vals else 0.0
+    mu = sum(vals) / n
+    var = sum((x - mu) ** 2 for x in vals) / (n - 1)
+    sd = math.sqrt(max(0.0, var))
+    return (mu / sd) if sd > 1e-12 else (mu * 1e6)
+
+
+def probability_of_backtest_overfitting(
+    performance_matrix: list[list[float]],
+    *,
+    n_groups: int = 8,
+) -> dict[str, Any]:
+    """Estimate Probability of Backtest Overfitting via CSCV (Bailey et al., 2017).
+
+    ``performance_matrix`` has shape ``(T periods, N strategies)``. Partitions ``T``
+    into ``S`` even contiguous groups (default 8, capped at 12 for speed) and measures
+    how often the best in-sample strategy ranks below median out-of-sample.
+    """
+    mat = [
+        [float(x) for x in row]
+        for row in (performance_matrix or [])
+        if isinstance(row, (list, tuple)) and row
+    ]
+    if not mat:
+        return {"status": "INSUFFICIENT_DATA", "pbo": None, "n_periods": 0, "n_strategies": 0}
+    n_strat = len(mat[0])
+    if n_strat < 2 or any(len(r) != n_strat for r in mat):
+        return {
+            "status": "INVALID_MATRIX",
+            "pbo": None,
+            "n_periods": len(mat),
+            "n_strategies": n_strat,
+        }
+    if any(_finite(x) is None for r in mat for x in r):
+        return {
+            "status": "INVALID_MATRIX",
+            "pbo": None,
+            "n_periods": len(mat),
+            "n_strategies": n_strat,
+        }
+    s = max(4, min(12, int(n_groups)))
+    if s % 2 == 1:
+        s -= 1
+    if len(mat) < 2 * s:
+        return {
+            "status": "INSUFFICIENT_DATA",
+            "pbo": None,
+            "n_periods": len(mat),
+            "n_strategies": n_strat,
+            "min_periods": 2 * s,
+        }
+    usable = (len(mat) // s) * s
+    trimmed = mat[len(mat) - usable :]
+    block_sz = usable // s
+    blocks = [trimmed[i * block_sz : (i + 1) * block_sz] for i in range(s)]
+
+    all_idx = set(range(s))
+    logits: list[float] = []
+    underperform_count = 0
+    for is_combo in itertools.combinations(range(s), s // 2):
+        oos_combo = sorted(all_idx - set(is_combo))
+        is_rows = [r for g in is_combo for r in blocks[g]]
+        oos_rows = [r for g in oos_combo for r in blocks[g]]
+        is_scores = [_col_sharpe(is_rows, j) for j in range(n_strat)]
+        oos_scores = [_col_sharpe(oos_rows, j) for j in range(n_strat)]
+        best_j = max(range(n_strat), key=lambda j: is_scores[j])
+        target_oos = oos_scores[best_j]
+        less = sum(1 for v in oos_scores if v < target_oos)
+        equal = sum(1 for v in oos_scores if v == target_oos)
+        rank = less + 0.5 * (equal + 1.0)
+        omega = max(1e-6, min(1.0 - 1e-6, rank / (n_strat + 1.0)))
+        lam = math.log(omega / (1.0 - omega))
+        logits.append(lam)
+        if lam <= 0.0:
+            underperform_count += 1
+    n_splits = len(logits)
+    pbo = underperform_count / n_splits if n_splits else 0.0
+    return {
+        "status": "OK",
+        "pbo": round(pbo, 4),
+        "is_overfit_risk": bool(pbo >= 0.5),
+        "logits_median": round(statistics.median(logits), 4) if logits else None,
+        "n_splits": n_splits,
+        "n_groups": s,
+        "n_strategies": n_strat,
+        "n_periods": usable,
     }

@@ -101,16 +101,19 @@ def test_parse_group_insider_rows_14_col_layout():
     rows = [
         ["STOCK", "CLIENT", "CATEGORY", "ACTION", "REPORTED", "QTY", "POST", "TR%", "PX", "VAL", "PERIOD", "REG", "SEC", "MODE"],
         ["Alpha Tech", "Founder LLP", "Promoter", "Acquisition", "28 Dec 2026", "10,000", "55%", "0.2%", "200", "20,000,000", "27 Dec", "Insider", "Equity", "Market Purchase"],
-        ["Beta Corp 52 WEEK LOW", "Exec Trust", "Promoter Group", "Disposal", "27 Dec 2026", "5,000", "40%", "0.1%", "100", "500,000", "26 Dec", "Insider", "Equity", "Market Sale"],
+        ["Beta Corp 52 WEEK LOW", "Exec Trust", "Promoter Group", "Disposal", "27 Dec 2026", "150,000", "40%", "0.1%", "100", "15,000,000", "26 Dec", "Insider", "Equity", "Market Sale"],
+        ["Tiny Noise Ltd", "Promoter X", "Promoter", "Acquisition", "28 Dec 2026", "100", "50%", "0.0%", "100", "100,000", "27 Dec", "Insider", "Equity", "Market Purchase"],
     ]
     out = parse_group_insider_rows(rows)
     assert out["status"] == "ok"
-    assert out["total_rows"] == 2
+    assert out["total_rows"] == 3
+    assert out["immaterial_filtered"] == 1
     assert len(out["promoter_market_buys"]) == 1
     assert out["promoter_market_buys"][0]["stock"] == "Alpha Tech"
     assert out["promoter_market_buys"][0]["value_cr"] == 2.0
     assert len(out["promoter_disposals"]) == 1
     assert out["promoter_disposals"][0]["stock"] == "Beta Corp"
+    assert out["promoter_disposals"][0]["value_cr"] == 1.5
 
 
 def test_parse_equi_sector_breadth_rows():

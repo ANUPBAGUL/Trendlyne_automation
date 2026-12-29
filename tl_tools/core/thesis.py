@@ -297,13 +297,21 @@ def derive_scenario_anchors(
     high_52w: float | None = None,
     low_52w: float | None = None,
     atr_pct: float | None = None,
+    expectations_base: float | None = None,
+    use_consensus_as_base: bool = False,
 ) -> dict[str, Any]:
-    """Derive deterministic bear/base/bull price anchors from verified market fields."""
+    """Derive deterministic bear/base/bull price anchors from verified market fields.
+
+    Mauboussin expectations-first default (use_consensus_as_base=False): sell-side
+    consensus is stored separately as ``consensus_reference`` (the bar to beat for
+    variant perception) instead of blindly anchoring the intrinsic ``base`` case.
+    """
     out: dict[str, Any] = {
         "ltp": None,
         "bear": None,
         "base": None,
         "bull": None,
+        "consensus_reference": None,
         "basis": {},
         "issues": [],
     }
@@ -329,12 +337,18 @@ def derive_scenario_anchors(
             out["basis"]["bear"] = "atr_floor"
 
     cons = _num(consensus)
+    if cons is not None and cons > 0:
+        out["consensus_reference"] = round(cons, 2)
     tgt = _num(target)
+    exp_b = _num(expectations_base)
     base: float | None = None
-    if cons is not None and ltp_f * 1.005 <= cons <= ltp_f * 2.5:
+    if exp_b is not None and ltp_f * 0.5 <= exp_b <= ltp_f * 3.0:
+        base = exp_b
+        out["basis"]["base"] = "expectations_implied"
+    elif use_consensus_as_base and cons is not None and ltp_f * 1.005 <= cons <= ltp_f * 2.5:
         base = cons
         out["basis"]["base"] = "consensus_target"
-    elif tgt is not None and ltp_f * 1.005 <= tgt <= ltp_f * 2.5:
+    elif use_consensus_as_base and tgt is not None and ltp_f * 1.005 <= tgt <= ltp_f * 2.5:
         base = tgt
         out["basis"]["base"] = "observed_target"
     else:

@@ -68,7 +68,7 @@ def _draft() -> dict:
         "variant_perception": "Market underrates durable growth [screener].",
         "scenarios": [
             {"name": "bear", "probability": 25, "target": 90.0, "thesis_trigger": "Invalidation [snapshot]", "evidence_refs": ["snapshot"]},
-            {"name": "base", "probability": 50, "target": 120.0, "thesis_trigger": "Base execution [screener]", "evidence_refs": ["screener"]},
+            {"name": "base", "probability": 50, "target": 106.0, "thesis_trigger": "Base execution [screener]", "evidence_refs": ["screener"]},
             {"name": "bull", "probability": 25, "target": 130.0, "thesis_trigger": "Re-rating potential", "evidence_refs": ["consensus"]},
         ],
         "kpis": [
@@ -115,13 +115,23 @@ def test_schema_validation_and_probability_normalization():
 
 
 def test_anchor_derivation_and_structure_repair():
+    # Mauboussin expectations-first default: consensus is stored as consensus_reference,
+    # NOT blindly treated as intrinsic base value (and bull stays cleanly above base).
     anchors = derive_scenario_anchors(
         ltp=100.0, invalidation=90.0, target=130.0, consensus=120.0, high_52w=125.0, atr_pct=3.0
     )
     assert anchors["issues"] == []
-    assert (anchors["bear"], anchors["base"], anchors["bull"]) == (90.0, 120.0, 130.0)
+    assert anchors["consensus_reference"] == 120.0
     assert anchors["basis"]["bear"] == "invalidation_price"
-    assert anchors["basis"]["base"] == "consensus_target"
+    assert anchors["basis"]["base"] == "atr_default"
+    assert (anchors["bear"], anchors["base"], anchors["bull"]) == (90.0, 106.0, 130.0)
+
+    legacy = derive_scenario_anchors(
+        ltp=100.0, invalidation=90.0, target=130.0, consensus=120.0, high_52w=125.0, atr_pct=3.0,
+        use_consensus_as_base=True,
+    )
+    assert (legacy["bear"], legacy["base"], legacy["bull"]) == (90.0, 120.0, 130.0)
+    assert legacy["basis"]["base"] == "consensus_target"
     bad_ltp = derive_scenario_anchors(ltp=None)
     assert "invalid_ltp" in bad_ltp["issues"]
 
@@ -130,7 +140,7 @@ def test_anchor_derivation_and_structure_repair():
         {"name": "base", "probability": 50, "target": 118.0},
         {"name": "bull", "probability": 25, "target": 95.0},
     ]
-    res = validate_scenario_structure(bad, ltp=100.0, anchors=anchors)
+    res = validate_scenario_structure(bad, ltp=100.0, anchors=legacy)
     assert res["ok"] is True
     assert res["had_issues"] is True
     assert any("bear_above_ltp" in x for x in res["issues"])
@@ -144,7 +154,7 @@ def test_anchor_derivation_and_structure_repair():
         {"name": "base", "probability": 50, "target": 140.0},
         {"name": "bull", "probability": 25, "target": 130.0},
     ]
-    res2 = validate_scenario_structure(outside, ltp=100.0, anchors=anchors)
+    res2 = validate_scenario_structure(outside, ltp=100.0, anchors=legacy)
     assert any("base_outside_bear_bull" in x for x in res2["issues"])
     assert {s["name"]: s for s in res2["scenarios"]}["base"]["target"] == 120.0
 
@@ -153,7 +163,7 @@ def test_anchor_derivation_and_structure_repair():
         {"name": "base", "probability": 50, "target": 120.0},
         {"name": "bull", "probability": 25, "target": 900.0},
     ]
-    res3 = validate_scenario_structure(unsane, ltp=100.0, anchors=anchors)
+    res3 = validate_scenario_structure(unsane, ltp=100.0, anchors=legacy)
     assert any("target_unsane" in x for x in res3["issues"])
     assert {s["name"]: s for s in res3["scenarios"]}["bull"]["target"] == 130.0
 

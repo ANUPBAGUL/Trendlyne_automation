@@ -737,7 +737,7 @@ def _cap_snapshot_dict(snapshot: dict[str, Any], max_chars: int) -> dict[str, An
         return len(json.dumps(snapshot, ensure_ascii=False))
 
     # Priority-tiered compaction: drop generic headlines and duplicate DVM prose first,
-    # keeping technicals (RSI/MACD/52W fall) and structured risk/financial fields intact.
+    # keeping technicals (RSI/MACD/52W fall), top_pdf_excerpt, and structured risk/financial fields intact.
     if _cur_len() > max_chars:
         for field in ("recent_triggers", "dvm_summary", "ownership_summary", "technicals_summary"):
             val = snapshot.get(field)
