@@ -202,9 +202,8 @@ def _post_tax_cagr_pct(
     for idx, p in enumerate(periods):
         to = turnovers[idx] if idx < len(turnovers) else 0.0
         net_f = max(0.01, 1.0 + (float(p["avg_chg_pct"]) / 100.0) - to * rt_cost)
-        if tax_bucket == "STCG":
-            gain = max(0.0, net_f - 1.0)
-            net_f = 1.0 + gain * (1.0 - STCG_TAX_RATE)
+        if tax_bucket == "STCG" and net_f > 1.0:
+            net_f = 1.0 + (net_f - 1.0) * (1.0 - STCG_TAX_RATE)
         factor *= net_f
     if tax_bucket == "LTCG":
         gain = max(0.0, factor - 1.0)

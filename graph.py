@@ -538,9 +538,19 @@ def persist_journal_from_state(
         for e in evals:
             tp = e.get("thesis_payload") if isinstance(e, dict) else None
             if isinstance(tp, dict) and tp:
+                act_u = str(e.get("recommended_action") or e.get("action") or "").strip().upper()
+                if act_u in ("SKIP", "PASS", "NO_ACTION"):
+                    continue
                 tp2 = dict(tp)
                 tp2.setdefault("source_thread", str(thread_id))
                 tp2.setdefault("run_date", str(e.get("run_date") or ""))
+                ver_u = str(
+                    e.get("thesis_verification_status")
+                    or tp2.get("verification_status")
+                    or "FALLBACK"
+                ).strip().upper()
+                if ver_u == "FALLBACK" and not tp2.get("status"):
+                    tp2["status"] = "DRAFT"
                 t_store.create_thesis(tp2, thesis_id=e.get("thesis_id") or tp2.get("thesis_id"))
     except Exception as exc:
         print(f"[thesis] warning: failed to persist theses: {exc}")
@@ -983,6 +993,94 @@ def _is_timeout_exception(exc: BaseException) -> bool:
     return False
 
 
+_TRANSIENT_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+_PERMANENT_HTTP_STATUSES = frozenset({400, 401, 403, 404, 422})
+_TRANSIENT_ERR_NAME_TOKENS = (
+    "ratelimit",
+    "timeout",
+    "connection",
+    "internalserver",
+    "serviceunavailable",
+    "resourceexhausted",
+    "overloaded",
+    "temporarilyunavailable",
+    "toomanyrequests",
+    "deadlineexceeded",
+    "gateway",
+)
+_PERMANENT_ERR_NAME_TOKENS = (
+    "authentication",
+    "permissiondenied",
+    "unauthorized",
+    "forbidden",
+    "badrequest",
+    "invalidargument",
+    "notfound",
+    "validationerror",
+    "invalidapikey",
+)
+_TRANSIENT_STATUS_RE = re.compile(r"\b(?:408|429|500|502|503|504)\b")
+_PERMANENT_STATUS_RE = re.compile(r"\b(?:http\s*|status\s*[:=]?\s*)(?:400|401|403|404|422)\b", re.I)
+_TRANSIENT_MSG_TOKENS = (
+    "rate limit",
+    "rate_limit",
+    "quota exceeded",
+    "too many requests",
+    "resource exhausted",
+    "service unavailable",
+    "bad gateway",
+    "overloaded",
+    "temporarily unavailable",
+    "deadline exceeded",
+    "timed out",
+    "timeout",
+    "connection reset",
+    "connection aborted",
+    "connection refused",
+    "server disconnected",
+    "eof occurred",
+)
+
+
+def _extract_http_status(exc: BaseException) -> int | None:
+    for attr in ("status_code", "code"):
+        raw = getattr(exc, attr, None)
+        if isinstance(raw, bool) or raw is None:
+            continue
+        if isinstance(raw, int):
+            return raw
+        if isinstance(raw, str) and raw.strip().isdigit():
+            return int(raw.strip())
+    return None
+
+
+def _is_transient_llm_error(exc: BaseException) -> bool:
+    """Return True only for retryable transient failures (rate limits, timeouts, 5xx, network)."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        status = _extract_http_status(cur)
+        if status in _PERMANENT_HTTP_STATUSES:
+            return False
+        if status in _TRANSIENT_HTTP_STATUSES:
+            return True
+        name = type(cur).__name__.lower()
+        if any(tok in name for tok in _PERMANENT_ERR_NAME_TOKENS):
+            return False
+        if isinstance(cur, (TimeoutError, ConnectionError)):
+            return True
+        if any(tok in name for tok in _TRANSIENT_ERR_NAME_TOKENS):
+            return True
+        msg = str(cur).lower()
+        if _PERMANENT_STATUS_RE.search(msg):
+            return False
+        if _TRANSIENT_STATUS_RE.search(msg) or any(tok in msg for tok in _TRANSIENT_MSG_TOKENS):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
 def invoke_with_backoff(
     chain,
     messages,
@@ -994,6 +1092,7 @@ def invoke_with_backoff(
 ):
     """Retry transient free-tier rate limits / timeouts with short exponential backoff.
 
+    Permanent errors (auth, bad request, validation, etc.) fail fast without retrying.
     Always records attempt/retry/timeout/latency accounting into `stats_out` (even on failure).
     Token counters are populated only when the provider exposes usage metadata via callbacks.
     """
@@ -1025,7 +1124,7 @@ def invoke_with_backoff(
                 stats["error_types"].append(type(exc).__name__)
                 if _is_timeout_exception(exc):
                     stats["timeouts"] += 1
-                if attempt >= retries_max:
+                if attempt >= retries_max or not _is_transient_llm_error(exc):
                     raise
                 stats["retries"] += 1
                 time.sleep(delay_base * (2 ** attempt))
@@ -1841,7 +1940,7 @@ def format_markdown_report(state: ResearchState, execution_logs: list[str] | Non
             if tp_bits:
                 lines.append("- **Trade Plan**: " + " | ".join(tp_bits))
             pe = item.get("partial_exits") if isinstance(item.get("partial_exits"), dict) else {}
-            if pe.get("tiers"):
+            if pe.get("tiers") and act_u not in ("SKIP", "PASS", "NO_ACTION"):
                 tier_txt = "; ".join(
                     f"{t.get('level')} @ {t.get('price')} (trim {t.get('trim_pct')}%, stop -> {t.get('stop_after')})"
                     for t in pe["tiers"]
@@ -2961,14 +3060,22 @@ def build_graph(
                 )
         else:
             cands = all_pool[:max_snaps]
+        selected_tks = {str(r.get("ticker", "")).strip().upper() for r in cands if str(r.get("ticker", "")).strip()}
+        backup_rows = [
+            row for row in (inv_pool or all_pool)
+            if str(row.get("ticker", "")).strip()
+            and str(row.get("ticker", "")).strip().upper() not in selected_tks
+            and not str(row.get("ticker", "")).strip().isdigit()
+        ][:2]
+        meta_rows = list(cands) + backup_rows
         isin_by_ticker = {
             str(row.get("ticker", "")).strip().upper(): str(row.get("ISIN") or "").strip()
-            for row in cands
+            for row in meta_rows
             if str(row.get("ticker", "")).strip()
         }
         bse_by_ticker = {
             str(row.get("ticker", "")).strip().upper(): str(row.get("BSE Code") or row.get("BSE code") or "").strip()
-            for row in cands
+            for row in meta_rows
             if str(row.get("ticker", "")).strip()
         }
 
@@ -2978,6 +3085,14 @@ def build_graph(
                 str(row.get("stock_name") or row.get("Stock") or "").strip() or None,
             )
             for row in cands
+            if str(row.get("ticker", "")).strip()
+        ]
+        backup_targets = [
+            (
+                str(row.get("ticker", "")).strip().upper(),
+                str(row.get("stock_name") or row.get("Stock") or "").strip() or None,
+            )
+            for row in backup_rows
             if str(row.get("ticker", "")).strip()
         ]
         snapshots: list[dict[str, Any]] = []
@@ -2994,9 +3109,15 @@ def build_graph(
 
         if snapshot_fn is None:
             # Reuse a single CDP tab across all stock snapshots for this pass
+            target_cap = len(targets)
+            queue_targets = list(targets)
+            backfills_used = 0
             try:
                 with tools.open_trendlyne_page() as page:
-                    for ticker, stock_name in targets:
+                    idx = 0
+                    while idx < len(queue_targets) and len(snapshots) < target_cap and pages_used < max_pages:
+                        ticker, stock_name = queue_targets[idx]
+                        idx += 1
                         try:
                             snap = tools._capture_snapshot_on_page(page, ticker, stock_name=stock_name)
                             snapshots.append(snap)
@@ -3007,6 +3128,11 @@ def build_graph(
                         except Exception as exc:
                             gaps.append(f"Snapshot failed for {ticker}: {type(exc).__name__}")
                             logs.append(f"[researcher] Snapshot failed for {ticker}: {type(exc).__name__}: {exc}")
+                            if backfills_used < 2 and backup_targets and pages_used < max_pages:
+                                b_tk, b_name = backup_targets.pop(0)
+                                backfills_used += 1
+                                queue_targets.append((b_tk, b_name))
+                                logs.append(f"[researcher] Backfilling failed snapshot {ticker} -> {b_tk}")
             except tools.AuthRequiredError as exc:
                 logs.append(f"[AUTH_PAUSED] Browser auth error: {exc}")
                 return {"deep_snapshots": snapshots, "auth_paused": True, "execution_logs": logs, "page_loads_used": pages_used}
@@ -3368,6 +3494,7 @@ def build_graph(
         candidates = state.get("filtered_candidates", [])
         snapshots = state.get("deep_snapshots", [])
         logs = list(state.get("execution_logs", []))
+        gaps = list(state.get("data_gaps", []))
         regime = state.get("market_regime") or compute_market_regime(None)
         min_score = int(config.LIMITS["min_conviction_for_action"])
         prior_evals = list(state.get("evaluations", [])) if int(state.get("attempt", 1)) >= 2 else []
@@ -3862,6 +3989,7 @@ def build_graph(
             "executed_sources": sorted(executed_sources),
             "llm_fallback_used": fallback_used,
             "llm_usage": llm_usage,
+            "data_gaps": gaps,
             "execution_logs": logs,
         }
         if merged_sc:

@@ -115,6 +115,15 @@ def compute_scenario_ev(
         issues.append("fewer_than_2_targets")
         base_incomplete["issues"] = list(dict.fromkeys(issues))
         return base_incomplete
+    by_name = {str(s.get("name") or "").strip().lower(): _num(s.get("target")) for s in valid_targets}
+    base_t, bull_t = by_name.get("base"), by_name.get("bull")
+    if (
+        ltp_f is not None
+        and base_t is not None
+        and bull_t is not None
+        and abs(bull_t - base_t) <= max(0.05, ltp_f * 0.005)
+    ):
+        issues.append("degenerate_bull_base_spread")
     if issues:
         base_incomplete["issues"] = list(dict.fromkeys(issues))
         return base_incomplete

@@ -55,6 +55,7 @@ from tl_tools.core.thesis import ThesisStore, ensure_position_fills_schema
 from tl_tools.core.thesis_tracker import compute_position_pnl, evaluate_thesis_state, rules_for
 
 DEFAULT_BENCH_CAP = 40
+logger = logging.getLogger(__name__)
 _COOLDOWN_CALENDAR_DAYS = 7  # ~5 trading days
 _CORP_ACTION_JUMP_PCT = 22.0
 _HYSTERESIS_PCT = 1.5
@@ -1552,6 +1553,7 @@ class BenchTracker:
                 )
                 self._log_event(conn, tk, "USER_SELL", from_state=prev_state, to_state="ARCHIVED", price=px or None, detail=note or f"Marked sold @ {px:.2f}", thesis_id=linked_id, event_date=now_iso)
                 conn.commit()
+            warnings_out: list[str] = []
             if linked_id and thesis_store is not None:
                 try:
                     cur_t = thesis_store.get_thesis(linked_id)
@@ -1560,9 +1562,13 @@ class BenchTracker:
                         with self._connect() as conn:
                             conn.execute("UPDATE tracked_positions SET thesis_status='ARCHIVED' WHERE ticker=?", (tk,))
                             conn.commit()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    warn_msg = f"thesis_archive_failed:{type(exc).__name__}"
+                    warnings_out.append(warn_msg)
+                    logger.warning("Failed to archive thesis %s for %s on sell: %s", linked_id, tk, exc)
             out = {"ticker": tk, "action": "sell", "status": "ok", "thesis_id": linked_id}
+            if warnings_out:
+                out["warnings"] = warnings_out
             if fill_res:
                 out.update({"fill_id": fill_res.get("fill_id"), "qty_remaining": fill_res.get("qty"), "realized_pnl_inr": fill_res.get("realized_pnl_inr")})
             return out
@@ -1586,10 +1592,21 @@ class BenchTracker:
                     raise ValueError("trim_pct must be > 0 and <= 100.")
                 flags_now: list[str] = []
                 for key_f in ("thesis_flags_json", "flags_json"):
+                    raw_flags = rowd.get(key_f)
+                    if not raw_flags:
+                        continue
                     try:
-                        flags_now.extend(json.loads(rowd.get(key_f) or "[]"))
-                    except Exception:
-                        pass
+                        parsed_flags = json.loads(raw_flags)
+                    except (TypeError, ValueError) as exc:
+                        logger.warning("Corrupt %s for %s during trim_pct: %s", key_f, tk, exc)
+                        raise ValueError(
+                            f"Explicit qty required: unable to parse {key_f} for {tk}."
+                        ) from exc
+                    if not isinstance(parsed_flags, list):
+                        raise ValueError(
+                            f"Explicit qty required: {key_f} is not a valid list for {tk}."
+                        )
+                    flags_now.extend(parsed_flags)
                 if "CORP_ACTION_ADJUST_NEEDED" in flags_now:
                     raise ValueError("Explicit qty required while CORP_ACTION_ADJUST_NEEDED is active.")
                 trim_qty = min(cur_qty, round(cur_qty * pct / 100.0, 6))
@@ -1698,15 +1715,21 @@ class BenchTracker:
                 )
                 self._log_event(conn, tk, "USER_ARCHIVE", from_state=prev_state, to_state="ARCHIVED", detail=note or "Archived by user", thesis_id=str((linked or {}).get("thesis_id") or ""), event_date=now_iso)
                 conn.commit()
+            warnings_out: list[str] = []
             if linked and thesis_store is not None and linked.get("status") != "ARCHIVED":
                 try:
                     thesis_store.set_status(linked["thesis_id"], "ARCHIVED", reason_code="bench_archived", reason_detail=note or "archived")
                     with self._connect() as conn:
                         conn.execute("UPDATE tracked_positions SET thesis_status='ARCHIVED' WHERE ticker=?", (tk,))
                         conn.commit()
-                except Exception:
-                    pass
-            return {"ticker": tk, "action": act, "status": "ok"}
+                except Exception as exc:
+                    warn_msg = f"thesis_archive_failed:{type(exc).__name__}"
+                    warnings_out.append(warn_msg)
+                    logger.warning("Failed to archive thesis %s for %s on archive: %s", linked.get("thesis_id"), tk, exc)
+            out = {"ticker": tk, "action": act, "status": "ok"}
+            if warnings_out:
+                out["warnings"] = warnings_out
+            return out
         if act == "reactivate":
             with self._connect() as conn:
                 conn.execute(

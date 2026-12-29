@@ -360,6 +360,8 @@ def derive_scenario_anchors(
     if base <= ltp_f:
         # Base scenario may sit near/below spot on a cautious thesis; keep it inside bounds.
         base = round(ltp_f, 2)
+    if bull <= base:
+        bull_basis = "collapsed_to_base"
     bull = round(max(bull, base + 0.01, ltp_f * 1.01), 2)
     out["bear"] = round(bear, 2)
     out["base"] = round(base, 2)
