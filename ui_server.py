@@ -54,7 +54,7 @@ from tl_tools.approved import nse_announcements, stock_section, upstox_data
 from tl_tools.loader import discover_approved_plugins, load_tool_usage_stats
 from tl_tools.core import portfolio as portfolio_mod
 from tl_tools.core.cache import TTLCache
-from tl_tools.core.db import open_db
+from tl_tools.core.db import open_db, open_db_ro
 from tl_tools.core.journal import ResearchJournal
 from tool_promoter import APPROVED_DIR, STAGING_DIR, list_staged_tools, promote_staged_tool, validate_staged_tool
 
@@ -69,6 +69,7 @@ REVIEWS_JSON_PATH = config.DATA_DIR / "journal_reviews.json"
 
 logger = logging.getLogger(__name__)
 _RUN_LOCK = threading.Lock()
+_THESIS_WRITE_LOCK = threading.Lock()
 _ACTIVE_STREAMS: dict[str, dict[str, Any]] = {}
 _STREAM_RETENTION_SEC = 30 * 60
 
@@ -185,11 +186,23 @@ class AuditRunRequest(BaseModel):
 
 
 class BenchActionRequest(BaseModel):
-    action: Literal["buy", "sell", "archive", "reactivate", "mark_audited", "note"]
+    action: Literal["buy", "sell", "archive", "reactivate", "mark_audited", "note", "trim", "ack", "override", "clear_corp_action"]
     price: float | None = Field(default=None, gt=0, le=1_000_000_000, allow_inf_nan=False)
     entry_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
     horizon: Literal["swing_1w", "positional_1m", "long_term"] | None = None
     note: str = Field(default="", max_length=240)
+    qty: float | None = Field(default=None, gt=0, le=1e12, allow_inf_nan=False)
+    trim_pct: float | None = Field(default=None, gt=0, le=100, allow_inf_nan=False)
+    rule_key: str = Field(default="", max_length=64)
+    detail_key: str = Field(default="", max_length=120)
+    thesis_status: Literal[
+        "DRAFT", "ACTIVE", "ON_TRACK", "WATCH", "TRIM", "EXIT",
+        "THESIS_BROKEN", "TIME_STOP", "ROTATE", "ARCHIVED",
+    ] | None = None
+    track_mode: Literal["real", "paper"] | None = None
+    fees_inr: float | None = Field(default=None, ge=0, le=1e9, allow_inf_nan=False)
+    benchmark_entry_px: float | None = Field(default=None, gt=0, le=1e9, allow_inf_nan=False)
+    dedupe_key: str = Field(default="", max_length=120)
     confirm: bool = False
 
     @field_validator("entry_date")
@@ -207,6 +220,20 @@ class BenchActionRequest(BaseModel):
 class BenchCheckRequest(BaseModel):
     send_telegram: bool = False
     confirm: bool = False
+
+
+class ThesisActionRequest(BaseModel):
+    action: Literal["ack", "override_status", "note", "create_from_eval"]
+    confirm: bool = False
+    note: str = Field(default="", max_length=240)
+    status: Literal[
+        "DRAFT", "ACTIVE", "ON_TRACK", "WATCH", "TRIM", "EXIT",
+        "THESIS_BROKEN", "TIME_STOP", "ROTATE", "ARCHIVED",
+    ] | None = None
+    rule_key: str = Field(default="", max_length=64)
+    detail_key: str = Field(default="", max_length=120)
+    ticker: str | None = Field(default=None, pattern=r"^[A-Za-z0-9._-]{1,24}$")
+    thesis_payload: dict[str, Any] | None = None
 
 
 class SingleResearchRequest(BaseModel):
@@ -1994,13 +2021,467 @@ def api_run_cross_source_audit(req: AuditRunRequest):
 
 
 # ---------------------------------------------------------------------------
+# Thesis Registry / Sell State endpoints (read-only GETs + confirm-gated actions)
+# ---------------------------------------------------------------------------
+
+
+def _journal_has_table(name: str) -> bool:
+    if not JOURNAL_DB.is_file():
+        return False
+    try:
+        with open_db_ro(JOURNAL_DB) as conn:
+            row = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (str(name),)).fetchone()
+            return row is not None
+    except Exception:
+        return False
+
+
+def _theses_position_map() -> dict[str, dict[str, Any]]:
+    if not JOURNAL_DB.is_file() or not _journal_has_table("tracked_positions"):
+        return {}
+    try:
+        with open_db_ro(JOURNAL_DB) as conn:
+            rows = conn.execute("SELECT * FROM tracked_positions ORDER BY ticker ASC").fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            d = dict(r)
+            for src, dst in (("flags_json", "flags"), ("thesis_flags_json", "thesis_flags")):
+                try:
+                    d[dst] = json.loads(d.get(src) or "[]")
+                    if not isinstance(d[dst], list):
+                        d[dst] = []
+                except Exception:
+                    d[dst] = []
+            if not d.get("track_mode"):
+                d["track_mode"] = "paper"
+            tk = str(d.get("ticker") or "").strip().upper()
+            if tk:
+                out[tk] = d
+        return out
+    except Exception as exc:
+        logger.warning("Failed to load bench positions for theses: %s", exc)
+        return {}
+
+
+def _thesis_ev_payload(thesis: dict[str, Any], position: dict[str, Any] | None) -> dict[str, Any]:
+    try:
+        from tl_tools.core.expectancy import build_thesis_ev
+
+        ltp = (position or {}).get("last_ltp")
+        if ltp is None:
+            ltp = thesis.get("entry_ltp")
+        ver = thesis.get("verification") if isinstance(thesis.get("verification"), dict) else {}
+        ev = build_thesis_ev(
+            thesis,
+            ltp=ltp,
+            coverage_pct=ver.get("coverage_pct"),
+            verification_status=thesis.get("verification_status"),
+            calibration_status="PRIOR_ONLY",
+        )
+        ev["ltp_used"] = ltp
+        ev["ltp_source"] = "tracked_position.last_ltp" if (position or {}).get("last_ltp") is not None else "thesis.entry_ltp"
+        return ev
+    except Exception:
+        logger.warning("Thesis EV computation failed for %s", thesis.get("thesis_id"))
+        return {"status": "INCOMPLETE", "issues": ["EV_COMPUTE_ERROR"], "ev_return_pct": None, "ev_excess_pct": None}
+
+
+def _thesis_readonly_suggestions(thesis: dict[str, Any], position: dict[str, Any] | None) -> tuple[list[dict[str, Any]], str]:
+    if not position:
+        return [], "NO_TRACKED_POSITION"
+    try:
+        from tl_tools.core.thesis_tracker import evaluate_thesis_state
+
+        executed: list[str] = []
+        executed_details: list[str] = []
+        try:
+            pos_tid = str(position.get("thesis_id") or thesis.get("thesis_id") or "")
+            with open_db_ro(JOURNAL_DB) as conn:
+                rows = conn.execute(
+                    "SELECT rule_key, detail_key FROM position_events WHERE ticker = ? AND event_type = 'USER_TRIM' AND thesis_id = ?",
+                    (str(thesis.get("ticker") or "").upper(), pos_tid),
+                ).fetchall()
+                executed = sorted({str(r[0]) for r in rows if r[0]})
+                executed_details = sorted({str(r[1]) for r in rows if r[1]})
+        except Exception:
+            executed = []
+            executed_details = []
+        evidence = {
+            "as_of": position.get("last_eod_date") or "",
+            "close": position.get("last_ltp"),
+            "ltp": position.get("last_ltp"),
+            "dma_20": position.get("dma_20"),
+            "dma_50": position.get("dma_50"),
+            "dma_200": position.get("dma_200"),
+            "rsi_14": position.get("rsi_14"),
+            "peak_since_entry": position.get("peak_since_entry"),
+            "return_since_entry_pct": position.get("pnl_pct"),
+            "fundamentals_as_of": position.get("last_fundamental_audit_date") or "",
+            "flow_state": "UNKNOWN",
+            "kpi_observations": [],
+            "rotation_candidates": [],
+            "executed_rule_keys": executed,
+            "executed_detail_keys": executed_details,
+            "corp_action_suspect": "CORP_ACTION_ADJUST_NEEDED" in (position.get("thesis_flags") or []) or str(position.get("data_status") or "").upper() == "CHECK_CORP_ACTION",
+        }
+        pos_eval = dict(position)
+        pos_eval["thesis_status"] = position.get("thesis_status") or thesis.get("status") or ""
+        pos_eval["executed_rule_keys"] = executed
+        pos_eval["executed_detail_keys"] = executed_details
+        res = evaluate_thesis_state(thesis, pos_eval, evidence, [], {}, None)
+        return list(res.get("suggested_actions") or []), "read_only_recompute_stored_eod"
+    except Exception:
+        logger.warning("Thesis read-only suggestion evaluation failed for %s", thesis.get("thesis_id"))
+        return [], "EVAL_ERROR"
+
+
+def _thesis_event_count(ticker: str) -> int:
+    if not JOURNAL_DB.is_file() or not _journal_has_table("events"):
+        return 0
+    try:
+        with open_db_ro(JOURNAL_DB) as conn:
+            row = conn.execute("SELECT COUNT(*) FROM events WHERE UPPER(ticker) = ?", (str(ticker or "").upper(),)).fetchone()
+            return int(row[0] or 0) if row else 0
+    except Exception:
+        return 0
+
+
+def _thesis_position_summary(position: dict[str, Any] | None) -> dict[str, Any]:
+    if not position:
+        return {"tracked": False}
+    return {
+        "tracked": True,
+        "bench_state": position.get("bench_state"),
+        "qty": position.get("qty"),
+        "avg_cost": position.get("avg_cost"),
+        "last_ltp": position.get("last_ltp"),
+        "last_eod_date": position.get("last_eod_date"),
+        "realized_pnl_inr": position.get("realized_pnl_inr"),
+        "unrealized_pnl_inr": position.get("unrealized_pnl_inr"),
+        "pnl_pct": position.get("pnl_pct"),
+        "alpha_since_entry_pct": position.get("alpha_since_entry_pct"),
+        "benchmark_entry_px": position.get("benchmark_entry_px"),
+        "track_mode": position.get("track_mode") or "paper",
+        "thesis_status": position.get("thesis_status") or "",
+        "thesis_status_pending": position.get("thesis_status_pending") or "",
+        "thesis_status_streak": position.get("thesis_status_streak") or 0,
+        "thesis_last_eval_date": position.get("thesis_last_eval_date") or "",
+        "thesis_flags": list(position.get("thesis_flags") or []),
+    }
+
+
+def _thesis_summary(thesis: dict[str, Any], position: dict[str, Any] | None) -> dict[str, Any]:
+    ev = _thesis_ev_payload(thesis, position)
+    suggestions, src = _thesis_readonly_suggestions(thesis, position)
+    catalysts = [c for c in (thesis.get("catalysts") or []) if isinstance(c, dict)]
+    next_cat = next((c for c in catalysts if str(c.get("status") or "PENDING").upper() == "PENDING"), None)
+    return {
+        "thesis_id": thesis.get("thesis_id"),
+        "ticker": thesis.get("ticker"),
+        "stock_name": thesis.get("stock_name", ""),
+        "sector": thesis.get("sector", ""),
+        "horizon": thesis.get("horizon", "long_term"),
+        "lens": thesis.get("lens", ""),
+        "status": thesis.get("status", ""),
+        "version": thesis.get("version", 1),
+        "origin": thesis.get("origin", ""),
+        "verification_status": thesis.get("verification_status", ""),
+        "entry_ltp": thesis.get("entry_ltp"),
+        "updated_at": thesis.get("updated_at", ""),
+        "key_thesis": thesis.get("key_thesis", ""),
+        "variant_perception": thesis.get("variant_perception", ""),
+        "confidence": ev.get("ev_confidence") or "",
+        "ev": ev,
+        "next_catalyst": next_cat,
+        "suggestions": suggestions,
+        "suggestions_source": src,
+        "pending_status": (position or {}).get("thesis_status_pending") or "",
+        "streak": int((position or {}).get("thesis_status_streak") or 0),
+        "flags": list((position or {}).get("thesis_flags") or []),
+        "data_status": (position or {}).get("data_status") or "OK",
+        "position": _thesis_position_summary(position),
+        "events_count": _thesis_event_count(str(thesis.get("ticker") or "")),
+    }
+
+
+@app.get("/api/theses")
+def api_get_theses(
+    status: str = Query(default=""),
+    ticker: str = Query(default=""),
+    limit: int = Query(default=50, ge=1, le=200),
+    include_archived: bool = Query(default=False),
+):
+    from tl_tools.core.thesis import STATUSES as THESIS_STATUSES, ThesisStore
+
+    errors: list[str] = []
+    st_u = str(status or "").strip().upper()
+    if st_u and st_u not in THESIS_STATUSES:
+        raise HTTPException(status_code=400, detail=f"Unknown thesis status: {status}")
+    tk = str(ticker or "").strip().upper()
+    if tk and not re.match(r"^[A-Z0-9._-]{1,24}$", tk):
+        raise HTTPException(status_code=400, detail="Invalid ticker filter.")
+    theses: list[dict[str, Any]] = []
+    if JOURNAL_DB.is_file() and _journal_has_table("theses"):
+        try:
+            store = ThesisStore(JOURNAL_DB, ensure_schema=False)
+            raw = store.list_theses(ticker=tk or None, status=st_u or None, limit=max(limit, 200))
+            if not include_archived and not st_u:
+                raw = [t for t in raw if str(t.get("status") or "").upper() != "ARCHIVED"]
+            raw = raw[:limit]
+            positions = _theses_position_map()
+            for t in raw:
+                theses.append(_thesis_summary(t, positions.get(str(t.get("ticker") or "").upper())))
+        except Exception:
+            logger.warning("Theses store read failed", exc_info=True)
+            errors.append("theses: THESIS_STORE_ERROR")
+    counts_by_status: dict[str, int] = {}
+    for t in theses:
+        s = str(t.get("status") or "")
+        counts_by_status[s] = counts_by_status.get(s, 0) + 1
+    return _safe_json({
+        "theses": theses,
+        "counts": {"by_status": counts_by_status},
+        "filters": {"status": st_u, "ticker": tk, "limit": limit, "include_archived": include_archived},
+        "errors": errors,
+    })
+
+
+@app.get("/api/theses/{thesis_id}")
+def api_get_thesis(thesis_id: str):
+    from tl_tools.core.thesis import ThesisStore
+
+    tid = str(thesis_id or "").strip()
+    errors: list[str] = []
+    if tid and not re.match(r"^[A-Za-z0-9._-]{1,64}$", tid):
+        raise HTTPException(status_code=400, detail="Invalid thesis_id.")
+    if not tid or not JOURNAL_DB.is_file() or not _journal_has_table("theses"):
+        raise HTTPException(status_code=404, detail="Thesis not found.")
+    try:
+        store = ThesisStore(JOURNAL_DB, ensure_schema=False)
+        thesis = store.get_thesis(tid)
+    except Exception:
+        logger.warning("Thesis store read failed for %s", tid, exc_info=True)
+        raise HTTPException(status_code=500, detail="Thesis store error")
+    if thesis is None:
+        raise HTTPException(status_code=404, detail="Thesis not found.")
+    if thesis.get("json_errors"):
+        errors.append(f"corrupt_json_columns={thesis['json_errors']}")
+    positions = _theses_position_map()
+    ticker = str(thesis.get("ticker") or "").upper()
+    position = positions.get(ticker)
+    summary = _thesis_summary(thesis, position)
+    events: list[dict[str, Any]] = []
+    try:
+        from tl_tools.core.events import EventStore
+
+        if _journal_has_table("events"):
+            ev_store = EventStore(JOURNAL_DB, ensure_schema=False)
+            since = str(thesis.get("knowledge_time") or thesis.get("valid_time") or "")[:10] or None
+            events = ev_store.list_events(ticker=ticker, since=since, limit=100)
+    except Exception:
+        logger.warning("Event store read failed for %s", ticker, exc_info=True)
+        errors.append("events: EVENT_STORE_ERROR")
+    try:
+        history = store.list_status_history(tid)
+    except Exception:
+        history = []
+        logger.warning("Thesis status history read failed for %s", tid, exc_info=True)
+        errors.append("status_history: THESIS_STORE_ERROR")
+    return _safe_json({
+        "thesis": {
+            "thesis_id": thesis.get("thesis_id"),
+            "ticker": thesis.get("ticker"),
+            "stock_name": thesis.get("stock_name", ""),
+            "sector": thesis.get("sector", ""),
+            "horizon": thesis.get("horizon", "long_term"),
+            "lens": thesis.get("lens", ""),
+            "status": thesis.get("status", ""),
+            "version": thesis.get("version", 1),
+            "key_thesis": thesis.get("key_thesis", ""),
+            "variant_perception": thesis.get("variant_perception", ""),
+            "verification": thesis.get("verification") or {},
+            "verification_status": thesis.get("verification_status", ""),
+            "created_at": thesis.get("created_at", ""),
+            "updated_at": thesis.get("updated_at", ""),
+            "knowledge_time": thesis.get("knowledge_time", ""),
+            "valid_time": thesis.get("valid_time", ""),
+            "thesis_hash": thesis.get("thesis_hash", ""),
+            "origin": thesis.get("origin", ""),
+            "source_thread": thesis.get("source_thread", ""),
+            "run_date": thesis.get("run_date", ""),
+            "entry_ltp": thesis.get("entry_ltp"),
+        },
+        "scenarios": thesis.get("scenarios") or [],
+        "kpis": thesis.get("kpis") or [],
+        "catalysts": thesis.get("catalysts") or [],
+        "invalidation": thesis.get("invalidation") or [],
+        "exit_rules": thesis.get("exit_rules") or [],
+        "ev": summary["ev"],
+        "events": events,
+        "status_history": history,
+        "position": summary["position"],
+        "suggestions": summary["suggestions"],
+        "suggestions_source": summary["suggestions_source"],
+        "errors": errors,
+    })
+
+
+@app.post("/api/theses/{thesis_id}/action")
+def api_thesis_action(thesis_id: str, req: ThesisActionRequest):
+    from tl_tools.core.thesis import STATUSES as THESIS_STATUSES, ThesisStore
+
+    if not req.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required (confirm=true).")
+    tid = str(thesis_id or "").strip()
+    if tid.lower() not in ("new", "create") and not re.match(r"^[A-Za-z0-9._-]{1,64}$", tid):
+        raise HTTPException(status_code=400, detail="Invalid thesis_id.")
+    if req.action == "create_from_eval":
+        ticker = str(req.ticker or (tid if tid.lower() not in ("new", "create") else "")).strip().upper()
+        if not ticker or not re.match(r"^[A-Z0-9._-]{1,24}$", ticker):
+            raise HTTPException(status_code=400, detail="Valid ticker required for create_from_eval.")
+        if not JOURNAL_DB.is_file():
+            raise HTTPException(status_code=409, detail="No local evidence/evaluation for ticker; thesis not created.")
+        payload = None
+        row = None
+        if isinstance(req.thesis_payload, dict) and req.thesis_payload:
+            raw_payload = dict(req.thesis_payload)
+            try:
+                payload_size = len(json.dumps(raw_payload, ensure_ascii=False, default=str))
+            except Exception:
+                raise HTTPException(status_code=400, detail="Invalid thesis payload.")
+            if payload_size > 16000:
+                raise HTTPException(status_code=400, detail="Thesis payload too large.")
+            p_ticker = str(raw_payload.get("ticker") or "").strip().upper()
+            if p_ticker and p_ticker != ticker:
+                raise HTTPException(status_code=400, detail="Payload ticker mismatch.")
+            raw_payload["ticker"] = ticker
+            for unsafe_key in ("thesis_id", "previous_thesis_id", "superseded_by", "conviction_score", "quant_score", "source_thread", "run_date"):
+                raw_payload.pop(unsafe_key, None)
+            raw_payload["origin"] = "manual_ui"
+            raw_payload["verification_status"] = "UNVERIFIED"
+            raw_payload["verification"] = {}
+            raw_payload["llm_meta"] = {}
+            payload = raw_payload
+        else:
+            try:
+                if _journal_has_table("journal_entries"):
+                    with open_db(JOURNAL_DB) as conn:
+                        row = conn.execute(
+                            "SELECT * FROM journal_entries WHERE UPPER(ticker) = ? ORDER BY id DESC LIMIT 1", (ticker,)
+                        ).fetchone()
+            except Exception:
+                row = None
+            if not row:
+                raise HTTPException(status_code=409, detail="No local evidence/evaluation for ticker; thesis not created.")
+        store = ThesisStore(JOURNAL_DB)
+        existing = store.get_active_thesis(ticker)
+        if existing:
+            return _safe_json({"ok": True, "result": "exists", "thesis_id": existing["thesis_id"], "ticker": ticker, "errors": []})
+        if payload is None:
+            from tl_tools.core.thesis import build_deterministic_thesis
+
+            rowd = dict(row)
+            bundle = {"ticker": ticker, "metrics": rowd, "snapshot": {}}
+            eval_item = {
+                "ticker": ticker,
+                "recommended_action": rowd.get("action"),
+                "one_line_verdict": rowd.get("thesis") or rowd.get("biggest_risk") or f"Local journal thesis for {ticker}.",
+                "conviction_score": rowd.get("conviction_score"),
+                "invalidation_price": rowd.get("invalidation_price"),
+                "target_price": rowd.get("target_price"),
+                "entry_ltp": rowd.get("ltp_at_call"),
+                "ltp_at_call": rowd.get("ltp_at_call"),
+                "ltp": rowd.get("ltp_at_call"),
+                "biggest_risk": rowd.get("biggest_risk") or "",
+                "stock_name": rowd.get("stock_name") or "",
+                "sector": rowd.get("sector") or "",
+                "track": rowd.get("track"),
+            }
+            payload = build_deterministic_thesis(bundle, eval_item)
+        try:
+            with _THESIS_WRITE_LOCK:
+                info = store.create_thesis(payload, reason="create_from_eval")
+        except Exception:
+            logger.warning("create_from_eval validation failed for %s", ticker, exc_info=True)
+            raise HTTPException(status_code=400, detail="Invalid thesis payload.")
+        try:
+            with _THESIS_WRITE_LOCK:
+                bench_tracker.BenchTracker(JOURNAL_DB)
+                with open_db(JOURNAL_DB) as conn:
+                    conn.execute(
+                        "UPDATE tracked_positions SET thesis_id = ?, thesis_status = ? WHERE UPPER(ticker) = ? AND (thesis_id IS NULL OR thesis_id = '')",
+                        (info.get("thesis_id"), info.get("status", "ACTIVE"), ticker),
+                    )
+                    conn.commit()
+        except Exception:
+            logger.warning("Thesis->bench link update failed for %s", ticker, exc_info=True)
+        return _safe_json({
+            "ok": True, "result": info.get("result"), "thesis_id": info.get("thesis_id"),
+            "version": info.get("version"), "status": info.get("status"), "ticker": ticker, "errors": [],
+        })
+    if not JOURNAL_DB.is_file() or not _journal_has_table("theses"):
+        raise HTTPException(status_code=404, detail="Thesis not found.")
+    store = ThesisStore(JOURNAL_DB, ensure_schema=False)
+    thesis = store.get_thesis(tid)
+    if thesis is None:
+        raise HTTPException(status_code=404, detail="Thesis not found.")
+    bt = bench_tracker.BenchTracker(JOURNAL_DB)
+    try:
+        if req.action == "ack":
+            with _THESIS_WRITE_LOCK:
+                res = bt.ack_thesis(tid, note=req.note, rule_key=req.rule_key, detail_key=req.detail_key)
+            res["errors"] = []
+            return _safe_json(res)
+        if req.action == "override_status":
+            if not req.status or req.status not in THESIS_STATUSES or not str(req.note or "").strip():
+                raise HTTPException(status_code=400, detail="status and non-empty note required for override_status.")
+            with _THESIS_WRITE_LOCK:
+                res = bt.override_thesis(tid, req.status, note=req.note)
+            res["ok"] = True
+            res["override_logged"] = True
+            res["to_status"] = res.get("status", req.status)
+            res["errors"] = []
+            return _safe_json(res)
+        if req.action == "note":
+            if not str(req.note or "").strip():
+                raise HTTPException(status_code=400, detail="Non-empty note required.")
+            now_iso = datetime.now().isoformat(timespec="seconds")
+            with _THESIS_WRITE_LOCK:
+                with open_db(JOURNAL_DB) as conn:
+                    cur = conn.execute(
+                        "INSERT INTO position_events (ticker, event_date, event_type, from_state, to_state, price, detail, alert_sent, thesis_id, rule_key, detail_key) VALUES (?, ?, 'THESIS_NOTE', ?, ?, ?, ?, 0, ?, ?, ?)",
+                        (
+                            str(thesis.get("ticker") or "").upper(), now_iso, str(thesis.get("status") or ""),
+                            str(thesis.get("status") or ""), thesis.get("entry_ltp"), str(req.note)[:240],
+                            tid, req.rule_key, req.detail_key,
+                        ),
+                    )
+                    conn.commit()
+                    eid = cur.lastrowid
+            return _safe_json({"ok": True, "action": "note", "thesis_id": tid, "event_id": eid, "errors": []})
+        raise HTTPException(status_code=400, detail="Unsupported thesis action.")
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+# ---------------------------------------------------------------------------
 # Persistent Tracking Bench endpoints (0 LLM tokens, Upstox V3 EOD only)
 # ---------------------------------------------------------------------------
 
 
 @app.get("/api/bench")
 def api_get_bench(state: str = Query(default=""), include_archived: bool = Query(default=False)):
-    bt = bench_tracker.BenchTracker(JOURNAL_DB)
+    if not JOURNAL_DB.is_file() or not _journal_has_table("tracked_positions"):
+        return _safe_json({
+            "positions": [], "counts": {}, "thesis_counts": {}, "total_active": 0,
+            "cap": bench_tracker.DEFAULT_BENCH_CAP, "issue_count": 0,
+            "custom_triggers_fired": 0, "last_check_at": "", "errors": [],
+        })
+    bt = bench_tracker.BenchTracker(JOURNAL_DB, ensure_schema=False)
     all_active = bt.list_positions(include_archived=False)
     counts: dict[str, int] = {}
     issue_count = 0
@@ -2018,6 +2499,8 @@ def api_get_bench(state: str = Query(default=""), include_archived: bool = Query
         if u > last_check_at:
             last_check_at = u
     rows = bt.list_positions(state=state or None, include_archived=include_archived)
+    errors: list[str] = []
+    thesis_counts: dict[str, int] = {}
     for r in rows:
         if not str(r.get("data_status") or "").strip():
             r["data_status"] = "UNKNOWN"
@@ -2027,15 +2510,21 @@ def api_get_bench(state: str = Query(default=""), include_archived: bool = Query
                 r["trigger_rule"] = json.loads(raw_tr)
             except Exception:
                 r["trigger_rule"] = None
+                errors.append(f"{r.get('ticker', '?')}: corrupt trigger_rule_json")
+        th_st = str(r.get("thesis_status") or "").strip().upper()
+        if th_st:
+            thesis_counts[th_st] = thesis_counts.get(th_st, 0) + 1
     return _safe_json(
         {
             "positions": rows,
             "counts": counts,
+            "thesis_counts": thesis_counts,
             "total_active": len(all_active),
             "cap": bench_tracker.DEFAULT_BENCH_CAP,
             "issue_count": issue_count,
             "custom_triggers_fired": custom_fired_count,
             "last_check_at": last_check_at,
+            "errors": errors,
         }
     )
 
@@ -2060,7 +2549,10 @@ def api_bench_check(req: BenchCheckRequest):
 
 @app.get("/api/bench/{ticker}/events")
 def api_bench_events(ticker: str):
-    bt = bench_tracker.BenchTracker(JOURNAL_DB)
+    if not JOURNAL_DB.is_file() or not _journal_has_table("position_events"):
+        sym = re.sub(r"[^A-Z0-9._-]+", "", ticker.strip().upper())
+        return _safe_json({"ticker": sym, "events": []})
+    bt = bench_tracker.BenchTracker(JOURNAL_DB, ensure_schema=False)
     sym = re.sub(r"[^A-Z0-9._-]+", "", ticker.strip().upper())
     return _safe_json({"ticker": sym, "events": bt.get_events(sym)})
 
@@ -2072,14 +2564,24 @@ def api_bench_action(ticker: str, req: BenchActionRequest):
     bt = bench_tracker.BenchTracker(JOURNAL_DB)
     sym = re.sub(r"[^A-Z0-9._-]+", "", ticker.strip().upper())
     try:
-        res = bt.apply_user_action(
-            sym,
-            req.action,
-            price=req.price,
-            entry_date=req.entry_date,
-            horizon=req.horizon,
-            note=req.note,
-        )
+        with _THESIS_WRITE_LOCK:
+            res = bt.apply_user_action(
+                sym,
+                req.action,
+                price=req.price,
+                entry_date=req.entry_date,
+                horizon=req.horizon,
+                note=req.note,
+                qty=req.qty,
+                trim_pct=req.trim_pct,
+                rule_key=req.rule_key,
+                detail_key=req.detail_key,
+                thesis_status=req.thesis_status,
+                track_mode=req.track_mode,
+                fees_inr=req.fees_inr,
+                benchmark_entry_px=req.benchmark_entry_px,
+                dedupe_key=req.dedupe_key,
+            )
         return _safe_json(res)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))

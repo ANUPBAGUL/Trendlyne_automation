@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import config
-from tl_tools.core.db import open_db
+from tl_tools.core.db import open_db, open_db_ro
 
 DEFAULT_EVENTS_DB = config.DATA_DIR / "journal.db"
 
@@ -513,13 +513,18 @@ def events_from_bundle(bundle: dict[str, Any], ticker: str, stock_name: str = ""
 class EventStore:
     """SQLite event store in data/journal.db."""
 
-    def __init__(self, db_path: Path | str | None = None) -> None:
+    def __init__(self, db_path: Path | str | None = None, *, ensure_schema: bool = True) -> None:
         self.db_path = Path(db_path) if db_path is not None else DEFAULT_EVENTS_DB
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._ensure_schema()
+        self.ensure_schema = bool(ensure_schema)
+        if self.ensure_schema:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._ensure_schema()
 
     def _connect(self):
         return open_db(self.db_path)
+
+    def _connect_ro(self):
+        return open_db_ro(self.db_path)
 
     def _ensure_schema(self) -> None:
         with self._connect() as conn:
@@ -697,7 +702,7 @@ class EventStore:
             sql += " AND verified = 1"
         sql += " ORDER BY event_date DESC, materiality_score DESC, event_id ASC LIMIT ?"
         params.append(int(limit))
-        with self._connect() as conn:
+        with self._connect_ro() as conn:
             rows = conn.execute(sql, params).fetchall()
         return [self._row(r) for r in rows]
 
@@ -715,7 +720,7 @@ class EventStore:
 
     def get_counts(self) -> dict[str, Any]:
         try:
-            with self._connect() as conn:
+            with self._connect_ro() as conn:
                 total = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
                 verified = conn.execute("SELECT COUNT(*) FROM events WHERE verified=1").fetchone()[0]
                 tickers = conn.execute("SELECT COUNT(DISTINCT ticker) FROM events").fetchone()[0]

@@ -28,6 +28,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import math
@@ -41,10 +42,17 @@ from typing import Any, Callable
 import config
 import tools
 from tl_tools.approved import external_sentiment, upstox_data
+from tl_tools.core import costs, flows
 from tl_tools.core.cache import TTLCache
-from tl_tools.core.db import open_db
+from tl_tools.core.corp_actions import parse_action_subject
+from tl_tools.core.db import open_db, open_db_ro
 from tl_tools.core.journal import DEFAULT_JOURNAL_DB
+from tl_tools.core.pit import open_pit_store_if_exists
 from tl_tools.core.rules import is_cyclical_company
+from tl_tools.core.scoring import compute_partial_exit_plan
+from tl_tools.core.thesis import STATUSES as THESIS_STATUSES
+from tl_tools.core.thesis import ThesisStore, ensure_position_fills_schema
+from tl_tools.core.thesis_tracker import compute_position_pnl, evaluate_thesis_state, rules_for
 
 DEFAULT_BENCH_CAP = 40
 _COOLDOWN_CALENDAR_DAYS = 7  # ~5 trading days
@@ -443,6 +451,7 @@ def evaluate_position_state(
             "data_status": "CHECK_CORP_ACTION",
             "last_eod_date": last_eod_date,
             "last_ltp": ltp,
+            "dma_20": dma20,
             "dma_50": dma50,
             "dma_200": dma200,
             "rsi_14": rsi,
@@ -579,6 +588,7 @@ def evaluate_position_state(
         "data_status": "PARTIAL_INTRADAY" if dropped_partial else "OK",
         "last_eod_date": last_eod_date,
         "last_ltp": ltp,
+        "dma_20": dma20,
         "dma_50": dma50,
         "dma_200": dma200,
         "rsi_14": rsi,
@@ -594,13 +604,18 @@ def evaluate_position_state(
 class BenchTracker:
     """SQLite-backed Persistent Stock Lifecycle Tracker sharing data/journal.db."""
 
-    def __init__(self, db_path: Path | str | None = None) -> None:
+    def __init__(self, db_path: Path | str | None = None, *, ensure_schema: bool = True) -> None:
         self.db_path = Path(db_path) if db_path is not None else DEFAULT_JOURNAL_DB
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._ensure_schema()
+        self.ensure_schema = bool(ensure_schema)
+        if self.ensure_schema:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._ensure_schema()
 
     def _connect(self):
         return open_db(self.db_path, timeout=15.0)
+
+    def _connect_ro(self):
+        return open_db_ro(self.db_path, timeout=15.0)
 
     def _ensure_schema(self) -> None:
         with self._connect() as conn:
@@ -644,8 +659,26 @@ class BenchTracker:
                 """
             )
             cols = {r[1] for r in conn.execute("PRAGMA table_info(tracked_positions)").fetchall()}
-            if "trigger_rule_json" not in cols:
-                conn.execute("ALTER TABLE tracked_positions ADD COLUMN trigger_rule_json TEXT DEFAULT ''")
+            extra_cols = {
+                "trigger_rule_json": "TEXT DEFAULT ''",
+                "thesis_id": "TEXT DEFAULT ''",
+                "thesis_status": "TEXT DEFAULT ''",
+                "thesis_status_pending": "TEXT DEFAULT ''",
+                "thesis_status_streak": "INTEGER DEFAULT 0",
+                "thesis_last_eval_date": "TEXT DEFAULT ''",
+                "thesis_flags_json": "TEXT DEFAULT '[]'",
+                "qty": "REAL",
+                "avg_cost": "REAL",
+                "realized_pnl_inr": "REAL DEFAULT 0.0",
+                "unrealized_pnl_inr": "REAL",
+                "pnl_pct": "REAL",
+                "alpha_since_entry_pct": "REAL",
+                "benchmark_entry_px": "REAL",
+                "track_mode": "TEXT DEFAULT 'paper'",
+            }
+            for col_name, col_def in extra_cols.items():
+                if col_name not in cols:
+                    conn.execute(f"ALTER TABLE tracked_positions ADD COLUMN {col_name} {col_def}")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS position_events (
@@ -661,7 +694,20 @@ class BenchTracker:
                 )
                 """
             )
+            ev_cols = {r[1] for r in conn.execute("PRAGMA table_info(position_events)").fetchall()}
+            for col_name, col_def in {
+                "thesis_id": "TEXT DEFAULT ''",
+                "rule_key": "TEXT DEFAULT ''",
+                "detail_key": "TEXT DEFAULT ''",
+            }.items():
+                if col_name not in ev_cols:
+                    conn.execute(f"ALTER TABLE position_events ADD COLUMN {col_name} {col_def}")
+            ensure_position_fills_schema(conn)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_pos_events_ticker ON position_events(ticker)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_tracked_positions_thesis ON tracked_positions(thesis_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_tracked_positions_thesis_status ON tracked_positions(thesis_status)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_pos_events_thesis ON position_events(thesis_id, event_date)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_pos_events_rule ON position_events(ticker, thesis_id, rule_key, detail_key, event_date)")
             conn.commit()
 
     def _log_event(
@@ -675,13 +721,24 @@ class BenchTracker:
         price: float | None = None,
         detail: str = "",
         alert_sent: bool = False,
+        thesis_id: str = "",
+        rule_key: str = "",
+        detail_key: str = "",
+        event_date: str | None = None,
     ) -> None:
         conn.execute(
             """
-            INSERT INTO position_events (ticker, event_date, event_type, from_state, to_state, price, detail, alert_sent)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO position_events (
+                ticker, event_date, event_type, from_state, to_state, price, detail, alert_sent,
+                thesis_id, rule_key, detail_key
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (ticker, datetime.now().isoformat(timespec="seconds"), event_type, from_state, to_state, price, detail, 1 if alert_sent else 0),
+            (
+                ticker,
+                event_date or datetime.now().isoformat(timespec="seconds"),
+                event_type, from_state, to_state, price, detail, 1 if alert_sent else 0,
+                str(thesis_id or ""), str(rule_key or ""), str(detail_key or ""),
+            ),
         )
 
     def sync_from_journal(self, *, cap: int = DEFAULT_BENCH_CAP) -> dict[str, Any]:
@@ -835,7 +892,7 @@ class BenchTracker:
         return {"updated": updated, "by_kind": by_kind}
 
     def list_positions(self, *, state: str | None = None, include_archived: bool = False) -> list[dict[str, Any]]:
-        with self._connect() as conn:
+        with self._connect_ro() as conn:
             if state and state.upper() in _BENCH_STATES:
                 rows = conn.execute(
                     "SELECT * FROM tracked_positions WHERE bench_state = ? ORDER BY updated_at DESC, ticker ASC",
@@ -856,6 +913,12 @@ class BenchTracker:
                 d["flags"] = json.loads(d.get("flags_json") or "[]")
             except Exception:
                 d["flags"] = []
+            try:
+                d["thesis_flags"] = json.loads(d.get("thesis_flags_json") or "[]")
+            except Exception:
+                d["thesis_flags"] = []
+            if not d.get("track_mode"):
+                d["track_mode"] = "paper"
             # Compute return since agent call & user entry
             ltp = d.get("last_ltp")
             fc = d.get("first_called_price")
@@ -866,12 +929,417 @@ class BenchTracker:
         return out
 
     def get_events(self, ticker: str, limit: int = 25) -> list[dict[str, Any]]:
-        with self._connect() as conn:
+        with self._connect_ro() as conn:
             rows = conn.execute(
                 "SELECT * FROM position_events WHERE ticker = ? ORDER BY id DESC LIMIT ?",
                 (ticker.strip().upper(), limit),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def _resolve_thesis(self, ticker: str, thesis_id: str = "") -> dict[str, Any] | None:
+        try:
+            store = ThesisStore(self.db_path)
+        except Exception:
+            return None
+        if thesis_id:
+            got = store.get_thesis(thesis_id)
+            if got:
+                return got
+        return store.get_active_thesis(ticker)
+
+    def _post_fill_pnl(
+        self,
+        ticker: str,
+        *,
+        ltp: float | None = None,
+        benchmark_ltp: float | None = None,
+        benchmark_entry_px: float | None = None,
+    ) -> dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM tracked_positions WHERE ticker = ?", (ticker,)).fetchone()
+        if not row:
+            return {}
+        d = dict(row)
+        if benchmark_entry_px is not None and d.get("benchmark_entry_px") is None:
+            d["benchmark_entry_px"] = benchmark_entry_px
+        return compute_position_pnl(d, ltp=ltp, benchmark_ltp=benchmark_ltp)
+
+    def record_fill(
+        self,
+        ticker: str,
+        side: str,
+        qty: float,
+        price: float,
+        *,
+        trade_date: str | None = None,
+        thesis_id: str = "",
+        book: str = "paper",
+        note: str = "",
+        exchange: str = "NSE",
+        fees_inr: float | None = None,
+        dedupe_key: str = "",
+        benchmark_entry_px: float | None = None,
+        benchmark_ltp: float | None = None,
+        ltp: float | None = None,
+    ) -> dict[str, Any]:
+        """Idempotent fill ledger update (weighted avg cost, fees via costs.py, realized P&L)."""
+        tk = str(ticker or "").strip().upper()
+        side_u = str(side or "").strip().upper()
+        if not tk:
+            raise ValueError("ticker required")
+        if side_u not in ("BUY", "SELL"):
+            raise ValueError("side must be BUY or SELL")
+        q = _safe_float(qty)
+        px = _safe_float(price)
+        if q is None or q <= 0:
+            raise ValueError("qty must be a finite number > 0")
+        if px is None or px <= 0:
+            raise ValueError("price must be a finite number > 0")
+        td = str(trade_date or date.today().isoformat())[:10]
+        try:
+            tdate = date.fromisoformat(td)
+        except ValueError as exc:
+            raise ValueError("trade_date must be YYYY-MM-DD") from exc
+        if tdate > date.today() + timedelta(days=1):
+            raise ValueError("trade_date cannot be in the future")
+        book_v = str(book or "paper").strip().lower()
+        if book_v not in ("paper", "real"):
+            book_v = "paper"
+        exch = "BSE" if str(exchange or "NSE").upper() == "BSE" else "NSE"
+        if fees_inr is not None:
+            fee = _safe_float(fees_inr)
+            if fee is None or fee < 0:
+                raise ValueError("fees_inr must be finite and >= 0")
+        else:
+            try:
+                fee = float(costs.compute_leg_charges(q * px, side=side_u, exchange=exch)["total"])
+            except Exception as exc:
+                raise ValueError(f"Fee calculation failed: {exc}") from exc
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        dedupe_hash = hashlib.sha256(
+            f"{tk}|{thesis_id}|{book_v}|{side_u}|{q:.6f}|{px:.4f}|{td}|{dedupe_key or note}".encode("utf-8")
+        ).hexdigest()[:32]
+        fill_id = f"FILL-{dedupe_hash[:16].upper()}"
+        with self._connect() as conn:
+            ensure_position_fills_schema(conn)
+            conn.commit()
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute("SELECT * FROM position_fills WHERE dedupe_hash = ?", (dedupe_hash,)).fetchone()
+            row = conn.execute("SELECT * FROM tracked_positions WHERE ticker = ?", (tk,)).fetchone()
+            if existing:
+                fill = dict(existing)
+                pos = dict(row) if row else {}
+                return {
+                    "created": False,
+                    "fill_id": fill["fill_id"],
+                    "fill": fill,
+                    "qty": pos.get("qty"),
+                    "avg_cost": pos.get("avg_cost"),
+                    "realized_pnl_inr": pos.get("realized_pnl_inr"),
+                    "unrealized_pnl_inr": pos.get("unrealized_pnl_inr"),
+                    "pnl_pct": pos.get("pnl_pct"),
+                    "alpha_since_entry_pct": pos.get("alpha_since_entry_pct"),
+                    "dedupe_hash": dedupe_hash,
+                    "errors": [],
+                }
+            if not row:
+                if side_u == "SELL":
+                    raise KeyError(f"Ticker not in Tracking Bench: {tk}")
+                conn.execute(
+                    """
+                    INSERT INTO tracked_positions (
+                        ticker, stock_name, bench_state, horizon, track_mode,
+                        user_entry_date, user_entry_price, peak_since_entry, updated_at
+                    ) VALUES (?, ?, 'HOLDING', 'long_term', ?, ?, ?, ?, ?)
+                    """,
+                    (tk, tk, book_v, td, px, px, now_iso),
+                )
+                row = conn.execute("SELECT * FROM tracked_positions WHERE ticker = ?", (tk,)).fetchone()
+            rowd = dict(row)
+            cur_qty = _safe_float(rowd.get("qty")) or 0.0
+            cur_avg = _safe_float(rowd.get("avg_cost"))
+            realized = _safe_float(rowd.get("realized_pnl_inr")) or 0.0
+            if side_u == "BUY":
+                new_qty = cur_qty + q
+                if cur_avg is not None and cur_qty > 0:
+                    new_avg = (cur_avg * cur_qty + px * q + fee) / new_qty
+                else:
+                    new_avg = (px * q + fee) / q
+                new_realized = realized
+            else:
+                if cur_qty <= 0 or cur_avg is None:
+                    raise ValueError("Cannot sell without tracked quantity and avg_cost.")
+                if q > cur_qty + 1e-9:
+                    raise ValueError("Sell qty exceeds tracked quantity.")
+                new_qty = cur_qty - q
+                if new_qty < 1e-9:
+                    new_qty = 0.0
+                new_avg = cur_avg if new_qty > 0 else None
+                new_realized = realized + (q * (px - cur_avg) - fee)
+            fill_row = {
+                "fill_id": fill_id,
+                "ticker": tk,
+                "thesis_id": str(thesis_id or rowd.get("thesis_id") or ""),
+                "book": book_v,
+                "side": side_u,
+                "qty": round(q, 6),
+                "price": round(px, 4),
+                "fees_inr": round(fee, 4),
+                "trade_date": td,
+                "note": str(note or "")[:240],
+                "dedupe_hash": dedupe_hash,
+                "created_at": now_iso,
+            }
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO position_fills (
+                        fill_id, ticker, thesis_id, book, side, qty, price, fees_inr,
+                        trade_date, note, dedupe_hash, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        fill_row["fill_id"], fill_row["ticker"], fill_row["thesis_id"], fill_row["book"],
+                        fill_row["side"], fill_row["qty"], fill_row["price"], fill_row["fees_inr"],
+                        fill_row["trade_date"], fill_row["note"], fill_row["dedupe_hash"], fill_row["created_at"],
+                    ),
+                )
+            except sqlite3.IntegrityError:
+                existing2 = conn.execute("SELECT * FROM position_fills WHERE dedupe_hash = ?", (dedupe_hash,)).fetchone()
+                if existing2:
+                    conn.rollback()
+                    fill = dict(existing2)
+                    pos = dict(row) if row else {}
+                    return {
+                        "created": False, "fill_id": fill["fill_id"], "fill": fill,
+                        "qty": pos.get("qty"), "avg_cost": pos.get("avg_cost"),
+                        "realized_pnl_inr": pos.get("realized_pnl_inr"),
+                        "unrealized_pnl_inr": pos.get("unrealized_pnl_inr"),
+                        "pnl_pct": pos.get("pnl_pct"),
+                        "alpha_since_entry_pct": pos.get("alpha_since_entry_pct"),
+                        "dedupe_hash": dedupe_hash, "errors": [],
+                    }
+                raise
+            bench_entry = rowd.get("benchmark_entry_px") if rowd.get("benchmark_entry_px") is not None else benchmark_entry_px
+            new_pos = {
+                **rowd,
+                "qty": new_qty,
+                "avg_cost": new_avg,
+                "realized_pnl_inr": new_realized,
+                "benchmark_entry_px": bench_entry,
+            }
+            effective_ltp = ltp if ltp is not None else (_safe_float(rowd.get("last_ltp")) or px)
+            pnl = compute_position_pnl(
+                new_pos,
+                ltp=effective_ltp,
+                benchmark_ltp=benchmark_ltp,
+            )
+            alpha_out = pnl.get("alpha_since_entry_pct")
+            if alpha_out is None and benchmark_ltp is None:
+                alpha_out = rowd.get("alpha_since_entry_pct")
+            pnl["alpha_since_entry_pct"] = alpha_out
+            conn.execute(
+                """
+                UPDATE tracked_positions
+                SET qty = ?, avg_cost = ?, realized_pnl_inr = ?, unrealized_pnl_inr = ?, pnl_pct = ?,
+                    alpha_since_entry_pct = ?, benchmark_entry_px = ?,
+                    track_mode = CASE WHEN (track_mode IS NULL OR track_mode = '') THEN ? ELSE track_mode END,
+                    user_entry_date = CASE WHEN (user_entry_date IS NULL OR user_entry_date = '') THEN ? ELSE user_entry_date END,
+                    user_entry_price = COALESCE(user_entry_price, ?),
+                    peak_since_entry = COALESCE(peak_since_entry, ?),
+                    thesis_id = CASE WHEN (thesis_id IS NULL OR thesis_id = '') AND ? != '' THEN ? ELSE thesis_id END,
+                    updated_at = ?
+                WHERE ticker = ?
+                """,
+                (
+                    round(new_qty, 6),
+                    round(new_avg, 6) if new_avg is not None else None,
+                    round(new_realized, 4),
+                    pnl.get("unrealized_pnl_inr"),
+                    pnl.get("pnl_pct"),
+                    alpha_out,
+                    bench_entry,
+                    book_v,
+                    td,
+                    px,
+                    px,
+                    str(thesis_id or ""),
+                    str(thesis_id or ""),
+                    now_iso,
+                    tk,
+                ),
+            )
+            conn.commit()
+        return {
+            "created": True,
+            "fill_id": fill_id,
+            "fill": fill_row,
+            "qty": round(new_qty, 6),
+            "avg_cost": round(new_avg, 6) if new_avg is not None else None,
+            "realized_pnl_inr": round(new_realized, 4),
+            "unrealized_pnl_inr": pnl.get("unrealized_pnl_inr"),
+            "pnl_pct": pnl.get("pnl_pct"),
+            "alpha_since_entry_pct": pnl.get("alpha_since_entry_pct"),
+            "dedupe_hash": dedupe_hash,
+            "errors": [],
+        }
+
+    def ensure_entry_exit_rules(self, ticker: str, *, thesis_id: str = "", price: float | None = None) -> dict[str, Any]:
+        """Create missing precommitted hard stop + TP rules on first entry; never overwrite existing."""
+        tk = str(ticker or "").strip().upper()
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM tracked_positions WHERE ticker = ?", (tk,)).fetchone()
+        if not row:
+            raise KeyError(f"Ticker not in Tracking Bench: {tk}")
+        rowd = dict(row)
+        try:
+            tstore = ThesisStore(self.db_path)
+        except Exception:
+            return {"changed": False, "reason": "thesis_store_unavailable", "added": []}
+        thesis = tstore.get_thesis(thesis_id) if thesis_id else None
+        if thesis is None and rowd.get("thesis_id"):
+            thesis = tstore.get_thesis(rowd["thesis_id"])
+        if thesis is None:
+            thesis = tstore.get_active_thesis(tk)
+        if not thesis:
+            return {"changed": False, "reason": "no_thesis", "added": []}
+        entry = _safe_float(price) or _safe_float(rowd.get("avg_cost")) or _safe_float(rowd.get("user_entry_price")) or _safe_float(thesis.get("entry_ltp"))
+        if entry is None or entry <= 0:
+            return {"changed": False, "reason": "no_entry_price", "added": [], "thesis_id": thesis["thesis_id"]}
+        rules = [dict(r) for r in (thesis.get("exit_rules") or []) if isinstance(r, dict)]
+        existing_keys = {str(r.get("rule_key") or "").lower() for r in rules}
+        added: list[str] = []
+        stop_level: float | None = None
+        for r in rules:
+            if str(r.get("kind") or "").lower() == "price_below":
+                lvl = _safe_float(r.get("level"))
+                if lvl is not None and 0 < lvl < entry:
+                    stop_level = max(stop_level or 0.0, lvl)
+        if stop_level is None:
+            inv_levels: list[float] = []
+            for iv in thesis.get("invalidation") or []:
+                if (
+                    isinstance(iv, dict)
+                    and str(iv.get("kind") or "").lower() == "price_below"
+                    and str(iv.get("severity") or "HARD").upper() == "HARD"
+                ):
+                    lvl = _safe_float(iv.get("level"))
+                    if lvl is not None and 0 < lvl < entry:
+                        inv_levels.append(lvl)
+            if inv_levels:
+                stop_level = max(inv_levels)
+            else:
+                rr = rules_for(str(thesis.get("horizon") or rowd.get("horizon") or "long_term"), bool(rowd.get("is_cyclical")))
+                stop_level = round(entry * (1.0 - float(rr.get("stop_pct", 18.0)) / 100.0), 2)
+            rules.append({
+                "rule_key": "hard_stop", "kind": "price_below", "level": round(stop_level, 2),
+                "tranche_pct": 100.0, "note": "Entry hard stop (deterministic)",
+            })
+            existing_keys.add("hard_stop")
+            added.append("hard_stop")
+        target: float | None = None
+        for sc in thesis.get("scenarios") or []:
+            if not isinstance(sc, dict):
+                continue
+            nm = str(sc.get("name") or "").lower()
+            tgt = _safe_float(sc.get("target"))
+            if nm == "base" and tgt is not None and tgt > entry:
+                target = tgt
+                break
+            if nm == "bull" and tgt is not None and tgt > entry and target is None:
+                target = tgt
+        if target is None:
+            target = round(entry * 1.15, 2)
+        if stop_level is not None and stop_level < entry:
+            plan = compute_partial_exit_plan(entry, stop_level, target)
+            for tier in plan.get("tiers") or []:
+                lvl = _safe_float(tier.get("price"))
+                nm = str(tier.get("level") or "TP").strip().lower()
+                key = f"plan_{nm}"
+                if lvl is not None and key not in existing_keys:
+                    rules.append({
+                        "rule_key": key, "kind": "take_profit", "level": round(lvl, 2),
+                        "tranche_pct": float(tier.get("trim_pct") or 33.33),
+                        "note": f"Precommitted {nm.upper()} from entry partial-exit plan",
+                    })
+                    existing_keys.add(key)
+                    added.append(key)
+        changed = bool(added)
+        new_version = None
+        if changed:
+            upd = tstore.update_thesis(thesis["thesis_id"], {"exit_rules": rules}, reason="entry_stop_rules")
+            new_version = upd.get("version")
+            thesis = tstore.get_thesis(thesis["thesis_id"]) or thesis
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE tracked_positions
+                SET thesis_id = CASE WHEN (thesis_id IS NULL OR thesis_id = '') THEN ? ELSE thesis_id END,
+                    thesis_status = CASE WHEN (thesis_status IS NULL OR thesis_status = '') THEN ? ELSE thesis_status END,
+                    updated_at = ?
+                WHERE ticker = ?
+                """,
+                (thesis["thesis_id"], str(thesis.get("status") or "ACTIVE"), datetime.now().isoformat(timespec="seconds"), tk),
+            )
+            conn.commit()
+        return {
+            "changed": changed, "added": added, "thesis_id": thesis["thesis_id"],
+            "version": new_version or thesis.get("version"), "rules": rules,
+        }
+
+    def ack_thesis(self, ticker_or_thesis_id: str, *, note: str = "", rule_key: str = "", detail_key: str = "") -> dict[str, Any]:
+        key = str(ticker_or_thesis_id or "").strip()
+        store = ThesisStore(self.db_path)
+        cur = store.get_thesis(key) if key.upper().startswith("TH-") else store.get_active_thesis(key)
+        if cur is None and not key.upper().startswith("TH-"):
+            cur = store.get_thesis(key)
+        if cur is None:
+            raise ValueError(f"No thesis found to acknowledge: {key}")
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        with self._connect() as conn:
+            self._log_event(
+                conn, str(cur.get("ticker") or "").upper(), "THESIS_ACK",
+                from_state=str(cur.get("status") or ""), to_state=str(cur.get("status") or ""),
+                price=_safe_float(cur.get("entry_ltp")), detail=note or "Thesis acknowledged",
+                thesis_id=str(cur.get("thesis_id") or ""), rule_key=rule_key, detail_key=detail_key,
+                event_date=now_iso,
+            )
+            conn.commit()
+        return {"ok": True, "thesis_id": cur["thesis_id"], "ticker": cur.get("ticker", ""), "action": "ack", "acknowledged": True, "status": cur.get("status", "")}
+
+    def override_thesis(self, ticker_or_thesis_id: str, status: str, *, note: str, price: float | None = None) -> dict[str, Any]:
+        key = str(ticker_or_thesis_id or "").strip()
+        store = ThesisStore(self.db_path)
+        cur = store.get_thesis(key) if key.upper().startswith("TH-") else store.get_active_thesis(key)
+        if cur is None and not key.upper().startswith("TH-"):
+            cur = store.get_thesis(key)
+        if cur is None:
+            raise ValueError(f"No thesis found to override: {key}")
+        res = store.override_status(cur["thesis_id"], status, note=note, price=price)
+        if res.get("result") == "not_found":
+            raise ValueError(f"No thesis found to override: {key}")
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        ticker = str(cur.get("ticker") or "").upper()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE tracked_positions
+                SET thesis_status = ?, thesis_status_pending = '', thesis_status_streak = 0,
+                    thesis_id = CASE WHEN (thesis_id IS NULL OR thesis_id = '') THEN ? ELSE thesis_id END,
+                    updated_at = ?
+                WHERE UPPER(ticker) = ? OR thesis_id = ?
+                """,
+                (res.get("status", ""), cur["thesis_id"], now_iso, ticker, cur["thesis_id"]),
+            )
+            self._log_event(
+                conn, ticker, "THESIS_OVERRIDE",
+                from_state=str(res.get("from_status") or cur.get("status") or ""),
+                to_state=str(res.get("status") or ""), price=price, detail=str(note)[:240],
+                thesis_id=cur["thesis_id"], rule_key="user_override", detail_key=f"override|{cur['thesis_id']}|{now_iso}",
+                event_date=now_iso,
+            )
+            conn.commit()
+        return {"ok": True, "action": "override", "thesis_id": cur["thesis_id"], "ticker": ticker, **res}
 
     def apply_user_action(
         self,
@@ -882,36 +1350,107 @@ class BenchTracker:
         entry_date: str | None = None,
         horizon: str | None = None,
         note: str = "",
+        qty: float | None = None,
+        trim_pct: float | None = None,
+        rule_key: str = "",
+        detail_key: str = "",
+        thesis_status: str | None = None,
+        track_mode: str | None = None,
+        fees_inr: float | None = None,
+        benchmark_entry_px: float | None = None,
+        dedupe_key: str = "",
+        exchange: str = "NSE",
     ) -> dict[str, Any]:
-        tk = ticker.strip().upper()
-        act = action.strip().lower()
+        tk = str(ticker or "").strip().upper()
+        act = str(action or "").strip().lower()
         today_str = (entry_date or date.today().isoformat())[:10]
         now_iso = datetime.now().isoformat(timespec="seconds")
-
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM tracked_positions WHERE ticker = ?", (tk,)).fetchone()
-            if not row:
-                raise KeyError(f"Ticker not in Tracking Bench: {tk}")
-            prev_state = str(row["bench_state"])
+        if not row:
+            raise KeyError(f"Ticker not in Tracking Bench: {tk}")
+        rowd = dict(row)
+        prev_state = str(rowd["bench_state"])
+        thesis_store = None
+        try:
+            thesis_store = ThesisStore(self.db_path)
+        except Exception:
+            thesis_store = None
 
-            if act == "buy":
-                px = float(price) if price is not None else float(row["last_ltp"] or row["first_called_price"] or 0.0)
-                if px <= 0:
-                    raise ValueError("Valid positive entry price required for buy.")
-                hz = horizon if horizon in HORIZON_RULES else str(row["horizon"] or "long_term")
-                conn.execute(
-                    """
-                    UPDATE tracked_positions
-                    SET bench_state = 'HOLDING', pending_state = '', pending_streak = 0,
-                        user_entry_date = ?, user_entry_price = ?, peak_since_entry = ?,
-                        horizon = ?, user_note = COALESCE(NULLIF(?, ''), user_note), updated_at = ?
-                    WHERE ticker = ?
-                    """,
-                    (today_str, px, px, hz, note, now_iso, tk),
+        if act == "buy":
+            px = float(price) if price is not None else float(rowd.get("last_ltp") or rowd.get("first_called_price") or 0.0)
+            if px <= 0:
+                raise ValueError("Valid positive entry price required for buy.")
+            hz = horizon if horizon in HORIZON_RULES else str(rowd.get("horizon") or "long_term")
+            linked = self._resolve_thesis(tk, str(rowd.get("thesis_id") or ""))
+            linked_id = str(linked.get("thesis_id") if linked else (rowd.get("thesis_id") or ""))
+            mode = str(track_mode or rowd.get("track_mode") or "paper").lower()
+            if mode not in ("paper", "real"):
+                mode = "paper"
+            fill_res = None
+            if qty is not None:
+                fill_res = self.record_fill(
+                    tk, "BUY", qty, px, trade_date=today_str, thesis_id=linked_id,
+                    book=mode, note=note or f"Buy ({hz})", exchange=exchange, fees_inr=fees_inr,
+                    dedupe_key=dedupe_key, benchmark_entry_px=benchmark_entry_px,
                 )
-                self._log_event(conn, tk, "USER_BUY", from_state=prev_state, to_state="HOLDING", price=px, detail=note or f"Marked bought ({hz})")
-            elif act == "sell":
-                px = float(price) if price is not None else float(row["last_ltp"] or 0.0)
+            with self._connect() as conn:
+                if qty is not None:
+                    entry_date_val = str(rowd.get("user_entry_date") or today_str)
+                    entry_price_val = _safe_float(rowd.get("user_entry_price")) or px
+                    peak_val = max(_safe_float(rowd.get("peak_since_entry")) or px, px)
+                    conn.execute(
+                        """
+                        UPDATE tracked_positions
+                        SET bench_state = 'HOLDING', pending_state = '', pending_streak = 0,
+                            user_entry_date = ?, user_entry_price = ?, peak_since_entry = ?,
+                            horizon = ?, user_note = COALESCE(NULLIF(?, ''), user_note),
+                            track_mode = ?, updated_at = ?
+                        WHERE ticker = ?
+                        """,
+                        (entry_date_val, entry_price_val, peak_val, hz, note, mode, now_iso, tk),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE tracked_positions
+                        SET bench_state = 'HOLDING', pending_state = '', pending_streak = 0,
+                            user_entry_date = ?, user_entry_price = ?, peak_since_entry = ?,
+                            horizon = ?, user_note = COALESCE(NULLIF(?, ''), user_note), updated_at = ?
+                        WHERE ticker = ?
+                        """,
+                        (today_str, px, px, hz, note, now_iso, tk),
+                    )
+                self._log_event(conn, tk, "USER_BUY", from_state=prev_state, to_state="HOLDING", price=px, detail=note or f"Marked bought ({hz})", thesis_id=linked_id, event_date=now_iso)
+                conn.commit()
+            rule_info = {}
+            if qty is not None:
+                try:
+                    rule_info = self.ensure_entry_exit_rules(tk, thesis_id=linked_id, price=px)
+                except Exception as exc:
+                    rule_info = {"error": f"{type(exc).__name__}: {exc}"}
+            out = {"ticker": tk, "action": "buy", "status": "ok", "thesis_id": linked_id, "exit_rules": rule_info}
+            if fill_res:
+                out.update({"fill_id": fill_res.get("fill_id"), "qty": fill_res.get("qty"), "avg_cost": fill_res.get("avg_cost"), "realized_pnl_inr": fill_res.get("realized_pnl_inr")})
+            return out
+
+        if act == "sell":
+            cur_qty = _safe_float(rowd.get("qty")) or 0.0
+            px = _safe_float(price) if price is not None else _safe_float(rowd.get("last_ltp"))
+            if cur_qty > 0 and (px is None or px <= 0):
+                raise ValueError("Valid positive price required to sell tracked quantity.")
+            if px is None or px <= 0:
+                px = 0.0
+            linked = self._resolve_thesis(tk, str(rowd.get("thesis_id") or ""))
+            linked_id = str(linked.get("thesis_id") if linked else (rowd.get("thesis_id") or ""))
+            fill_res = None
+            if cur_qty > 0 and px > 0:
+                fill_res = self.record_fill(
+                    tk, "SELL", cur_qty, px, trade_date=today_str, thesis_id=linked_id,
+                    book=str(rowd.get("track_mode") or "paper"), note=note or f"Sold @ {px:.2f}",
+                    exchange=exchange, fees_inr=fees_inr, dedupe_key=dedupe_key,
+                )
+            with self._connect() as conn:
                 conn.execute(
                     """
                     UPDATE tracked_positions
@@ -921,35 +1460,185 @@ class BenchTracker:
                     """,
                     (note or f"Sold @ {px:.2f} on {today_str}", now_iso, tk),
                 )
-                self._log_event(conn, tk, "USER_SELL", from_state=prev_state, to_state="ARCHIVED", price=px or None, detail=note or f"Marked sold @ {px:.2f}")
-            elif act == "archive":
+                self._log_event(conn, tk, "USER_SELL", from_state=prev_state, to_state="ARCHIVED", price=px or None, detail=note or f"Marked sold @ {px:.2f}", thesis_id=linked_id, event_date=now_iso)
+                conn.commit()
+            if linked_id and thesis_store is not None:
+                try:
+                    cur_t = thesis_store.get_thesis(linked_id)
+                    if cur_t and cur_t.get("status") != "ARCHIVED":
+                        thesis_store.set_status(linked_id, "ARCHIVED", reason_code="position_closed", reason_detail=note or "sold", price=px or None)
+                        with self._connect() as conn:
+                            conn.execute("UPDATE tracked_positions SET thesis_status='ARCHIVED' WHERE ticker=?", (tk,))
+                            conn.commit()
+                except Exception:
+                    pass
+            out = {"ticker": tk, "action": "sell", "status": "ok", "thesis_id": linked_id}
+            if fill_res:
+                out.update({"fill_id": fill_res.get("fill_id"), "qty_remaining": fill_res.get("qty"), "realized_pnl_inr": fill_res.get("realized_pnl_inr")})
+            return out
+
+        if act == "trim":
+            px = _safe_float(price) or _safe_float(rowd.get("last_ltp"))
+            if px is None or px <= 0:
+                raise ValueError("Valid positive price required for trim.")
+            cur_qty = _safe_float(rowd.get("qty")) or 0.0
+            if cur_qty <= 0:
+                raise ValueError("No tracked quantity available for trim.")
+            if qty is not None and trim_pct is not None:
+                raise ValueError("Specify exactly one of qty or trim_pct.")
+            if qty is not None:
+                trim_qty = _safe_float(qty)
+                if trim_qty is None or trim_qty <= 0 or trim_qty > cur_qty + 1e-9:
+                    raise ValueError("Trim qty must be > 0 and <= tracked qty.")
+            elif trim_pct is not None:
+                pct = _safe_float(trim_pct)
+                if pct is None or pct <= 0 or pct > 100.0:
+                    raise ValueError("trim_pct must be > 0 and <= 100.")
+                flags_now: list[str] = []
+                for key_f in ("thesis_flags_json", "flags_json"):
+                    try:
+                        flags_now.extend(json.loads(rowd.get(key_f) or "[]"))
+                    except Exception:
+                        pass
+                if "CORP_ACTION_ADJUST_NEEDED" in flags_now:
+                    raise ValueError("Explicit qty required while CORP_ACTION_ADJUST_NEEDED is active.")
+                trim_qty = min(cur_qty, round(cur_qty * pct / 100.0, 6))
+            else:
+                raise ValueError("trim requires trim_pct or qty.")
+            if trim_qty <= 0:
+                raise ValueError("Trim quantity must be > 0.")
+            linked = self._resolve_thesis(tk, str(rowd.get("thesis_id") or ""))
+            linked_id = str(linked.get("thesis_id") if linked else (rowd.get("thesis_id") or ""))
+            fill_res = self.record_fill(
+                tk, "SELL", trim_qty, px, trade_date=today_str, thesis_id=linked_id,
+                book=str(rowd.get("track_mode") or "paper"),
+                note=note or f"Trim {trim_qty:g} @ {px:.2f}",
+                exchange=exchange, fees_inr=fees_inr,
+                dedupe_key=dedupe_key or f"trim|{rule_key}|{detail_key}",
+            )
+            remaining = _safe_float(fill_res.get("qty")) or 0.0
+            new_state = "HOLDING" if remaining > 1e-6 else "ARCHIVED"
+            with self._connect() as conn:
+                conn.execute(
+                    "UPDATE tracked_positions SET bench_state = ?, updated_at = ? WHERE ticker = ?",
+                    (new_state, now_iso, tk),
+                )
+                self._log_event(
+                    conn, tk, "USER_TRIM", from_state=prev_state, to_state=new_state, price=px,
+                    detail=note or f"Trim {trim_qty:g} @ {px:.2f} (remaining {remaining:g})",
+                    thesis_id=linked_id, rule_key=rule_key, detail_key=detail_key, event_date=now_iso,
+                )
+                conn.commit()
+            new_thesis_status = None
+            trim_errors: list[str] = []
+            if linked_id and thesis_store is not None:
+                try:
+                    cur_t = thesis_store.get_thesis(linked_id)
+                    if cur_t:
+                        if remaining <= 1e-6 and cur_t.get("status") != "ARCHIVED":
+                            thesis_store.set_status(linked_id, "ARCHIVED", reason_code=rule_key or "trim_full", reason_detail=note or "full trim", price=px)
+                            new_thesis_status = "ARCHIVED"
+                        elif remaining > 1e-6 and str(cur_t.get("status") or "").upper() == "TRIM":
+                            thesis_store.set_status(linked_id, "ON_TRACK", reason_code="trim_executed", reason_detail=note or "trim executed", price=px)
+                            new_thesis_status = "ON_TRACK"
+                        else:
+                            new_thesis_status = str(cur_t.get("status") or "")
+                        if new_thesis_status:
+                            with self._connect() as conn:
+                                conn.execute(
+                                    "UPDATE tracked_positions SET thesis_status = ?, thesis_status_pending = '', thesis_status_streak = 0 WHERE ticker = ?",
+                                    (new_thesis_status, tk),
+                                )
+                                conn.commit()
+                except Exception as exc:
+                    trim_errors.append(f"thesis_status: {type(exc).__name__}: {exc}")
+            return {
+                "ticker": tk, "action": "trim", "status": "ok",
+                "trim_qty": round(trim_qty, 6), "qty_remaining": remaining,
+                "fill_id": fill_res.get("fill_id"), "realized_pnl_inr": fill_res.get("realized_pnl_inr"),
+                "bench_state": new_state, "thesis_id": linked_id, "thesis_status": new_thesis_status,
+                "errors": trim_errors,
+            }
+
+        if act == "ack":
+            linked = self._resolve_thesis(tk, str(rowd.get("thesis_id") or ""))
+            res_ack = self.ack_thesis((linked or {}).get("thesis_id") or str(rowd.get("thesis_id") or "") or tk, note=note, rule_key=rule_key, detail_key=detail_key)
+            return {"ticker": tk, "action": "ack", "status": "ok", **res_ack}
+
+        if act == "override":
+            if not thesis_status:
+                raise ValueError("thesis_status required for override.")
+            res_ov = self.override_thesis((rowd.get("thesis_id") or "") or tk, thesis_status, note=note, price=price)
+            return {"ticker": tk, "action": "override", "status": "ok", **res_ov}
+
+        if act == "clear_corp_action":
+            if not str(note or "").strip():
+                raise ValueError("Non-empty note required to clear corporate-action guard.")
+            def _load_flags(raw: Any) -> list[str]:
+                try:
+                    out = json.loads(raw or "[]")
+                    return [str(x) for x in out] if isinstance(out, list) else []
+                except Exception:
+                    return []
+            tflags = [f for f in _load_flags(rowd.get("thesis_flags_json")) if f != "CORP_ACTION_ADJUST_NEEDED"]
+            if "CORP_ACTION_ADJUSTED" not in tflags:
+                tflags.append("CORP_ACTION_ADJUSTED")
+            bflags = [f for f in _load_flags(rowd.get("flags_json")) if f != "CORP_ACTION_ADJUST_NEEDED"]
+            new_ds = "OK" if str(rowd.get("data_status") or "").upper() == "CORP_ACTION_ADJUST_NEEDED" else str(rowd.get("data_status") or "OK")
+            with self._connect() as conn:
+                conn.execute(
+                    "UPDATE tracked_positions SET thesis_flags_json = ?, flags_json = ?, data_status = ?, updated_at = ? WHERE ticker = ?",
+                    (json.dumps(tflags), json.dumps(bflags), new_ds, now_iso, tk),
+                )
+                self._log_event(
+                    conn, tk, "CORP_ACTION_ADJUSTED", from_state=prev_state, to_state=prev_state,
+                    price=rowd.get("last_ltp"), detail=str(note)[:240],
+                    thesis_id=str(rowd.get("thesis_id") or ""), rule_key="clear_corp_action",
+                    detail_key=f"clear_corp_action|{now_iso}", event_date=now_iso,
+                )
+                conn.commit()
+            return {"ticker": tk, "action": "clear_corp_action", "status": "ok", "cleared": True, "errors": []}
+
+        if act == "archive":
+            linked = self._resolve_thesis(tk, str(rowd.get("thesis_id") or ""))
+            with self._connect() as conn:
                 conn.execute(
                     "UPDATE tracked_positions SET bench_state = 'ARCHIVED', pending_state = '', pending_streak = 0, user_note = COALESCE(NULLIF(?, ''), user_note), updated_at = ? WHERE ticker = ?",
                     (note, now_iso, tk),
                 )
-                self._log_event(conn, tk, "USER_ARCHIVE", from_state=prev_state, to_state="ARCHIVED", detail=note or "Archived by user")
-            elif act == "reactivate":
+                self._log_event(conn, tk, "USER_ARCHIVE", from_state=prev_state, to_state="ARCHIVED", detail=note or "Archived by user", thesis_id=str((linked or {}).get("thesis_id") or ""), event_date=now_iso)
+                conn.commit()
+            if linked and thesis_store is not None and linked.get("status") != "ARCHIVED":
+                try:
+                    thesis_store.set_status(linked["thesis_id"], "ARCHIVED", reason_code="bench_archived", reason_detail=note or "archived")
+                    with self._connect() as conn:
+                        conn.execute("UPDATE tracked_positions SET thesis_status='ARCHIVED' WHERE ticker=?", (tk,))
+                        conn.commit()
+                except Exception:
+                    pass
+            return {"ticker": tk, "action": act, "status": "ok"}
+        if act == "reactivate":
+            with self._connect() as conn:
                 conn.execute(
                     "UPDATE tracked_positions SET bench_state = 'WAIT_FOR_ENTRY', pending_state = '', pending_streak = 0, cooldown_until = '', first_called_date = ?, updated_at = ? WHERE ticker = ?",
                     (today_str, now_iso, tk),
                 )
-                self._log_event(conn, tk, "STATE_CHANGE", from_state=prev_state, to_state="WAIT_FOR_ENTRY", detail=note or "Re-activated by user")
-            elif act == "mark_audited":
-                conn.execute(
-                    "UPDATE tracked_positions SET last_fundamental_audit_date = ?, updated_at = ? WHERE ticker = ?",
-                    (today_str, now_iso, tk),
-                )
-                self._log_event(conn, tk, "USER_NOTE", from_state=prev_state, to_state=prev_state, detail=note or f"Fundamentals re-verified on {today_str}")
-            elif act == "note":
-                conn.execute(
-                    "UPDATE tracked_positions SET user_note = ?, updated_at = ? WHERE ticker = ?",
-                    (note, now_iso, tk),
-                )
-                self._log_event(conn, tk, "USER_NOTE", from_state=prev_state, to_state=prev_state, detail=note)
-            else:
-                raise ValueError(f"Unsupported action: {action}")
-            conn.commit()
-        return {"ticker": tk, "action": act, "status": "ok"}
+                self._log_event(conn, tk, "STATE_CHANGE", from_state=prev_state, to_state="WAIT_FOR_ENTRY", detail=note or "Re-activated by user", event_date=now_iso)
+                conn.commit()
+            return {"ticker": tk, "action": act, "status": "ok"}
+        if act == "mark_audited":
+            with self._connect() as conn:
+                conn.execute("UPDATE tracked_positions SET last_fundamental_audit_date = ?, updated_at = ? WHERE ticker = ?", (today_str, now_iso, tk))
+                self._log_event(conn, tk, "USER_NOTE", from_state=prev_state, to_state=prev_state, detail=note or f"Fundamentals re-verified on {today_str}", event_date=now_iso)
+                conn.commit()
+            return {"ticker": tk, "action": act, "status": "ok"}
+        if act == "note":
+            with self._connect() as conn:
+                conn.execute("UPDATE tracked_positions SET user_note = ?, updated_at = ? WHERE ticker = ?", (note, now_iso, tk))
+                self._log_event(conn, tk, "USER_NOTE", from_state=prev_state, to_state=prev_state, detail=note, event_date=now_iso)
+                conn.commit()
+            return {"ticker": tk, "action": act, "status": "ok"}
+        raise ValueError(f"Unsupported action: {action}")
 
     def run_check(
         self,
@@ -962,6 +1651,14 @@ class BenchTracker:
         now_ist: datetime | None = None,
         as_of: date | None = None,
         tickers: list[str] | set[str] | None = None,
+        thesis_evaluator: Callable[..., dict[str, Any]] | None = None,
+        events_provider: Callable[..., list[dict[str, Any]]] | None = None,
+        flow_provider: Callable[..., Any] | None = None,
+        corp_action_provider: Callable[..., dict[str, Any]] | None = None,
+        market_ctx: dict[str, Any] | None = None,
+        market_pulse: dict[str, Any] | None = None,
+        sector_rotation: list[dict[str, Any]] | None = None,
+        benchmark_price_provider: Callable[..., float | None] | None = None,
     ) -> dict[str, Any]:
         """Evaluate active positions (or an explicit `tickers` subset) against completed EOD candles (0 LLM tokens)."""
         today = as_of or date.today()
@@ -1000,8 +1697,19 @@ class BenchTracker:
         transitions: list[dict[str, Any]] = []
         alerts: list[dict[str, Any]] = []
         errors: list[dict[str, str]] = []
+        suggestions: list[dict[str, Any]] = []
         checked = 0
         auth_expired = False
+        try:
+            _thesis_store_rc = ThesisStore(self.db_path)
+        except Exception:
+            _thesis_store_rc = None
+        try:
+            _pit_store_rc = open_pit_store_if_exists(self.db_path.parent / "pit_snapshots.db")
+        except Exception:
+            _pit_store_rc = None
+        _eval_date_default = (now_ist.date() if now_ist is not None else today).isoformat()
+        _event_iso_default = now_ist.isoformat(timespec="seconds") if now_ist is not None else datetime.now().isoformat(timespec="seconds")
 
         for pos in active:
             tk = pos["ticker"]
@@ -1067,9 +1775,207 @@ class BenchTracker:
             checked += 1
             prev_state = pos["bench_state"]
             new_state = res["bench_state"]
+            eval_date_str = (now_ist.date() if now_ist is not None else today).isoformat()
+            event_iso = now_ist.isoformat(timespec="seconds") if now_ist is not None else now_iso
+            linked_thesis: dict[str, Any] | None = None
+            thesis_eval: dict[str, Any] | None = None
+            pnl_res: dict[str, Any] = {}
+            corp_ctx: dict[str, Any] | None = None
+            mctx: dict[str, Any] = dict(market_ctx) if isinstance(market_ctx, dict) else {}
+            if not mctx:
+                mctx = {"regime": {"stance": regime_stance}}
+                if isinstance(market_pulse, dict):
+                    mctx["market_pulse"] = market_pulse
+            if sector_rotation is not None:
+                mctx["sector_rotation"] = sector_rotation
+            bench_ltp = None
+            if callable(benchmark_price_provider):
+                try:
+                    bench_ltp = benchmark_price_provider(as_of=eval_date_str)
+                except TypeError:
+                    bench_ltp = benchmark_price_provider(eval_date_str)
+            elif isinstance(mctx, dict):
+                bench_ltp = mctx.get("benchmark_ltp")
+            try:
+                if _thesis_store_rc is not None:
+                    _pos_tid = str(pos.get("thesis_id") or "")
+                    if _pos_tid:
+                        linked_thesis = _thesis_store_rc.get_thesis(_pos_tid)
+                    if linked_thesis is None:
+                        linked_thesis = _thesis_store_rc.get_active_thesis(tk)
+                    if linked_thesis is not None:
+                        # flow context (PIT local by default; injected provider for tests/overrides)
+                        if callable(flow_provider):
+                            try:
+                                flow_raw = flow_provider(tk, as_of=eval_date_str)
+                            except TypeError:
+                                flow_raw = flow_provider(tk)
+                        else:
+                            flow_raw = flows.flow_snapshot_from_history(
+                                _pit_store_rc, tk, as_of=eval_date_str,
+                                lookback_days=int(getattr(config, "FLOW_LOOKBACK_DAYS", 30) or 30),
+                            )
+                        if isinstance(flow_raw, dict):
+                            flow_snap = flow_raw
+                            flow_state_v = str(flow_raw.get("state") or flow_raw.get("flow_state") or "UNKNOWN").upper()
+                        else:
+                            flow_state_v = str(flow_raw or "UNKNOWN").upper()
+                            flow_snap = {"state": flow_state_v}
+                        if callable(events_provider):
+                            try:
+                                ev_list = events_provider(tk, linked_thesis)
+                            except TypeError:
+                                ev_list = events_provider(tk)
+                        else:
+                            ev_list = []
+                            try:
+                                from tl_tools.core.events import EventStore
+                                _since = str(linked_thesis.get("knowledge_time") or linked_thesis.get("valid_time") or "")[:10]
+                                _ev_store = EventStore(self.db_path)
+                                try:
+                                    ev_list = _ev_store.events_for_ticker_since(tk, since=_since or None, limit=50)
+                                except Exception:
+                                    ev_list = _ev_store.list_events(ticker=tk, since=_since or None, limit=50)
+                            except Exception:
+                                ev_list = []
+                        ev_list = [e for e in (ev_list or []) if isinstance(e, dict)]
+                        if callable(corp_action_provider):
+                            try:
+                                corp_ctx = corp_action_provider(tk, dict(pos), candles, eval_date_str)
+                            except TypeError:
+                                corp_ctx = corp_action_provider(tk)
+                        else:
+                            corp_ctx = _local_corp_action_ctx(tk, pos, candles, ev_list, eval_date_str)
+                        pnl_res = compute_position_pnl(
+                            pos, candles=candles, ltp=res.get("last_ltp"),
+                            benchmark_ltp=bench_ltp, corp_action_ctx=corp_ctx,
+                        )
+                        executed_keys: list[str] = []
+                        executed_details: list[str] = []
+                        _tid_exec = str((linked_thesis or {}).get("thesis_id") or "")
+                        if _tid_exec:
+                            with self._connect() as _c_exec:
+                                _tr_rows = _c_exec.execute(
+                                    "SELECT rule_key, detail_key FROM position_events WHERE ticker = ? AND thesis_id = ? AND event_type = 'USER_TRIM'",
+                                    (tk, _tid_exec),
+                                ).fetchall()
+                            executed_keys = sorted({str(r[0]) for r in _tr_rows if r[0]})
+                            executed_details = sorted({str(r[1]) for r in _tr_rows if r[1]})
+                        pos_for_eval = {
+                            **dict(pos),
+                            "executed_rule_keys": executed_keys,
+                            "executed_detail_keys": executed_details,
+                        }
+                        evidence_env = {
+                            "as_of": eval_date_str,
+                            "close": res.get("last_ltp"),
+                            "ltp": res.get("last_ltp"),
+                            "candles": candles,
+                            "dma_20": res.get("dma_20"),
+                            "dma_50": res.get("dma_50"),
+                            "dma_200": res.get("dma_200"),
+                            "rsi_14": res.get("rsi_14"),
+                            "atr_pct": None,
+                            "peak_since_entry": res.get("peak_since_entry"),
+                            "return_since_entry_pct": pnl_res.get("pnl_pct"),
+                            "fundamentals_as_of": str(pos.get("last_fundamental_audit_date") or ""),
+                            "flow_state": flow_state_v,
+                            "flow": flow_snap,
+                            "kpi_observations": [],
+                            "catalyst_events": [],
+                            "news_reaction": {},
+                            "sector_headwind": bool(mctx.get("sector_headwind")) if isinstance(mctx, dict) else False,
+                            "sector_crowding": bool(mctx.get("sector_crowding")) if isinstance(mctx, dict) else False,
+                            "rotation_candidates": list(mctx.get("rotation_candidates") or []) if isinstance(mctx, dict) else [],
+                            "rotation_trigger": mctx.get("rotation_trigger") if isinstance(mctx, dict) else None,
+                            "corp_action_suspect": str(res.get("data_status") or "") == "CHECK_CORP_ACTION" or "CORP_ACTION_ADJUST_NEEDED" in (pos.get("thesis_flags") or []),
+                            "benchmark_ltp": bench_ltp,
+                            "flags": list(pos.get("thesis_flags") or []),
+                            "executed_rule_keys": executed_keys,
+                            "executed_detail_keys": executed_details,
+                        }
+                        if callable(thesis_evaluator):
+                            thesis_eval = thesis_evaluator(
+                                linked_thesis, pos_for_eval, evidence_env, ev_list, mctx, now_ist,
+                                flow_state=flow_state_v, corp_action_ctx=corp_ctx,
+                            )
+                        else:
+                            thesis_eval = evaluate_thesis_state(
+                                linked_thesis, pos_for_eval, evidence_env, ev_list, mctx, now_ist,
+                                flow_state=flow_state_v, corp_action_ctx=corp_ctx,
+                            )
+                        if not isinstance(thesis_eval, dict):
+                            thesis_eval = None
+                        if thesis_eval is not None:
+                            _old_th_status = str(pos.get("thesis_status") or linked_thesis.get("status") or "").upper()
+                            _ev_status = str(thesis_eval.get("status") or _old_th_status).upper()
+                            _primary = thesis_eval.get("primary_action") if isinstance(thesis_eval.get("primary_action"), dict) else {}
+                            if _ev_status and _ev_status != _old_th_status and _ev_status in THESIS_STATUSES:
+                                try:
+                                    _thesis_store_rc.set_status(
+                                        linked_thesis["thesis_id"], _ev_status,
+                                        reason_code=str(_primary.get("rule_key") or "thesis_tracker"),
+                                        reason_detail=str(_primary.get("detail") or "")[:240],
+                                        price=res.get("last_ltp"),
+                                        evidence_event_ids=list(_primary.get("event_ids") or []),
+                                        at=event_iso,
+                                    )
+                                except Exception as exc:
+                                    errors.append({"ticker": tk, "error": f"thesis_status: {type(exc).__name__}: {exc}"})
+                                    _ev_status = _old_th_status
+                            if thesis_eval.get("kpi_updates"):
+                                try:
+                                    _kpis = [dict(k) for k in (linked_thesis.get("kpis") or []) if isinstance(k, dict)]
+                                    _kchg = False
+                                    for _ku in thesis_eval.get("kpi_updates") or []:
+                                        if not isinstance(_ku, dict):
+                                            continue
+                                        for _k in _kpis:
+                                            if _k.get("key") == _ku.get("key") and str(_k.get("status") or "PENDING").upper() != str(_ku.get("to") or "").upper():
+                                                _k["status"] = str(_ku.get("to") or "")
+                                                _kchg = True
+                                    if _kchg:
+                                        _thesis_store_rc.update_thesis(linked_thesis["thesis_id"], {"kpis": _kpis}, reason="kpi_update")
+                                except Exception as exc:
+                                    errors.append({"ticker": tk, "error": f"thesis_kpi: {type(exc).__name__}: {exc}"})
+                            merged_flags = list(dict.fromkeys([
+                                *(str(f) for f in (thesis_eval.get("flags") or [])),
+                                *(str(f) for f in (pnl_res.get("flags") or [])),
+                            ]))
+                            thesis_eval = {**thesis_eval, "status": _ev_status, "flags": merged_flags}
+                if not pnl_res:
+                    pnl_res = compute_position_pnl(pos, ltp=res.get("last_ltp"), benchmark_ltp=bench_ltp)
+            except Exception as exc:
+                errors.append({"ticker": tk, "error": f"thesis_eval: {type(exc).__name__}: {exc}"})
+                thesis_eval = None
+
             cooldown = pos.get("cooldown_until") or ""
             if res.get("transitioned") and res.get("alert_eligible"):
                 cooldown = (today + timedelta(days=_COOLDOWN_CALENDAR_DAYS)).isoformat()
+            _th_id = str(linked_thesis.get("thesis_id") if linked_thesis else (pos.get("thesis_id") or ""))
+            _th_status = str(thesis_eval.get("status") if thesis_eval else (pos.get("thesis_status") or (linked_thesis.get("status") if linked_thesis else "") or ""))
+            _th_pending = str(thesis_eval.get("pending_status") or "") if thesis_eval else str(pos.get("thesis_status_pending") or "")
+            _th_streak = int(thesis_eval.get("streak") or 0) if thesis_eval else int(pos.get("thesis_status_streak") or 0)
+            _th_last_eval = eval_date_str if thesis_eval else str(pos.get("thesis_last_eval_date") or "")
+            _th_flags = list(thesis_eval.get("flags") or []) if thesis_eval else list(pos.get("thesis_flags") or [])
+            _unreal_out = (
+                pnl_res.get("unrealized_pnl_inr")
+                if isinstance(pnl_res, dict) and pnl_res.get("unrealized_pnl_inr") is not None
+                else pos.get("unrealized_pnl_inr")
+            )
+            _pnl_out = (
+                pnl_res.get("pnl_pct")
+                if isinstance(pnl_res, dict) and pnl_res.get("pnl_pct") is not None
+                else pos.get("pnl_pct")
+            )
+            _alpha_out = (
+                pnl_res.get("alpha_since_entry_pct")
+                if isinstance(pnl_res, dict) and pnl_res.get("alpha_since_entry_pct") is not None
+                else pos.get("alpha_since_entry_pct")
+            )
+            _data_status_out = res.get("data_status", "OK")
+            if thesis_eval and str(thesis_eval.get("data_status") or "") == "CORP_ACTION_ADJUST_NEEDED":
+                _data_status_out = "CORP_ACTION_ADJUST_NEEDED"
             with self._connect() as conn:
                 conn.execute(
                     """
@@ -1077,7 +1983,10 @@ class BenchTracker:
                     SET bench_state = ?, pending_state = ?, pending_streak = ?, cooldown_until = ?,
                         last_eod_date = ?, last_ltp = ?, dma_50 = ?, dma_200 = ?, rsi_14 = ?,
                         vol_ratio_20d = ?, rs_1m_pct = ?, avg_tv_cr = ?, peak_since_entry = ?,
-                        data_status = ?, flags_json = ?, updated_at = ?
+                        data_status = ?, flags_json = ?, updated_at = ?,
+                        thesis_id = ?, thesis_status = ?, thesis_status_pending = ?, thesis_status_streak = ?,
+                        thesis_last_eval_date = ?, thesis_flags_json = ?,
+                        unrealized_pnl_inr = ?, pnl_pct = ?, alpha_since_entry_pct = ?
                     WHERE ticker = ?
                     """,
                     (
@@ -1094,12 +2003,77 @@ class BenchTracker:
                         res.get("rs_1m_pct"),
                         res.get("avg_tv_cr"),
                         res.get("peak_since_entry"),
-                        res.get("data_status", "OK"),
+                        _data_status_out,
                         json.dumps(res.get("flags", [])),
-                        now_iso,
+                        event_iso,
+                        _th_id,
+                        _th_status,
+                        _th_pending,
+                        _th_streak,
+                        _th_last_eval,
+                        json.dumps(_th_flags),
+                        _unreal_out,
+                        _pnl_out,
+                        _alpha_out,
                         tk,
                     ),
                 )
+                if linked_thesis and thesis_eval is not None:
+                    _primary_ev = thesis_eval.get("primary_action") if isinstance(thesis_eval.get("primary_action"), dict) else {}
+                    _old_th = str(pos.get("thesis_status") or linked_thesis.get("status") or "").upper()
+                    _ev_to = str(thesis_eval.get("status") or _old_th).upper()
+                    _rule_key_ev = str(_primary_ev.get("rule_key") or "")
+                    _detail_key_ev = str(_primary_ev.get("detail_key") or "")
+                    _transition = bool(_ev_to and _ev_to != _old_th)
+                    _action_only = bool(
+                        not _transition and _primary_ev
+                        and _primary_ev.get("action") in ("TRIM", "EXIT", "ROTATE", "REVIEW")
+                        and _rule_key_ev
+                    )
+                    _should_log = _transition or _action_only
+                    if _should_log:
+                        if _transition:
+                            _etype = f"THESIS_{_ev_to}" if _ev_to else "THESIS_NOTE"
+                        else:
+                            _etype = f"THESIS_ACTION_{str(_primary_ev.get('action') or 'REVIEW').upper()}"
+                        _is_hard = str(_primary_ev.get("severity") or "").upper() == "HARD" or bool(thesis_eval.get("hard"))
+                        _tid_ev = str(linked_thesis["thesis_id"])
+                        if _is_hard:
+                            _dup = conn.execute(
+                                "SELECT 1 FROM position_events WHERE thesis_id = ? AND event_type = ? AND rule_key = ? AND detail_key = ? LIMIT 1",
+                                (_tid_ev, _etype, _rule_key_ev, _detail_key_ev),
+                            ).fetchone()
+                        else:
+                            _cut = (date.fromisoformat(eval_date_str) - timedelta(days=int(getattr(config, "THESIS_DEFAULT_COOLDOWN_DAYS", 7) or 7))).isoformat()
+                            _dup = conn.execute(
+                                "SELECT 1 FROM position_events WHERE thesis_id = ? AND event_type = ? AND rule_key = ? AND detail_key = ? AND substr(event_date, 1, 10) >= ? LIMIT 1",
+                                (_tid_ev, _etype, _rule_key_ev, _detail_key_ev, _cut),
+                            ).fetchone()
+                        if not _dup:
+                            self._log_event(
+                                conn, tk, _etype, from_state=_old_th, to_state=_ev_to,
+                                price=res.get("last_ltp"),
+                                detail=str(_primary_ev.get("detail") or thesis_eval.get("detail") or ""),
+                                thesis_id=_tid_ev, rule_key=_rule_key_ev, detail_key=_detail_key_ev,
+                                event_date=event_iso,
+                            )
+                    suggestions.append({
+                        "ticker": tk,
+                        "thesis_id": str(linked_thesis["thesis_id"]),
+                        "status": str(thesis_eval.get("status") or ""),
+                        "pending_status": str(thesis_eval.get("pending_status") or ""),
+                        "streak": int(thesis_eval.get("streak") or 0),
+                        "flags": list(thesis_eval.get("flags") or []),
+                        "data_status": str(thesis_eval.get("data_status") or ""),
+                        "suggested_actions": list(thesis_eval.get("suggested_actions") or []),
+                        "primary_action": thesis_eval.get("primary_action"),
+                        "rule_hits_count": len(thesis_eval.get("rule_hits") or []),
+                        "metrics": {
+                            "ltp": res.get("last_ltp"),
+                            "pnl_pct": _pnl_out,
+                            "unrealized_pnl_inr": _unreal_out,
+                        },
+                    })
                 if res.get("transitioned"):
                     tr = {
                         "ticker": tk,
@@ -1122,9 +2096,10 @@ class BenchTracker:
                         price=res.get("last_ltp"),
                         detail=res.get("detail", ""),
                         alert_sent=bool(send_telegram and tr["alert_eligible"]),
+                        event_date=event_iso,
                     )
                 elif res.get("data_status") == "CHECK_CORP_ACTION":
-                    self._log_event(conn, tk, "ANOMALY", from_state=prev_state, to_state=prev_state, price=res.get("last_ltp"), detail=res.get("detail", ""))
+                    self._log_event(conn, tk, "ANOMALY", from_state=prev_state, to_state=prev_state, price=res.get("last_ltp"), detail=res.get("detail", ""), event_date=event_iso)
                 conn.commit()
 
         if send_telegram and auth_expired:
@@ -1146,7 +2121,80 @@ class BenchTracker:
             "transitions": transitions,
             "alerts": alerts,
             "errors": errors,
+            "suggestions": suggestions,
         }
+
+
+def _local_corp_action_ctx(
+    ticker: str,
+    position: dict[str, Any] | None,
+    candles: list[dict[str, Any]] | None,
+    events: list[dict[str, Any]] | None,
+    eval_date: str,
+) -> dict[str, Any]:
+    """Network-free local corporate-action context (events/local candles/persisted flag)."""
+    for ev in events or []:
+        if not isinstance(ev, dict):
+            continue
+        txt = " ".join(str(ev.get(k) or "") for k in ("title", "summary", "subject", "event_type"))
+        if not re.search(r"\b(split|bonus|rights|demerger|amalgamation|sub[- ]?division)\b", txt, re.I):
+            continue
+        meta = parse_action_subject(txt)
+        ex = str(ev.get("ex_date") or ev.get("event_date") or ev.get("date") or "")[:10]
+        if not ex or ex > str(eval_date):
+            continue
+        rel = _safe_float(ev.get("source_reliability"))
+        verified = bool(ev.get("verified")) and (rel is None or rel >= 0.6)
+        return {
+            "status": "VERIFIED" if verified else "SUSPECT",
+            "type": meta.get("type") or "CORP_ACTION",
+            "price_affecting": bool(meta.get("price_affecting", True)),
+            "ratio": meta.get("ratio") or "",
+            "ex_date": ex,
+            "adjusted": False,
+            "source": str(ev.get("source") or "events"),
+        }
+    try:
+        eod_candles, _ = _drop_partial_intraday(candles or [])
+    except Exception:
+        eod_candles = list(candles or [])
+    bars: list[tuple[str, float]] = []
+    for c in eod_candles:
+        if not isinstance(c, dict):
+            continue
+        d = str(c.get("date") or "")[:10]
+        px = _safe_float(c.get("close"))
+        if len(d) == 10 and px is not None and px > 0:
+            bars.append((d, px))
+    bars.sort()
+    if len(bars) >= 2:
+        tail = bars[-min(len(bars), 6):]
+        for i in range(1, len(tail)):
+            prev_px = tail[i - 1][1]
+            cur_d, cur_px = tail[i]
+            if prev_px > 0:
+                jump = ((cur_px - prev_px) / prev_px) * 100.0
+                if abs(jump) >= _CORP_ACTION_JUMP_PCT:
+                    return {
+                        "status": "SUSPECT",
+                        "type": "SUSPECT_JUMP",
+                        "price_affecting": True,
+                        "ratio": "",
+                        "ex_date": "",
+                        "jump_date": cur_d,
+                        "observed_jump_pct": round(jump, 2),
+                        "adjusted": False,
+                        "source": "price_jump",
+                    }
+    try:
+        flags = json.loads((position or {}).get("thesis_flags_json") or "[]")
+    except Exception:
+        flags = []
+    if isinstance(flags, list) and "CORP_ACTION_ADJUSTED" in flags:
+        return {"status": "ADJUSTED", "type": "PERSISTED_ADJUSTED", "price_affecting": False, "adjusted": True, "source": "persisted_adjusted"}
+    if isinstance(flags, list) and "CORP_ACTION_ADJUST_NEEDED" in flags:
+        return {"status": "SUSPECT", "type": "PERSISTED_FLAG", "price_affecting": True, "adjusted": False, "source": "persisted_flag"}
+    return {"status": "NONE", "type": "", "adjusted": False, "source": "none"}
 
 
 def _stale_bar_warning(latest_bar_date: str | None, now_ist: datetime | None = None) -> str:

@@ -171,7 +171,7 @@ def test_discovery_ui_static_guards():
     js = Path("ui/app.js").read_text(encoding="utf-8")
     assert 'data-view="discovery"' in html
     assert 'id="view-discovery"' in html
-    assert "v=20261229b" in html
+    assert "v=20261229c" in html
     assert "renderDiscoveryView" in js
     assert "discoveryLens" in js
     assert "eligible_only=true" in js

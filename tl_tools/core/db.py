@@ -39,3 +39,25 @@ def open_db(
         raise
     finally:
         conn.close()
+
+
+@contextmanager
+def open_db_ro(
+    db_path: Path | str,
+    *,
+    timeout: float = 15.0,
+    row_factory: bool = True,
+) -> Iterator[sqlite3.Connection]:
+    """Open an existing SQLite DB read-only (no WAL pragma, no file creation)."""
+    p = Path(db_path)
+    if not p.is_file():
+        raise FileNotFoundError(str(p))
+    uri = f"file:{p.as_posix()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=timeout)
+    if row_factory:
+        conn.row_factory = sqlite3.Row
+    try:
+        conn.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
+        yield conn
+    finally:
+        conn.close()

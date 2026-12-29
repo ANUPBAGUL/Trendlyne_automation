@@ -18,7 +18,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 import config
-from tl_tools.core.db import open_db
+from tl_tools.core.db import open_db, open_db_ro
 
 DEFAULT_THESIS_DB = config.DATA_DIR / "journal.db"
 DEFAULT_THESIS_LLM_LEDGER = config.DATA_DIR / "thesis_llm_ledger.json"
@@ -529,7 +529,7 @@ def build_deterministic_thesis(
     ticker = str(b.get("ticker") or e.get("ticker") or metrics.get("ticker") or "").strip().upper()
     ltp = _num(ut.get("ltp") if ut.get("ltp") is not None else snap.get("ltp"))
     if ltp is None:
-        ltp = _num(e.get("ltp_at_call") or e.get("ltp"))
+        ltp = _num(e.get("ltp_at_call") or e.get("entry_ltp") or e.get("ltp"))
     invalidation = _num(e.get("invalidation_price"))
     target = _num(e.get("target_price"))
     consensus = _num((b.get("consensus") or {}).get("target_price") if isinstance(b.get("consensus"), dict) else None)
@@ -600,9 +600,9 @@ def build_deterministic_thesis(
             "severity": "HARD",
             "note": "Deterministic stop from verified technical/trade plan",
         })
-    if e.get("biggest_risk"):
+    if e.get("biggest_risk") or e.get("biggest_risk_note"):
         invalidation_items.append({
-            "condition": str(e.get("biggest_risk"))[:200],
+            "condition": str(e.get("biggest_risk") or e.get("biggest_risk_note"))[:200],
             "level": None,
             "kind": "event",
             "severity": "HARD",
@@ -1014,16 +1014,45 @@ _JSON_FIELD_MAP = {
 }
 
 
+def ensure_position_fills_schema(conn: Any) -> None:
+    """Idempotently create the shared position_fills table on an open DB connection."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS position_fills (
+            fill_id TEXT PRIMARY KEY,
+            ticker TEXT NOT NULL,
+            thesis_id TEXT DEFAULT '',
+            book TEXT DEFAULT 'paper',
+            side TEXT NOT NULL,
+            qty REAL NOT NULL,
+            price REAL NOT NULL,
+            fees_inr REAL DEFAULT 0.0,
+            trade_date TEXT NOT NULL,
+            note TEXT DEFAULT '',
+            dedupe_hash TEXT NOT NULL UNIQUE,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_fills_ticker ON position_fills(ticker, trade_date)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_fills_thesis ON position_fills(thesis_id)")
+
+
 class ThesisStore:
     """Idempotent thesis registry + versions + status history in journal.db."""
 
-    def __init__(self, db_path: Path | str | None = None) -> None:
+    def __init__(self, db_path: Path | str | None = None, *, ensure_schema: bool = True) -> None:
         self.db_path = Path(db_path) if db_path is not None else DEFAULT_THESIS_DB
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._ensure_schema()
+        self.ensure_schema = bool(ensure_schema)
+        if self.ensure_schema:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._ensure_schema()
 
     def _connect(self):
         return open_db(self.db_path)
+
+    def _connect_ro(self):
+        return open_db_ro(self.db_path)
 
     def _ensure_schema(self) -> None:
         with self._connect() as conn:
@@ -1171,6 +1200,7 @@ class ThesisStore:
     @staticmethod
     def _row_to_thesis(row: Any) -> dict[str, Any]:
         d = dict(row)
+        json_errors: list[str] = []
         for src, dst in _JSON_FIELD_MAP.items():
             raw = d.get(src)
             default: Any = [] if dst in ("evidence_refs", "scenarios", "kpis", "catalysts", "invalidation", "exit_rules") else {}
@@ -1178,6 +1208,8 @@ class ThesisStore:
                 d[dst] = json.loads(raw) if raw not in (None, "") else default
             except Exception:
                 d[dst] = default
+                json_errors.append(src)
+        d["json_errors"] = json_errors
         return d
 
     def _payload_to_columns(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1347,7 +1379,7 @@ class ThesisStore:
             }
 
     def get_thesis(self, thesis_id: str) -> dict[str, Any] | None:
-        with self._connect() as conn:
+        with self._connect_ro() as conn:
             row = conn.execute("SELECT * FROM theses WHERE thesis_id = ?", (str(thesis_id),)).fetchone()
         return self._row_to_thesis(row) if row else None
 
@@ -1361,7 +1393,7 @@ class ThesisStore:
             sql += " AND horizon = ?"
             params.append(str(horizon))
         sql += " ORDER BY updated_at DESC, version DESC LIMIT 1"
-        with self._connect() as conn:
+        with self._connect_ro() as conn:
             row = conn.execute(sql, params).fetchone()
         return self._row_to_thesis(row) if row else None
 
@@ -1382,7 +1414,7 @@ class ThesisStore:
             params.append(str(status).strip().upper())
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(max(1, min(500, int(limit))))
-        with self._connect() as conn:
+        with self._connect_ro() as conn:
             rows = conn.execute(
                 f"SELECT * FROM theses {where} ORDER BY updated_at DESC, version DESC LIMIT ?", params
             ).fetchall()
@@ -1482,8 +1514,76 @@ class ThesisStore:
             conn.commit()
         return {"result": "updated", "thesis_id": thesis_id, "from_status": from_status, "status": target, "version": int(cur.get("version") or 1)}
 
-    def list_versions(self, thesis_id: str) -> list[dict[str, Any]]:
+    def override_status(
+        self,
+        thesis_id: str,
+        status: str,
+        *,
+        note: str,
+        price: float | None = None,
+        evidence_event_ids: list[str] | None = None,
+        at: str | None = None,
+    ) -> dict[str, Any]:
+        """Explicit human override: bypasses legal transitions but logs user_override history."""
+        target = str(status or "").strip().upper()
+        if target not in STATUSES or target == "DRAFT":
+            raise ValueError(f"Invalid override thesis status: {status}")
+        if target == "ARCHIVED":
+            raise ValueError("Use archive/close action to archive a thesis.")
+        note_txt = str(note or "").strip()
+        if not note_txt:
+            raise ValueError("Override note is required")
+        cur = self.get_thesis(thesis_id)
+        if not cur:
+            return {"result": "not_found", "thesis_id": thesis_id}
+        from_status = str(cur.get("status") or "DRAFT").upper()
+        if from_status == "ARCHIVED":
+            raise ValueError("Archived thesis cannot be overridden; create a new thesis.")
+        if from_status == target:
+            return {"result": "unchanged", "thesis_id": thesis_id, "status": target, "version": int(cur.get("version") or 1)}
+        now = at or _iso_now()
+        detail = f"[OVERRIDE from {from_status}] {note_txt}"[:240]
         with self._connect() as conn:
+            conn.execute(
+                "UPDATE theses SET status = ?, updated_at = ? WHERE thesis_id = ?",
+                (target, now, str(thesis_id)),
+            )
+            cur2 = conn.execute(
+                "INSERT INTO thesis_status_history (thesis_id, from_status, to_status, reason_code, reason_detail, price, evidence_event_ids_json, created_at) VALUES (?, ?, ?, 'user_override', ?, ?, ?, ?)",
+                (str(thesis_id), from_status, target, detail, _num(price), json.dumps(list(evidence_event_ids or [])[:20]), now),
+            )
+            conn.commit()
+            history_id = int(cur2.lastrowid) if cur2.lastrowid else None
+        return {
+            "result": "updated",
+            "thesis_id": thesis_id,
+            "from_status": from_status,
+            "status": target,
+            "version": int(cur.get("version") or 1),
+            "reason_code": "user_override",
+            "history_id": history_id,
+        }
+
+    def list_fills(self, *, ticker: str | None = None, thesis_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if ticker:
+            clauses.append("UPPER(ticker) = ?")
+            params.append(str(ticker).strip().upper())
+        if thesis_id:
+            clauses.append("thesis_id = ?")
+            params.append(str(thesis_id))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, min(500, int(limit))))
+        with self._connect() as conn:
+            ensure_position_fills_schema(conn)
+            rows = conn.execute(
+                f"SELECT * FROM position_fills {where} ORDER BY trade_date DESC, created_at DESC LIMIT ?", params
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_versions(self, thesis_id: str) -> list[dict[str, Any]]:
+        with self._connect_ro() as conn:
             rows = conn.execute(
                 "SELECT * FROM thesis_versions WHERE thesis_id = ? ORDER BY version ASC", (str(thesis_id),)
             ).fetchall()
@@ -1502,7 +1602,7 @@ class ThesisStore:
         return out
 
     def list_status_history(self, thesis_id: str) -> list[dict[str, Any]]:
-        with self._connect() as conn:
+        with self._connect_ro() as conn:
             rows = conn.execute(
                 "SELECT * FROM thesis_status_history WHERE thesis_id = ? ORDER BY id ASC", (str(thesis_id),)
             ).fetchall()

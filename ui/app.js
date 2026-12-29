@@ -12,6 +12,8 @@ const state = {
   activeSource: null,
   discoveryLens: "",
   discoveryEligibleOnly: false,
+  thesesStatusFilter: "",
+  activeThesisId: null,
 };
 
 const VIEW_META = {
@@ -20,6 +22,7 @@ const VIEW_META = {
   market: ["Market Today", "Cached snapshot of Trendlyne pulse, Upstox rotation, global macro, sentiment, ASM/GSM & NSE events"],
   shortlist: ["Recommended Stocks", "All unique flagged picks grouped by Priority, Radar (Wait-for-Entry), and Alert Only"],
   bench: ["Tracking Bench", "Persistent lifecycle tracker (0 LLM tokens, completed Upstox EOD bars, 2-close hysteresis)"],
+  theses: ["Theses & Sell State", "Probabilistic thesis registry, scenario EV, KPIs, event timeline, and HITL sell/trim suggestions"],
   dossier: ["Stock Dossier", "Unified view of cached DVM, Upstox technicals, BSE/NSE filings, Trendlyne tabs, and journal"],
   radar: ["Radar & Audit", "Zero-token Event Radar (priced-in checks) and Cross-Source Forensic Auditor"],
   backtests: ["Backtest Lab", "13.8-year Trendlyne forensic leaderboard (Net 1% RT, Ex-Top5%, Tax, Drawdown & Liquidity)"],
@@ -168,6 +171,7 @@ function switchView(name) {
   else if (name === "market") renderMarketView();
   else if (name === "shortlist") renderShortlistView();
   else if (name === "bench") renderBenchView();
+  else if (name === "theses") renderThesesView();
   else if (name === "dossier") renderDossierView(state.activeTicker);
   else if (name === "radar") renderRadarView();
   else if (name === "backtests") renderBacktestsView();
@@ -899,6 +903,35 @@ async function loadDossier(sym) {
     ]));
     host.appendChild(wrap);
   }
+  const thesisHost = el("div", { style: "margin-top:14px;" });
+  host.appendChild(thesisHost);
+  try {
+    const td = await api(`/api/theses?ticker=${encodeURIComponent(sym)}`);
+    const list = td.theses || [];
+    if (!list.length) {
+      thesisHost.appendChild(el("div", { class: "card empty", text: `No thesis linked yet for ${sym}.` }));
+    } else {
+      const t = list[0];
+      const ev = t.ev || {};
+      const pos = t.position || {};
+      thesisHost.appendChild(el("div", { class: "card" }, [
+        el("div", { class: "between" }, [
+          el("strong", { text: `Thesis - ${t.ticker} (${t.status})` }),
+          el("span", { class: `badge ${badgeClassForThesisStatus(t.status)}`, text: t.verification_status || "UNVERIFIED" }),
+        ]),
+        el("div", { style: "margin-top:6px;", text: t.key_thesis || "" }),
+        el("div", { class: "muted", style: "font-size:12px;margin-top:4px;", text: t.variant_perception || "" }),
+        el("div", { class: "badges-row" }, [
+          el("span", { class: "badge sky", text: `EV ${ev.status === "INCOMPLETE" ? "unavailable (INCOMPLETE)" : `${ev.ev_return_pct ?? "-"}% / excess ${ev.ev_excess_pct ?? "-"}%`}` }),
+          el("span", { class: "badge", text: `conf ${ev.ev_confidence || "-"}` }),
+          pos.tracked ? el("span", { class: "badge", text: `qty ${pos.qty ?? "-"} | P&L ${pos.pnl_pct ?? "-"}%` }) : el("span", { class: "badge", text: "no tracked position" }),
+          ...((t.suggestions || []).map((s) => el("span", { class: "badge rose", text: `${s.action} ${s.rule_key || ""}` }))),
+        ]),
+      ]));
+    }
+  } catch (e) {
+    thesisHost.appendChild(el("div", { class: "card", text: `Thesis summary unavailable: ${e.message}` }));
+  }
 }
 
 function buildSparklineCard(ticker, candles) {
@@ -942,6 +975,14 @@ function badgeClassForBenchState(st) {
   if (st === "ENTRY_READY" || st === "HOLDING") return "green";
   if (st === "PULLBACK_ZONE" || st === "PROFIT_REVIEW") return "sky";
   if (st === "EXIT_REVIEW" || st === "STALE_REVIEW") return "rose";
+  return "amber";
+}
+
+function badgeClassForThesisStatus(st) {
+  if (st === "ON_TRACK" || st === "ACTIVE") return "green";
+  if (st === "WATCH") return "amber";
+  if (st === "TRIM") return "sky";
+  if (st === "EXIT" || st === "THESIS_BROKEN" || st === "TIME_STOP" || st === "ROTATE") return "rose";
   return "amber";
 }
 
@@ -1051,8 +1092,14 @@ async function renderBenchView() {
             if (raw === null) return;
             const px = Number(raw);
             if (!Number.isFinite(px) || px <= 0) return toast("Invalid price", "err");
+            const rawQty = window.prompt(`Quantity for ${p.ticker} (optional, enables fills/P&L/trim):`, "");
+            if (rawQty === null) return;
+            const qtyVal = rawQty.trim() === "" ? null : Number(rawQty);
+            if (qtyVal !== null && (!Number.isFinite(qtyVal) || qtyVal <= 0)) return toast("Invalid quantity", "err");
             try {
-              await api(`/api/bench/${encodeURIComponent(p.ticker)}/action`, { method: "POST", body: JSON.stringify({ action: "buy", price: px, confirm: true }) });
+              const payload = { action: "buy", price: px, confirm: true };
+              if (qtyVal !== null) payload.qty = qtyVal;
+              await api(`/api/bench/${encodeURIComponent(p.ticker)}/action`, { method: "POST", body: JSON.stringify(payload) });
               toast(`Marked ${p.ticker} HOLDING @ ₹${px}`, "ok");
               renderBenchView();
             } catch (e) { toast(e.message, "err"); }
@@ -1182,11 +1229,57 @@ async function renderBenchView() {
       else trigTxt = `${tr.kind}${tr.value != null ? ` ${tr.value}` : ""}`;
       if ((tr.kind === "dma_reclaim" || tr.kind === "price_above") && tr.min_vol_ratio == null) trigWarn = true;
     }
+    const trimBtn = (p.qty !== null && p.qty !== undefined && Number(p.qty) > 0)
+      ? el("button", {
+          class: "ghost-btn",
+          style: "padding:4px 8px;font-size:11px;",
+          text: "Trim",
+          onclick: async () => {
+            const rawPct = window.prompt(`Trim % of ${p.ticker} (current qty ${p.qty}):`, "25");
+            if (rawPct === null) return;
+            const pct = Number(rawPct);
+            if (!Number.isFinite(pct) || pct <= 0 || pct > 100) return toast("Invalid trim %", "err");
+            const rawPx = window.prompt(`Trim price for ${p.ticker}:`, String(p.last_ltp || ""));
+            if (rawPx === null) return;
+            const px = Number(rawPx);
+            if (!Number.isFinite(px) || px <= 0) return toast("Invalid price", "err");
+            try {
+              await api(`/api/bench/${encodeURIComponent(p.ticker)}/action`, {
+                method: "POST",
+                body: JSON.stringify({ action: "trim", trim_pct: pct, price: px, rule_key: "manual_trim", note: "manual trim", confirm: true }),
+              });
+              toast(`Trimmed ${p.ticker} ${pct}%`, "ok");
+              renderBenchView();
+            } catch (e) { toast(e.message, "err"); }
+          },
+        })
+      : null;
+    const ackBtn = p.thesis_id
+      ? el("button", {
+          class: "ghost-btn",
+          style: "padding:4px 8px;font-size:11px;",
+          text: "Ack Thesis",
+          onclick: async () => {
+            const note = window.prompt(`Ack thesis ${p.thesis_id}:`, "reviewed") ?? "";
+            try {
+              await api(`/api/bench/${encodeURIComponent(p.ticker)}/action`, {
+                method: "POST",
+                body: JSON.stringify({ action: "ack", note, confirm: true }),
+              });
+              toast("Thesis acknowledged", "ok");
+              renderBenchView();
+            } catch (e) { toast(e.message, "err"); }
+          },
+        })
+      : null;
     const rowErr = p.data_status && p.data_status !== "OK";
+    const thesisFlags = (p.thesis_flags || []).slice(0, 3);
     const flagsBox = el("div", { class: "badges-row", style: "margin:0;" }, [
+      p.thesis_status ? el("span", { class: `badge ${badgeClassForThesisStatus(p.thesis_status)}`, style: "font-size:10px;", text: `TH:${p.thesis_status}` }) : null,
+      ...thesisFlags.map((f) => el("span", { class: "badge amber", style: "font-size:10px;", text: f })),
       ...(p.flags || []).slice(0, 3).map((f) => el("span", { class: "badge amber", style: "font-size:10px;", text: f })),
       rowErr ? el("span", { class: "badge rose", style: "font-size:10px;", text: p.data_status }) : null,
-      trigWarn ? el("span", { class: "badge amber", style: "font-size:10px;", text: trigTxt }) : (trigTxt !== "—" ? el("span", { class: "badge", style: "font-size:10px;", text: trigTxt }) : null),
+      trigWarn ? el("span", { class: "badge amber", style: "font-size:10px;", text: trigTxt }) : (trigTxt !== "-" ? el("span", { class: "badge", style: "font-size:10px;", text: trigTxt }) : null),
     ]);
     tb.appendChild(el("tr", { class: rowErr ? "row-error" : "" }, [
       el("td", {}, el("button", { class: "ticker-link", style: "font-size:12.5px;", text: p.ticker, onclick: () => { state.activeTicker = p.ticker; switchView("dossier"); } })),
@@ -1199,13 +1292,203 @@ async function renderBenchView() {
       el("td", { class: "mono", text: p.rsi_14 != null ? Number(p.rsi_14).toFixed(1) : "—" }),
       el("td", { class: "mono", text: retCall }),
       el("td", {}, flagsBox),
-      el("td", {}, el("div", { class: "row", style: "gap:4px;" }, [resBtn, buyBtn, sellBtn, auditBtn, noteBtn, hzSel, archBtn, histBtn])),
+      el("td", {}, el("div", { class: "row", style: "gap:4px;" }, [resBtn, buyBtn, sellBtn, trimBtn, ackBtn, auditBtn, noteBtn, hzSel, archBtn, histBtn].filter(Boolean))),
     ]));
   }
   host.appendChild(el("div", { class: "table-wrap", style: "margin-top:14px;" }, el("table", {}, [
     el("thead", {}, el("tr", {}, ["Ticker", "State", "Grade/Hz", "LTP", "RSI", "vs Call", "Flags", "Actions"].map((h) => el("th", { text: h })))),
     tb,
   ])));
+}
+
+// ---------------------------------------------------------------------------
+// 2c. THESES & SELL STATE VIEW (probabilistic thesis registry, HITL only)
+// ---------------------------------------------------------------------------
+async function renderThesesView() {
+  const host = document.getElementById("view-theses");
+  clear(host);
+  host.appendChild(el("div", { class: "muted", text: "Loading Theses & Sell State..." }));
+  const qs = state.thesesStatusFilter ? `?status=${encodeURIComponent(state.thesesStatusFilter)}` : "";
+  let data;
+  try {
+    data = await api(`/api/theses${qs}`);
+  } catch (err) {
+    clear(host);
+    host.appendChild(el("div", { class: "card", text: `Theses unavailable: ${err.message}` }));
+    return;
+  }
+  clear(host);
+  const list = data.theses || [];
+  const counts = (data.counts || {}).by_status || {};
+  host.appendChild(el("div", { class: "grid-4" }, [
+    makeStat("Theses", String(list.length), Object.entries(counts).map(([k, v]) => `${k}:${v}`).join(" | ") || "No theses yet"),
+    makeStat("On Track", String(counts.ON_TRACK || 0), "healthy thesis"),
+    makeStat("Watch / Trim", `${counts.WATCH || 0} / ${counts.TRIM || 0}`, "2-bar hysteresis / hard price rules"),
+    makeStat("Exit / Broken", `${counts.EXIT || 0} / ${counts.THESIS_BROKEN || 0}`, "HITL suggestions only - never auto-traded"),
+  ]));
+  if (Array.isArray(data.errors) && data.errors.length) {
+    const b = renderErrorBanner(data.errors, "Theses Error");
+    if (b) host.appendChild(b);
+  }
+  const filterSel = el("select", {}, [
+    el("option", { value: "", text: "All statuses" }),
+    ...["ACTIVE", "ON_TRACK", "WATCH", "TRIM", "EXIT", "THESIS_BROKEN", "TIME_STOP", "ROTATE", "ARCHIVED"].map((s) => el("option", { value: s, text: s })),
+  ]);
+  filterSel.value = state.thesesStatusFilter;
+  filterSel.addEventListener("change", () => {
+    state.thesesStatusFilter = filterSel.value;
+    renderThesesView();
+  });
+  host.appendChild(el("div", { class: "card", style: "margin-top:12px;" }, [
+    el("div", { class: "between" }, [
+      el("strong", { text: "Theses & Sell State (HITL only)" }),
+      el("div", { class: "row" }, [filterSel, el("button", { class: "ghost-btn", text: "Refresh", onclick: () => renderThesesView() })]),
+    ]),
+    el("div", { class: "muted", style: "font-size:12px;margin-top:4px;", text: "Deterministic tracker suggestions never execute automatically. Explicit confirm=true is required for trim, ack, note, or override." }),
+  ]));
+  const listHost = el("div", { style: "margin-top:12px;" });
+  const detailHost = el("div", { style: "margin-top:12px;" });
+  host.appendChild(listHost);
+  host.appendChild(detailHost);
+  if (!list.length) {
+    listHost.appendChild(el("div", { class: "card empty", text: "No theses match this filter. Run a scan or create from a local evaluation." }));
+    return;
+  }
+  async function loadThesisDetail(id) {
+    clear(detailHost);
+    detailHost.appendChild(el("div", { class: "muted", text: "Loading thesis detail..." }));
+    let d;
+    try {
+      d = await api(`/api/theses/${encodeURIComponent(id)}`);
+    } catch (e) {
+      clear(detailHost);
+      detailHost.appendChild(el("div", { class: "card", text: `Detail unavailable: ${e.message}` }));
+      return;
+    }
+    clear(detailHost);
+    const t = d.thesis || {};
+    const pos = d.position || {};
+    const kids = [
+      el("div", { class: "between" }, [
+        el("strong", { text: `${t.ticker || ""} - ${t.stock_name || ""} (${t.status || ""})` }),
+        el("span", { class: "mono muted", text: `${t.thesis_id || ""} v${t.version || 1}` }),
+      ]),
+      el("div", { style: "margin-top:6px;", text: t.key_thesis || "" }),
+      el("div", { class: "muted", style: "font-size:12px;margin-top:4px;", text: t.variant_perception || "" }),
+    ];
+    const scTable = el("tbody");
+    for (const sc of (d.scenarios || [])) {
+      scTable.appendChild(el("tr", {}, [
+        el("td", { class: "mono", text: sc.name || "" }),
+        el("td", { class: "mono", text: `${Number(sc.probability || 0).toFixed(1)}%` }),
+        el("td", { class: "mono", text: sc.target != null ? Number(sc.target).toFixed(2) : "-" }),
+        el("td", { text: sc.thesis_trigger || "" }),
+      ]));
+    }
+    kids.push(el("div", { class: "table-wrap", style: "margin-top:10px;" }, el("table", {}, [
+      el("thead", {}, el("tr", {}, ["Scenario", "Prob", "Target", "Trigger"].map((h) => el("th", { text: h })))),
+      scTable,
+    ])));
+    kids.push(el("div", { style: "margin-top:8px;" }, [
+      el("strong", { text: "KPIs" }),
+      el("div", { class: "badges-row" }, (d.kpis || []).map((k) => el("span", {
+        class: `badge ${k.status === "MET" ? "green" : k.status === "MISSED" ? "rose" : "amber"}`,
+        text: `${k.key}: ${k.status} (${k.target ?? "-"})`,
+      }))),
+    ]));
+    const ev = d.ev || {};
+    kids.push(el("div", { class: "muted", style: "font-size:12px;margin-top:8px;", text: `EV: ${ev.status || "INCOMPLETE"} | return ${ev.ev_return_pct ?? "-"}% | excess ${ev.ev_excess_pct ?? "-"}% | confidence ${ev.ev_confidence || "-"} | Kelly cap ${ev.kelly_cap_weight_pct ?? "-"}%` }));
+    kids.push(el("div", { class: "muted", style: "font-size:12px;margin-top:4px;", text: `Position: qty ${pos.qty ?? "-"} | avg ${pos.avg_cost ?? "-"} | P&L ${pos.pnl_pct ?? "-"}% | alpha ${pos.alpha_since_entry_pct ?? "-"}% | flags ${(pos.thesis_flags || []).join(", ") || "none"}` }));
+    const hist = d.status_history || [];
+    if (hist.length) {
+      const hb = el("tbody");
+      for (const h of hist.slice(-8)) {
+        hb.appendChild(el("tr", {}, [
+          el("td", { class: "mono", text: String(h.created_at || "").slice(0, 16) }),
+          el("td", { text: `${h.from_status || ""} -> ${h.to_status || ""}` }),
+          el("td", { text: h.reason_code || "" }),
+          el("td", { text: h.reason_detail || "" }),
+        ]));
+      }
+      kids.push(el("div", { style: "margin-top:8px;" }, [
+        el("strong", { text: "Status History" }),
+        el("div", { class: "table-wrap" }, el("table", {}, hb)),
+      ]));
+    }
+    detailHost.appendChild(el("div", { class: "card", id: "thesis-detail-card" }, kids));
+  }
+  for (const t of list) {
+    const ev = t.ev || {};
+    const pos = t.position || {};
+    const trimSuggestion = (t.suggestions || []).find((s) => s.action === "TRIM");
+    const trimBtn = trimSuggestion && pos.tracked && Number(pos.qty) > 0
+      ? el("button", {
+          class: "ghost-btn",
+          style: "padding:4px 8px;font-size:11px;",
+          text: `Confirm Trim ${trimSuggestion.tranche_pct ?? 25}%`,
+          onclick: async () => {
+            const rawPx = window.prompt(`Trim price for ${t.ticker}:`, String(pos.last_ltp || ""));
+            if (rawPx === null) return;
+            const px = Number(rawPx);
+            if (!Number.isFinite(px) || px <= 0) return toast("Invalid price", "err");
+            try {
+              await api(`/api/bench/${encodeURIComponent(t.ticker)}/action`, {
+                method: "POST",
+                body: JSON.stringify({
+                  action: "trim",
+                  trim_pct: trimSuggestion.tranche_pct ?? 25,
+                  price: px,
+                  rule_key: trimSuggestion.rule_key || "manual_trim",
+                  detail_key: trimSuggestion.detail_key || "",
+                  note: trimSuggestion.detail || "confirmed trim suggestion",
+                  confirm: true,
+                }),
+              });
+              toast(`Trimmed ${t.ticker}`, "ok");
+              renderThesesView();
+            } catch (e) { toast(e.message, "err"); }
+          },
+        })
+      : null;
+    const card = el("div", { class: "card", style: "margin-bottom:10px;" }, [
+      el("div", { class: "between" }, [
+        el("div", {}, [
+          el("strong", { class: "mono", text: t.ticker || "" }),
+          el("span", { style: "margin-left:8px;", text: t.stock_name || "" }),
+          el("span", { class: `badge ${badgeClassForThesisStatus(t.status)}`, style: "margin-left:8px;", text: t.status || "UNKNOWN" }),
+        ]),
+        el("div", { class: "row" }, [
+          el("button", { class: "ghost-btn", style: "padding:4px 8px;font-size:11px;", text: "Detail", onclick: () => { state.activeThesisId = t.thesis_id; loadThesisDetail(t.thesis_id); } }),
+          el("button", {
+            class: "ghost-btn",
+            style: "padding:4px 8px;font-size:11px;",
+            text: "Ack",
+            onclick: async () => {
+              try {
+                await api(`/api/theses/${encodeURIComponent(t.thesis_id)}/action`, { method: "POST", body: JSON.stringify({ action: "ack", confirm: true, note: "Acknowledged in UI" }) });
+                toast("Acknowledged", "ok");
+                renderThesesView();
+              } catch (e) { toast(e.message, "err"); }
+            },
+          }),
+          trimBtn,
+        ].filter(Boolean)),
+      ]),
+      el("div", { style: "margin-top:6px;", text: t.key_thesis || "" }),
+      el("div", { class: "badges-row" }, [
+        el("span", { class: "badge sky", text: `EV ${ev.status === "INCOMPLETE" ? "unavailable (INCOMPLETE)" : `${ev.ev_return_pct ?? "-"}% / excess ${ev.ev_excess_pct ?? "-"}%`}` }),
+        el("span", { class: "badge", text: `conf ${ev.ev_confidence || "-"}` }),
+        el("span", { class: "badge", text: `TH ${t.status || "-"}${t.pending_status ? ` -> ${t.pending_status} (${t.streak})` : ""}` }),
+        pos.tracked ? el("span", { class: "badge", text: `qty ${pos.qty ?? "-"} | P&L ${pos.pnl_pct ?? "-"}%` }) : el("span", { class: "badge", text: "no tracked position" }),
+        t.next_catalyst ? el("span", { class: "badge amber", text: `catalyst: ${t.next_catalyst.description || t.next_catalyst.window || "pending"}` }) : null,
+        ...((t.suggestions || []).map((s) => el("span", { class: "badge rose", text: `${s.action} ${s.rule_key || ""}` }))),
+      ]),
+    ]);
+    listHost.appendChild(card);
+  }
+  if (state.activeThesisId && list.some((t) => t.thesis_id === state.activeThesisId)) {
+    loadThesisDetail(state.activeThesisId);
+  }
 }
 
 // ---------------------------------------------------------------------------
