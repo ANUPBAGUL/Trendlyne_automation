@@ -13,7 +13,7 @@ import re
 from typing import Any
 
 import config
-from tl_tools.core.rules import is_bfsi_company
+from tl_tools.core.rules import is_bfsi_company, is_cyclical_company
 
 _DEFAULT_REQUIRED_RETURN = 12.0
 _DEFAULT_HORIZON = 2
@@ -363,7 +363,12 @@ def compute_forensics(bundle: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _base_growth(x: dict[str, Any]) -> tuple[float | None, dict[str, float]]:
+def _base_growth(
+    x: dict[str, Any],
+    *,
+    is_cyclical: bool = False,
+    has_cyclical_flag: bool = False,
+) -> tuple[float | None, dict[str, Any]]:
     parts: list[tuple[float, float]] = []
     if x.get("pat_growth_annual_pct") is not None:
         parts.append((0.4, float(x["pat_growth_annual_pct"])))
@@ -374,9 +379,36 @@ def _base_growth(x: dict[str, Any]) -> tuple[float | None, dict[str, float]]:
     if not parts:
         return None, {}
     total_w = sum(w for w, _ in parts)
-    val = sum(w * g for w, g in parts) / total_w
-    val = _clamp(val, -15.0, float(getattr(config, "VALUATION_MAX_BASE_GROWTH_PCT", 30.0) or 30.0))
-    return round(val, 2), {"annual_pat": x.get("pat_growth_annual_pct"), "quarter_pat": x.get("pat_growth_quarter_pct"), "consensus_pat": x.get("consensus_pat_growth_pct")}
+    raw = sum(w * g for w, g in parts) / total_w
+    cfg_cap = float(getattr(config, "VALUATION_MAX_BASE_GROWTH_PCT", 22.0) or 22.0)
+    # Never extrapolate peak trailing growth flatly: shrink positive growth toward
+    # long-run nominal GDP / corporate earnings base rates (Mauboussin mean reversion).
+    # Negative growth is preserved honestly without upward shrinkage.
+    fade_applied = False
+    cyclical_haircut = False
+    if raw > 0.0:
+        if (is_cyclical or has_cyclical_flag) and raw > 12.0:
+            val = 0.35 * raw + 0.65 * 8.0
+            val = _clamp(val, -15.0, min(cfg_cap, 16.0))
+            cyclical_haircut = True
+            fade_applied = True
+        elif raw > 11.0:
+            # Smooth Mauboussin tanh fade toward nominal GDP (11%): strictly monotonic
+            # (no flat clamp ties between 40% and 106% growers), capped smoothly near 25%.
+            val = 11.0 + 14.0 * math.tanh((raw - 11.0) / 22.0)
+            fade_applied = True
+        else:
+            val = raw
+    else:
+        val = _clamp(raw, -15.0, min(cfg_cap, 22.0))
+    return round(val, 2), {
+        "raw_blended": round(raw, 2),
+        "fade_applied": fade_applied,
+        "cyclical_haircut": cyclical_haircut,
+        "annual_pat": x.get("pat_growth_annual_pct"),
+        "quarter_pat": x.get("pat_growth_quarter_pct"),
+        "consensus_pat": x.get("consensus_pat_growth_pct"),
+    }
 
 
 def compute_valuation(
@@ -440,7 +472,15 @@ def compute_valuation(
     if annual_pat is None and (eps is None or eps <= 0):
         missing.append("annual_pat_cr")
 
-    base_growth, growth_inputs = _base_growth(x)
+    b_raw = bundle if isinstance(bundle, dict) else {}
+    cyc_company = is_cyclical_company(b_raw.get("metrics"), b_raw.get("snapshot"))
+    cyc_flag = any(
+        isinstance(f, dict) and str(f.get("code") or "").upper() == "CYCLICAL_PEAK_RISK"
+        for f in (b_raw.get("red_flags") or [])
+    )
+    base_growth, growth_inputs = _base_growth(
+        x, is_cyclical=cyc_company, has_cyclical_flag=cyc_flag
+    )
     if base_growth is None:
         missing.append("pat_growth")
 
@@ -453,8 +493,11 @@ def compute_valuation(
         exit_base = None
     pe_min = float(getattr(config, "VALUATION_EXIT_PE_MIN", 8.0) or 8.0)
     pe_max = float(getattr(config, "VALUATION_EXIT_PE_MAX", 45.0) or 45.0)
+    # Never artificially expand a low-PE cyclical (e.g. 4.5x refiner) up to 8.0x in the base case
+    eff_pe_min = min(pe_pos, pe_min) if (pe_pos is not None and (cyc_company or cyc_flag or pe_pos < pe_min)) else pe_min
+    low_pe_no_expand = bool(exit_base is not None and pe_pos is not None and pe_pos < pe_min)
     if exit_base is not None:
-        exit_base = _clamp(float(exit_base), pe_min, pe_max)
+        exit_base = _clamp(float(exit_base), eff_pe_min, pe_max)
 
     peer: dict[str, Any] = {
         "pe_discount_pct": None,
@@ -487,6 +530,14 @@ def compute_valuation(
         "METHOD_LIMITATION: two-stage earnings-power proxy using PAT/PE; not a full FCFF DCF; FCF/cash conversion not verified.",
         "EXIT_MULTIPLE_ANCHORED_TO_CURRENT_OR_INDUSTRY_PE; scenario probabilities are policy priors, not statistically calibrated yet.",
     ]
+    if growth_inputs.get("cyclical_haircut"):
+        warnings.append(
+            f"CYCLICAL_GROWTH_HAIRCUT_APPLIED: raw {growth_inputs.get('raw_blended')}% faded to {base_growth}%."
+        )
+    if low_pe_no_expand:
+        warnings.append(
+            f"LOW_PE_NO_EXPANSION_FLOOR: kept exit PE floor at {eff_pe_min:.2f}x instead of expanding to {pe_min:.1f}x."
+        )
     if x.get("ocf_cr") is None:
         warnings.append("OCF_CAPEX_UNAVAILABLE: cash-flow DCF cannot be computed from current fields.")
 
@@ -530,9 +581,9 @@ def compute_valuation(
             bull_g = base_growth
         if bear_g > base_growth:
             bear_g = base_growth
-        bear_pe = _clamp(exit_base * 0.75, pe_min, pe_max)
-        base_pe = _clamp(exit_base, pe_min, pe_max)
-        bull_pe = _clamp(exit_base * 1.15, pe_min, pe_max)
+        bear_pe = _clamp(exit_base * 0.75, min(eff_pe_min, exit_base * 0.75), pe_max)
+        base_pe = _clamp(exit_base, eff_pe_min, pe_max)
+        bull_pe = _clamp(exit_base * 1.15, eff_pe_min, pe_max)
         growths = {"bear": round(bear_g, 2), "base": round(base_growth, 2), "bull": round(bull_g, 2)}
         exit_pes = {"bear": round(bear_pe, 2), "base": round(base_pe, 2), "bull": round(bull_pe, 2)}
         non_finite = False

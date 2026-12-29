@@ -183,7 +183,21 @@ def test_valuation_scenarios_peer_relative_reverse_growth_and_insufficient():
         snapshot={"url": "https://trendlyne.com/equity/1/PGHL/x/", "snapshot_status": "ok", "upstox_tech": {"ltp": 100.0}},
     )
     v_cheap = valuation.compute_valuation(cheap)
-    assert v_cheap["verdict"] == "UNDERVALUED" and v_cheap["expected_upside_pct"] > 0
+    # With Mauboussin growth fade and zero base-case PE expansion, modest growth at
+    # 8x sits honestly positive in PV excess (>0% above 12% cost of equity).
+    assert v_cheap["expected_upside_pct"] > 5.0
+    assert v_cheap["verdict"] in ("UNDERVALUED", "FAIRLY_VALUED")
+    very_cheap = _bundle(
+        metrics={**_bundle()["metrics"], "PE TTM": 10.0, "Industry PE TTM": 20.0, "PAT YoY Gr  FY%": 50.0, "PAT YoY Gr  Qtr%": 45.0, "ROE Ann  %": 28.0},
+        financials={**_bundle()["financials"], "annual_pat_yoy_pct": 50.0, "pat_yoy_pct": 45.0},
+        snapshot={"url": "https://trendlyne.com/equity/1/PGHL/x/", "snapshot_status": "ok", "upstox_tech": {"ltp": 100.0}},
+    )
+    v_very_cheap = valuation.compute_valuation(very_cheap)
+    assert v_very_cheap["expected_upside_pct"] >= 15.0
+    assert v_very_cheap["verdict"] in ("UNDERVALUED", "FAIRLY_VALUED")
+    # Over a 3Y compounding horizon, the faded 24% grower at 10x (half industry PE) clears the 20% MoS bar
+    v_3y = valuation.compute_valuation(very_cheap, horizon_years=3)
+    assert v_3y["verdict"] == "UNDERVALUED" and v_3y["expected_upside_pct"] >= 20.0
 
     expensive = _bundle(
         metrics={**_bundle()["metrics"], "PE TTM": 60.0, "Industry PE TTM": 25.0, "PAT YoY Gr  FY%": -10.0, "PAT YoY Gr  Qtr%": -12.0},

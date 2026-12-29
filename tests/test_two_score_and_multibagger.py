@@ -13,7 +13,7 @@ import config
 from tl_tools.core import scoring, universe
 
 
-def _compounder_bundle(*, rsi=29.0, pct50=-12.0, pct200=-6.0, rs1m=-7.0, mom=32.0, flags=None, mcap=3500.0):
+def _compounder_bundle(*, rsi=29.0, pct50=-12.0, pct200=-6.0, rs1m=-7.0, mom=32.0, flags=None, mcap=3500.0, entry_timing="WAIT"):
     return {
         "metrics": {
             "Durability Score": 85,
@@ -46,12 +46,12 @@ def _compounder_bundle(*, rsi=29.0, pct50=-12.0, pct200=-6.0, rs1m=-7.0, mom=32.
         "valuation": {"status": "OK", "verdict": "UNDERVALUED", "scenarios": [{"name": "base", "fair_value": 640.0}]},
         "forensics": {"status": "OK", "has_critical": False, "flags": []},
         "red_flags": list(flags or []),
-        "classification": {"entry_timing": "WAIT", "track": "long_term"},
+        "classification": {"entry_timing": entry_timing, "track": "long_term"},
     }
 
 
 def test_business_and_timing_scores_are_orthogonal():
-    b_calm = _compounder_bundle(rsi=58.0, pct50=4.0, pct200=12.0, rs1m=6.0, mom=75.0)
+    b_calm = _compounder_bundle(rsi=58.0, pct50=4.0, pct200=12.0, rs1m=6.0, mom=75.0, entry_timing="READY")
     b_drop = _compounder_bundle(
         rsi=27.0, pct50=-15.0, pct200=-10.0, rs1m=-9.0, mom=28.0,
         flags=[{"code": "FALLING_KNIFE", "severity": "warning"}],
@@ -85,7 +85,7 @@ def test_grade_a_pullback_lands_in_core_watch_not_skip():
 
 
 def test_weak_business_strong_trend_is_tactical_swing_only():
-    b = _compounder_bundle(rsi=58.0, pct50=5.0, pct200=12.0, rs1m=6.0, mom=76.0)
+    b = _compounder_bundle(rsi=58.0, pct50=5.0, pct200=12.0, rs1m=6.0, mom=76.0, entry_timing="READY")
     b["metrics"].update({"Durability Score": 32, "ROE Annual %": 5.0, "ROCE Annual %": 6.0, "PE TTM": 90.0, "Valuation Score": 22})
     b["valuation"] = {"status": "OK", "verdict": "OVERVALUED"}
     q = scoring.compute_quant_score(b, regime={"stance": "RISK_ON"}, horizon="long_term")

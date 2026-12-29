@@ -409,7 +409,8 @@ def compute_business_score(bundle: dict[str, Any]) -> dict[str, Any]:
         v_vals.append(1.0 - _lin(pe, 10.0, 60.0))
     verdict = str(val_mod.get("verdict") or "").upper()
     if verdict == "UNDERVALUED":
-        v_vals.append(0.9)
+        # Do not let a proxy valuation override an explicitly expensive Trendlyne Valuation Score (<40)
+        v_vals.append(0.45 if (val_s is not None and val_s < 40.0) else 0.85)
     elif verdict == "FAIRLY_VALUED":
         v_vals.append(0.55)
     elif verdict == "OVERVALUED":
@@ -452,12 +453,25 @@ def compute_business_score(bundle: dict[str, Any]) -> dict[str, Any]:
     score = int(round(max(0.0, min(100.0, raw - penalty))))
     grade = "A" if score >= 75 else ("B" if score >= 60 else ("C" if score >= 45 else "D"))
     ownable = bool(score >= 65 and not has_fund_crit)
+    # Surface transparent disagreement when absolute business_score diverges from sector-relative Q/V axes
+    sector_note = ""
+    axes = bundle.get("scorecard_axes") if isinstance(bundle.get("scorecard_axes"), dict) else {}
+    q_ax = _to_float((axes.get("quality") or {}).get("score") if isinstance(axes.get("quality"), dict) else axes.get("quality"))
+    v_ax = _to_float((axes.get("valuation") or {}).get("score") if isinstance(axes.get("valuation"), dict) else axes.get("valuation"))
+    qv_vals = [x for x in (q_ax, v_ax) if x is not None]
+    if qv_vals:
+        qv_avg = sum(qv_vals) / len(qv_vals)
+        if score - qv_avg >= 25.0:
+            q_txt = f"{q_ax:.0f}" if q_ax is not None else "-"
+            v_txt = f"{v_ax:.0f}" if v_ax is not None else "-"
+            sector_note = f"SECTOR_DISAGREEMENT: biz={score} vs Q={q_txt}/V={v_txt}"
     return {
         "score": score,
         "grade": grade,
         "coverage_pct": round(total_w * 100.0, 1),
         "ownable": ownable,
         "has_fundamental_blocker": has_fund_crit,
+        "sector_note": sector_note,
         "components": {k: round(v * 100.0, 1) for k, v in parts.items()},
     }
 
@@ -528,10 +542,14 @@ def compute_timing_score(
     if str(reg_d.get("stance") or "").upper() == "RISK_OFF" or str(reg_d.get("tape_1d") or "").upper() == "RISK_OFF":
         penalty += 10.0
     score = int(round(max(0.0, min(100.0, raw - penalty))))
+    cls_timing = str((bundle.get("classification") or {}).get("entry_timing") or "").strip().upper()
     if "FALLING_KNIFE" in flag_codes or (pct200 is not None and pct200 < 0 and rs1m is not None and rs1m < -5.0):
         label = "BROKEN"
     elif rsi is not None and rsi >= 72.0:
         label = "EXTENDED"
+    elif cls_timing in ("WAIT", "FALLING_KNIFE"):
+        # Never contradict rules.py entry_timing=WAIT/FALLING_KNIFE with READY on the same card
+        label = "WAIT"
     elif score >= 62:
         label = "READY"
     else:
@@ -673,16 +691,30 @@ def assess_multibagger_profile(bundle: dict[str, Any]) -> dict[str, Any]:
     else:
         failed.append("illiquid<2Cr_day")
 
-    # Score reflects met / total evaluated criteria (0-100)
-    total_eval = len(met) + len([f for f in failed if f != "HARD_BLOCKER"])
-    score = int(round((len(met) / total_eval) * 100.0)) if total_eval > 0 else 0
-    if has_hard_block:
+    val_verdict = str(val_mod.get("verdict") or "").upper()
+    val_upside = _to_float(val_mod.get("expected_upside_pct"))
+    neg_upside = bool(val_verdict == "OVERVALUED" or (val_upside is not None and val_upside <= 0.0))
+    if neg_upside:
+        failed.append("negative_valuation_upside")
+
+    # Score divides by ALL 8 core criteria so missing growth/data LOWERS the score
+    # instead of inflating 6/6 into a fake 100/100!
+    score = int(round((len(met) / 8.0) * 100.0))
+    growth_both_present = (rev_yoy is not None) and (pat_yoy is not None)
+    growth_any_present = (rev_yoy is not None) or (pat_yoy is not None)
+    if has_hard_block or neg_upside:
         candidate = False
         tier = "NOT_MULTIBAGGER"
-    elif len(met) >= 6 and len(failed) == 0:
+    elif growth_both_present and len(met) >= 6 and len(failed) == 0:
         candidate = True
         tier = "HIGH_CONVICTION_SEED"
-    elif len(met) >= 5 and len(failed) <= 1 and "mega_cap_lower_runway" not in failed and "illiquid<2Cr_day" not in failed:
+    elif (
+        growth_any_present
+        and len(met) >= 5
+        and len(failed) <= 1
+        and "mega_cap_lower_runway" not in failed
+        and "illiquid<2Cr_day" not in failed
+    ):
         candidate = True
         tier = "WATCH_COMPOUNDER"
     else:
@@ -993,6 +1025,7 @@ def compute_quant_score(
         "business_score": business["score"],
         "business_grade": business["grade"],
         "business_ownable": business["ownable"],
+        "business_sector_note": business.get("sector_note", ""),
         "timing_score": timing_obj["score"],
         "timing_label": timing_obj["label"],
         "two_score_bucket": two_bucket,
@@ -1285,9 +1318,14 @@ def apply_quant_layer(
     item["business_score"] = q["business_score"]
     item["business_grade"] = q["business_grade"]
     item["business_ownable"] = q["business_ownable"]
+    item["business_sector_note"] = q.get("business_sector_note", "")
     item["timing_score"] = q["timing_score"]
     item["timing_label"] = q["timing_label"]
-    item["two_score_bucket"] = q["two_score_bucket"]
+    # Keep ACT_NOW consistent with execution discipline: breached entry zones belong on CORE_WATCH
+    eff_bucket = q["two_score_bucket"]
+    if eff_bucket == "ACT_NOW" and str((item.get("entry_discipline") or {}).get("status") or "").upper() == "WAIT_ENTRY_ZONE_BREACHED":
+        eff_bucket = "CORE_WATCH"
+    item["two_score_bucket"] = eff_bucket
     item["consensus_reference"] = plan.get("consensus_reference")
     item["consensus_gap_pct"] = plan.get("consensus_gap_pct")
     item["multibagger_profile"] = assess_multibagger_profile(bundle)

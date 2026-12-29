@@ -1859,6 +1859,8 @@ def format_markdown_report(state: ResearchState, execution_logs: list[str] | Non
                     _cg = item.get("consensus_gap_pct")
                     _cg_txt = f" ({_cg:+.1f}%)" if isinstance(_cg, (int, float)) else ""
                     _ts_bits.append(f"Consensus Ref {item['consensus_reference']}{_cg_txt} [expectations only]")
+                if item.get("business_sector_note"):
+                    _ts_bits.append(f"[{item['business_sector_note']}]")
                 lines.append("- **Two-Score**: " + " | ".join(_ts_bits))
                 if _mb.get("candidate"):
                     lines.append(
@@ -4256,6 +4258,11 @@ def build_graph(
                         gaps.append(f"Critic review missing for finalist(s): {', '.join(sorted(missing_critic))}.")
                         logs.append(f"[critic] Missing assessments for {len(missing_critic)} finalist(s) - capped")
                     logs.append(_llm_usage_log_line("critic", c_stats, c_tracker))
+                    if c_stats.get("error_types"):
+                        _cerr = ",".join(str(x) for x in (c_stats.get("error_types") or [])[:3])
+                        _warn_txt = f"CROSS_PROVIDER_DEGRADED: critic primary error ({_cerr}) triggered fallback; verify independence."
+                        gaps.append(_warn_txt)
+                        logs.append(f"[critic] {_warn_txt}")
                     logs.append(f"[critic] Red-teamed {len(critic_reviews)} finalist(s)")
                 except Exception as exc:
                     critic_unavailable_tickers.update(finalist_tickers)
