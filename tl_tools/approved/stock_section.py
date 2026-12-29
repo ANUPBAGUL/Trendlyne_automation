@@ -587,8 +587,138 @@ def parse_delivery_analysis_rows(table_rows: list[list[str]], *, max_chars: int 
     return out
 
 
-def parse_consensus_estimates_text(body_text: str, *, max_chars: int = 900) -> dict[str, Any]:
-    """Parse Trendlyne Forecaster consensus target, rating & growth estimates (verified live on BHARTIARTL 2026-12-28)."""
+_FORECASTER_METRIC_MAP: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("revenue_cr", re.compile(r"\brevenue\b", re.I)),
+    ("cash_eps", re.compile(r"\bcash\s+eps\b", re.I)),
+    ("eps", re.compile(r"\beps\b", re.I)),
+    ("pat_cr", re.compile(r"\b(?:net\s+income|net\s+profit)\b", re.I)),
+    ("ebitda_cr", re.compile(r"\bebitda\b", re.I)),
+    ("ebit_cr", re.compile(r"\bebit\b", re.I)),
+    ("fcf_cr", re.compile(r"\bfree\s+cash\s+flow\b", re.I)),
+    ("capex_cr", re.compile(r"\bcapital\s+expenditure\b", re.I)),
+    ("dps", re.compile(r"\bdividend\s+per\s+share\b", re.I)),
+)
+
+
+def parse_forecaster_tables(tables: list[dict[str, Any]] | None) -> dict[str, Any]:
+    """Parse Trendlyne Forecaster FY26/FY27/FY28E tables (verified live on PGHL 2026-12-30).
+
+    Each input entry is ``{"heading": str, "rows": list[list[str]]}``.
+    Returns ``{"series": {metric: {FY26: {avg, high, low, analysts, dispersion_pct}}}, "summary_metrics": {...}}``.
+    """
+    def _fc_float(raw: Any) -> float | None:
+        s = str(raw or "").replace(",", "").replace("₹", "").replace("%", "").strip()
+        if not s or s in ("-", "--", "N/A", "NA"):
+            return None
+        try:
+            v = float(s)
+        except ValueError:
+            return None
+        return v if (v == v and abs(v) != float("inf")) else None
+
+    series: dict[str, dict[str, dict[str, Any]]] = {}
+    for tbl in tables or []:
+        if not isinstance(tbl, dict):
+            continue
+        heading = str(tbl.get("heading") or "").strip()
+        rows = tbl.get("rows") or []
+        if not heading or not rows:
+            continue
+        metric_key = None
+        for mk, pat in _FORECASTER_METRIC_MAP:
+            if pat.search(heading):
+                metric_key = mk
+                break
+        if not metric_key or metric_key in series:
+            continue
+        header = [str(c or "").strip() for c in rows[0]]
+        fy_cols: list[tuple[int, str]] = []
+        for idx, cell in enumerate(header):
+            m_fy = re.search(r"\b(FY\s*\d{2,4})\b", cell, re.I)
+            if m_fy:
+                fy_cols.append((idx, re.sub(r"\s+", "", m_fy.group(1).upper())))
+        if not fy_cols:
+            continue
+        parsed_by_fy: dict[str, dict[str, Any]] = {fy: {} for _, fy in fy_cols}
+        for r in rows[1:]:
+            if not r:
+                continue
+            label = str(r[0] or "").strip().lower()
+            field = None
+            if "avg" in label:
+                field = "avg"
+            elif "high" in label:
+                field = "high"
+            elif "low" in label:
+                field = "low"
+            elif "analyst" in label:
+                field = "analysts"
+            if not field:
+                continue
+            for col_idx, fy in fy_cols:
+                if col_idx >= len(r):
+                    continue
+                val = _fc_float(r[col_idx])
+                if val is not None:
+                    parsed_by_fy[fy][field] = int(val) if field == "analysts" else round(val, 2)
+        clean_fy: dict[str, dict[str, Any]] = {}
+        for fy, d in parsed_by_fy.items():
+            if not d:
+                continue
+            avg, hi, lo = d.get("avg"), d.get("high"), d.get("low")
+            if avg is not None and avg != 0 and hi is not None and lo is not None and hi >= lo:
+                d["dispersion_pct"] = round(((hi - lo) / abs(avg)) * 100.0, 1)
+            clean_fy[fy] = d
+        if clean_fy:
+            series[metric_key] = clean_fy
+
+    summary_metrics: dict[str, Any] = {}
+    eps_map = series.get("eps") or {}
+    eps_fys = sorted(eps_map.keys())
+    if eps_fys:
+        if len(eps_fys) >= 1 and eps_map[eps_fys[0]].get("avg") is not None:
+            summary_metrics["fy1_label"] = eps_fys[0]
+            summary_metrics["fy1_eps"] = eps_map[eps_fys[0]]["avg"]
+        if len(eps_fys) >= 2 and eps_map[eps_fys[1]].get("avg") is not None:
+            summary_metrics["fy2_label"] = eps_fys[1]
+            summary_metrics["fy2_eps"] = eps_map[eps_fys[1]]["avg"]
+            if eps_map[eps_fys[1]].get("dispersion_pct") is not None:
+                summary_metrics["eps_dispersion_pct"] = eps_map[eps_fys[1]]["dispersion_pct"]
+        if len(eps_fys) >= 3 and eps_map[eps_fys[2]].get("avg") is not None:
+            summary_metrics["fy3_label"] = eps_fys[2]
+            summary_metrics["fy3_eps"] = eps_map[eps_fys[2]]["avg"]
+        # Compute forward EPS CAGR across widest positive span
+        pos_eps = [(fy, eps_map[fy]["avg"]) for fy in eps_fys if (eps_map[fy].get("avg") or 0) > 0]
+        if len(pos_eps) >= 2:
+            span = len(pos_eps) - 1
+            cagr = ((pos_eps[-1][1] / pos_eps[0][1]) ** (1.0 / span) - 1.0) * 100.0
+            summary_metrics["eps_fwd_cagr_pct"] = round(cagr, 1)
+
+    target_fy = summary_metrics.get("fy2_label")
+    for mk, out_k in (
+        ("revenue_cr", "fy2_revenue_cr"),
+        ("pat_cr", "fy2_pat_cr"),
+        ("ebitda_cr", "fy2_ebitda_cr"),
+        ("fcf_cr", "fy2_fcf_cr"),
+        ("capex_cr", "fy2_capex_cr"),
+    ):
+        m_data = series.get(mk) or {}
+        if not m_data:
+            continue
+        pick_fy = target_fy if (target_fy and target_fy in m_data) else sorted(m_data.keys())[0]
+        if m_data[pick_fy].get("avg") is not None:
+            summary_metrics[out_k] = m_data[pick_fy]["avg"]
+
+    return {"series": series, "summary_metrics": summary_metrics}
+
+
+def parse_consensus_estimates_text(
+    body_text: str,
+    *,
+    tables: list[dict[str, Any]] | None = None,
+    max_chars: int = 900,
+) -> dict[str, Any]:
+    """Parse Trendlyne Forecaster consensus target, rating & FY26-FY28E tables."""
     txt = re.sub(r"\s+", " ", body_text or "").strip()
     if re.search(r"subscribe to view|upgrade to pro|unlock this feature", txt, re.I):
         return {"section": "consensus", "status": "unavailable", "summary": "Consensus page paywalled"}
@@ -619,6 +749,10 @@ def parse_consensus_estimates_text(body_text: str, *, max_chars: int = 900) -> d
     if m_miss:
         metrics["eps_misses"] = f"{m_miss.group(1)}/{m_miss.group(2)}y"
 
+    fwd = parse_forecaster_tables(tables) if tables else {"series": {}, "summary_metrics": {}}
+    if fwd["summary_metrics"]:
+        metrics.update(fwd["summary_metrics"])
+
     if not metrics:
         return {"section": "consensus", "status": "empty", "metrics": {}, "summary": "No consensus estimates found"}
 
@@ -628,6 +762,10 @@ def parse_consensus_estimates_text(body_text: str, *, max_chars: int = 900) -> d
     if "target_price" in metrics:
         up_s = f" ({metrics['upside_pct']:+.1f}%)" if "upside_pct" in metrics else ""
         bits.append(f"Tgt ₹{metrics['target_price']:.0f}{up_s}")
+    if "fy2_eps" in metrics:
+        bits.append(f"{metrics.get('fy2_label', 'FY2')} EPS ₹{metrics['fy2_eps']}")
+    if "fy2_fcf_cr" in metrics:
+        bits.append(f"FCF ₹{metrics['fy2_fcf_cr']:.0f}Cr")
     if "rev_growth_est_pct" in metrics:
         bits.append(f"RevEst {metrics['rev_growth_est_pct']:+.1f}%")
     if "pat_growth_est_pct" in metrics:
@@ -641,6 +779,8 @@ def parse_consensus_estimates_text(body_text: str, *, max_chars: int = 900) -> d
         "metrics": metrics,
         "summary": " | ".join(bits)[:240],
     }
+    if fwd["series"]:
+        out["forward_estimates"] = fwd["series"]
     out["char_count"] = len(json.dumps(out, ensure_ascii=False))
     return out
 
@@ -792,7 +932,25 @@ def fetch_stock_section(
             }""")
             data = parse_delivery_analysis_rows(rows or [])
         elif section == "consensus":
-            data = parse_consensus_estimates_text(page.inner_text("body") or "")
+            fc_tables = page.evaluate("""() => {
+                return [...document.querySelectorAll('table')].slice(0, 14).map(t => {
+                    let p = t.parentElement;
+                    let heading = '';
+                    for (let k = 0; k < 4 && p; k++) {
+                        const h = p.querySelector('h1,h2,h3,h4,h5,.fs-medium,.fw-600,.table-heading');
+                        if (h && h.innerText.trim()) {
+                            heading = h.innerText.trim().replace(/\\s+/g, ' ').slice(0, 80);
+                            break;
+                        }
+                        p = p.parentElement;
+                    }
+                    const rows = [...t.querySelectorAll('tr')].slice(0, 8).map(r =>
+                        [...r.querySelectorAll('th,td')].slice(0, 8).map(c => (c.innerText || '').trim().replace(/\\s+/g, ' '))
+                    );
+                    return {heading, rows};
+                });
+            }""")
+            data = parse_consensus_estimates_text(page.inner_text("body") or "", tables=fc_tables or [])
         elif section == "insider_sast":
             rows = page.evaluate("""() => {
                 return [...document.querySelectorAll('table tbody tr')]

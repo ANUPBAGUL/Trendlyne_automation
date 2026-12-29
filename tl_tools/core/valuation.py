@@ -223,6 +223,12 @@ def extract_fundamental_inputs(bundle: dict[str, Any]) -> dict[str, Any]:
         "consensus_rating": str(cons.get("rating") or ""),
         "consensus_analyst_count": _num(cons.get("analyst_count")),
         "consensus_pat_growth_pct": _num(cons.get("pat_growth_est_pct")),
+        "forward_fy2_eps": _num(cons.get("fy2_eps")),
+        "forward_fy2_label": str(cons.get("fy2_label") or ""),
+        "forward_eps_cagr_pct": _num(cons.get("eps_fwd_cagr_pct")),
+        "forward_eps_dispersion_pct": _num(cons.get("eps_dispersion_pct")),
+        "forward_fcf_cr": _num(cons.get("fy2_fcf_cr")),
+        "forward_capex_cr": _num(cons.get("fy2_capex_cr")),
         "consensus_rev_growth_pct": _num(cons.get("rev_growth_est_pct")),
         "sector": sector,
         "industry": industry,
@@ -376,6 +382,8 @@ def _base_growth(
         parts.append((0.3, float(x["pat_growth_quarter_pct"])))
     if x.get("consensus_pat_growth_pct") is not None:
         parts.append((0.3, float(x["consensus_pat_growth_pct"])))
+    if x.get("forward_eps_cagr_pct") is not None:
+        parts.append((0.35, float(x["forward_eps_cagr_pct"])))
     if not parts:
         return None, {}
     total_w = sum(w for w, _ in parts)
@@ -677,6 +685,12 @@ def compute_valuation(
         "reverse_implied_growth_pct": implied_growth,
         "base_growth_pct": base_growth,
         "growth_gap_pp": growth_gap,
+        "forward_pe": round(ltp / x["forward_fy2_eps"], 2) if (ltp and ltp > 0 and x.get("forward_fy2_eps") and x["forward_fy2_eps"] > 0) else None,
+        "forward_fy2_label": x.get("forward_fy2_label") or "",
+        "forward_fcf_cr": x.get("forward_fcf_cr"),
+        "forward_capex_cr": x.get("forward_capex_cr"),
+        "forward_fcf_yield_pct": round((x["forward_fcf_cr"] / mcap) * 100.0, 2) if (x.get("forward_fcf_cr") is not None and mcap and mcap > 0) else None,
+        "forward_eps_dispersion_pct": x.get("forward_eps_dispersion_pct"),
         "scenarios": scenarios,
         "expected_value": expected_value,
         "expected_upside_pct": expected_upside,
