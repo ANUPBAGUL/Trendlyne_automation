@@ -1348,6 +1348,55 @@ async function renderThesesView() {
   ]));
   const listHost = el("div", { style: "margin-top:12px;" });
   const detailHost = el("div", { style: "margin-top:12px;" });
+  const eventsTicker = el("input", { type: "text", placeholder: "Ticker (optional)", style: "min-width:140px;" });
+  const eventsSince = el("input", { type: "date" });
+  const eventsOut = el("div", { style: "margin-top:8px;" });
+  const eventsBtn = el("button", {
+    class: "ghost-btn",
+    text: "Load Event Timeline",
+    onclick: async () => {
+      clear(eventsOut);
+      const q = new URLSearchParams();
+      if (eventsTicker.value.trim()) q.set("ticker", eventsTicker.value.trim().toUpperCase());
+      if (eventsSince.value) q.set("since", eventsSince.value);
+      q.set("limit", "50");
+      try {
+        const ed = await api(`/api/events?${q.toString()}`);
+        if (Array.isArray(ed.errors) && ed.errors.length) {
+          eventsOut.appendChild(el("div", { class: "muted", text: `Errors: ${ed.errors.join("; ")}` }));
+        }
+        if (!(ed.events || []).length) {
+          eventsOut.appendChild(el("div", { class: "empty", text: "No events match this filter." }));
+          return;
+        }
+        for (const ev of ed.events) {
+          const badges = el("div", { class: "badges-row" }, [
+            el("span", { class: "badge mono", text: String(ev.event_date || "") }),
+            el("span", { class: `badge ${ev.polarity === "positive" ? "green" : ev.polarity === "negative" ? "rose" : "amber"}`, text: String(ev.event_type || "other") }),
+            el("span", { class: `badge ${ev.context_only ? "amber" : ev.verified ? "green" : "amber"}`, text: ev.context_only ? "CONTEXT ONLY" : ev.verified ? "VERIFIED" : "UNVERIFIED" }),
+            String(ev.extraction_method || "") === "llm_residual" ? el("span", { class: "badge sky", text: "LLM RESIDUAL" }) : null,
+            el("span", { class: "badge", text: String(ev.source || "") }),
+          ].filter(Boolean));
+          const facts = (ev.facts || []).map((f) => `- ${f.text}${f.quote ? ` ("${f.quote}")` : ""}`).join("\n");
+          eventsOut.appendChild(el("div", { class: "card", style: "margin-bottom:8px;" }, [
+            badges,
+            el("div", { style: "margin-top:4px;", text: String(ev.title || "") }),
+            facts ? el("pre", { style: "white-space:pre-wrap;font-size:11px;margin:6px 0 0;", text: facts }) : null,
+          ].filter(Boolean)));
+        }
+      } catch (err) {
+        eventsOut.appendChild(el("div", { class: "card", text: `Events unavailable: ${err.message}` }));
+      }
+    },
+  });
+  host.appendChild(el("div", { class: "card", style: "margin-top:12px;" }, [
+    el("div", { class: "between" }, [
+      el("strong", { text: "Event Timeline (read-only)" }),
+      el("div", { class: "row" }, [eventsTicker, eventsSince, eventsBtn]),
+    ]),
+    el("div", { class: "muted", style: "font-size:12px;margin-top:4px;", text: "Unified PIT events. LLM-residual rows are quote-grounded; context-only rows are not verified evidence." }),
+    eventsOut,
+  ]));
   host.appendChild(listHost);
   host.appendChild(detailHost);
   if (!list.length) {
@@ -1414,6 +1463,29 @@ async function renderThesesView() {
         el("strong", { text: "Status History" }),
         el("div", { class: "table-wrap" }, el("table", {}, hb)),
       ]));
+    }
+    const evs = d.events || [];
+    if (evs.length) {
+      const evHost = el("div", { style: "margin-top:10px;" }, [
+        el("strong", { text: `Linked Events (${d.events_linked_count || 0} linked / ${evs.length} shown)` }),
+      ]);
+      for (const ev of evs) {
+        const badges = el("div", { class: "badges-row" }, [
+          el("span", { class: "badge mono", text: String(ev.event_date || "") }),
+          el("span", { class: `badge ${ev.polarity === "positive" ? "green" : ev.polarity === "negative" ? "rose" : "amber"}`, text: String(ev.event_type || "other") }),
+          el("span", { class: `badge ${ev.context_only ? "amber" : ev.verified ? "green" : "amber"}`, text: ev.context_only ? "CONTEXT ONLY" : ev.verified ? "VERIFIED" : "UNVERIFIED" }),
+          String(ev.extraction_method || "") === "llm_residual" ? el("span", { class: "badge sky", text: "LLM RESIDUAL" }) : null,
+          ev.linked ? el("span", { class: "badge sky", text: `LINKED ${ev.link?.impact || ""}${ev.link?.kpi_key ? ` · ${ev.link.kpi_key}` : ""}` }) : null,
+          el("span", { class: "badge", text: String(ev.source || "") }),
+        ].filter(Boolean));
+        const fText = (ev.facts || []).map((f) => `- ${f.text}${f.quote ? ` ("${f.quote}")` : ""}`).join("\n");
+        evHost.appendChild(el("div", { class: "card", style: "margin-top:6px;padding:8px;" }, [
+          badges,
+          el("div", { style: "margin-top:4px;font-size:12px;", text: String(ev.title || "") }),
+          fText ? el("pre", { style: "white-space:pre-wrap;font-size:11px;margin:4px 0 0;", text: fText }) : null,
+        ].filter(Boolean)));
+      }
+      kids.push(evHost);
     }
     detailHost.appendChild(el("div", { class: "card", id: "thesis-detail-card" }, kids));
   }

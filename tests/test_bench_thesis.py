@@ -682,7 +682,7 @@ def test_theses_ui_static_guards():
     js = Path("ui/app.js").read_text(encoding="utf-8")
     assert 'data-view="theses"' in html
     assert 'id="view-theses"' in html
-    assert "v=20261229c" in html or "v=20261230" in html
+    assert "v=20261229d" in html or "v=20261230" in html
     assert "renderThesesView" in js
     assert "Theses &amp; Sell State" in js or "Theses" in js
     assert "trim_pct" in js and "confirm: true" in js

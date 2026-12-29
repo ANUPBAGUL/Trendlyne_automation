@@ -541,6 +541,30 @@ def persist_journal_from_state(
                 t_store.create_thesis(tp2, thesis_id=e.get("thesis_id") or tp2.get("thesis_id"))
     except Exception as exc:
         print(f"[thesis] warning: failed to persist theses: {exc}")
+    if bool(getattr(config, "EVENT_EXTRACTION_ENABLED", False)):
+        # Report-only / declined / dry-run paths must never spend LLM calls or write events.
+        approved_live = str(decision or "") == "approved" and not bool(state_vals.get("dry_run", True))
+        if approved_live:
+            try:
+                from tl_tools.core.event_extraction import maybe_extract_events_from_state
+
+                ev_extract = maybe_extract_events_from_state(
+                    state_vals,
+                    invoke_fn=_event_extraction_invoke_fn(),
+                    db_path=journal.db_path,
+                )
+                ev_usage = ev_extract.get("llm_usage") if isinstance(ev_extract, dict) else None
+                if isinstance(ev_usage, dict) and isinstance(state_vals.get("llm_usage"), dict):
+                    state_vals["llm_usage"] = _merge_llm_usage(
+                        state_vals["llm_usage"],
+                        "event_extract",
+                        ev_usage,
+                        None,
+                    )
+                if ev_extract.get("errors"):
+                    print(f"[events-llm] warning: residual extraction errors: {ev_extract['errors'][:3]}")
+            except Exception as exc:
+                print(f"[events-llm] warning: failed residual event extraction: {exc}")
     return count
 
 
@@ -1000,35 +1024,84 @@ def _format_llm_usage_markdown(usage: dict[str, Any] | None) -> str:
     )
 
 
-def _build_gemini_model(model_key: str = "commander"):
+def _build_gemini_model(model_key: str = "commander", *, max_output_tokens: int | None = None, timeout_sec: float | None = None):
     api_key = os.getenv("GOOGLE_API_KEY", "").strip()
     if not api_key:
         return None
     from langchain_google_genai import ChatGoogleGenerativeAI
 
-    timeout = float(config.LIMITS.get("llm_timeout_sec", 30))
-    return ChatGoogleGenerativeAI(
-        model=config.MODELS[model_key],
-        google_api_key=api_key,
-        request_timeout=timeout,
-        retries=0,
-    )
+    timeout = float(timeout_sec if timeout_sec is not None else config.LIMITS.get("llm_timeout_sec", 30))
+    kwargs: dict[str, Any] = {
+        "model": config.MODELS[model_key],
+        "google_api_key": api_key,
+        "request_timeout": timeout,
+        "retries": 0,
+    }
+    if max_output_tokens is not None:
+        kwargs["max_output_tokens"] = int(max_output_tokens)
+    return ChatGoogleGenerativeAI(**kwargs)
 
 
-def _build_groq_model(model_key: str = "analyst"):
+def _build_groq_model(model_key: str = "analyst", *, max_output_tokens: int | None = None, timeout_sec: float | None = None):
     api_key = os.getenv("GROQ_API_KEY", "").strip()
     if not api_key:
         return None
     from langchain_groq import ChatGroq
 
-    timeout = float(config.LIMITS.get("llm_timeout_sec", 30))
-    return ChatGroq(
-        model=config.MODELS[model_key],
-        temperature=0.1,
-        groq_api_key=api_key,
-        timeout=timeout,
-        max_retries=0,
-    )
+    timeout = float(timeout_sec if timeout_sec is not None else config.LIMITS.get("llm_timeout_sec", 30))
+    kwargs: dict[str, Any] = {
+        "model": config.MODELS[model_key],
+        "temperature": 0.1,
+        "groq_api_key": api_key,
+        "timeout": timeout,
+        "max_retries": 0,
+    }
+    if max_output_tokens is not None:
+        kwargs["max_tokens"] = int(max_output_tokens)
+    return ChatGroq(**kwargs)
+
+
+def _event_extraction_invoke_fn() -> Callable[[list[tuple[str, str]]], str] | None:
+    """Build the optional Phase 5 raw-JSON LLM adapter (only used when flagged ON)."""
+    if not bool(getattr(config, "EVENT_EXTRACTION_ENABLED", False)):
+        return None
+    max_tokens = int(getattr(config, "EVENT_LLM_MAX_OUTPUT_TOKENS", 900) or 900)
+    timeout_sec = float(getattr(config, "EVENT_LLM_TIMEOUT_SEC", 30) or 30)
+    gemini = _build_gemini_model("analyst", max_output_tokens=max_tokens, timeout_sec=timeout_sec)
+    groq = _build_groq_model("analyst_fallback", max_output_tokens=max_tokens, timeout_sec=timeout_sec)
+    if gemini is not None and groq is not None:
+        chain = gemini.with_fallbacks([groq])
+    elif gemini is not None:
+        chain = gemini
+    elif groq is not None:
+        chain = groq
+    else:
+        return None
+
+    def _invoke(messages: list[tuple[str, str]]) -> str:
+        lc_messages = [
+            SystemMessage(content=str(content)) if str(role) == "system" else HumanMessage(content=str(content))
+            for role, content in messages
+        ]
+        tracker = LLMUsageTracker()
+        stats: dict[str, Any] = {}
+        res = invoke_with_backoff(
+            chain,
+            lc_messages,
+            max_retries=0,
+            usage_tracker=tracker,
+            stats_out=stats,
+        )
+        print(_llm_usage_log_line("event_extract", stats, tracker))
+        content = getattr(res, "content", res)
+        if isinstance(content, list):
+            return "".join(
+                str(part.get("text", "")) if isinstance(part, dict) else str(part)
+                for part in content
+            )
+        return str(content or "")
+
+    return _invoke
 
 
 def is_defensive_market(regime: dict[str, Any] | None, pulse: dict[str, Any] | None = None) -> bool:

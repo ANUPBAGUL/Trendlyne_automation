@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import re
 from datetime import datetime
 from pathlib import Path
@@ -607,11 +606,37 @@ class EventStore:
                     if d1 is not None and abs((d0 - d1).days) > 5:
                         continue
                 if _jaccard(str(ev.get("title")), str(r["title"])) >= 0.72:
+                    incoming_llm = str(ev.get("extraction_method") or "parser") == "llm_residual"
+                    existing_parser = str(r["extraction_method"] or "parser") != "llm_residual"
+                    if incoming_llm and existing_parser:
+                        # Never let a lower-trust LLM extraction clobber parser evidence.
+                        return {"event_id": r["event_id"], "created": False, "merged": True, "reason": "near_duplicate_llm_skip"}
                     # keep higher-reliability version: update payload fields, preserve event_id
                     if rel > float(r["source_reliability"] or 0):
                         conn.execute(
-                            "UPDATE events SET stock_name=?, source=?, source_url=?, source_id=?, source_reliability=?, event_type=?, polarity=?, severity=?, materiality_score=?, title=?, summary=?, facts_json=?, verified=?, raw_ref=? WHERE event_id=?",
-                            (str(ev.get("stock_name") or ""), src, str(ev.get("source_url") or ""), str(ev.get("source_id") or ""), round(rel, 2), typ, str(ev.get("polarity") or "neutral"), str(ev.get("severity") or "low"), float(ev.get("materiality_score") or compute_materiality(typ, str(ev.get("severity") or "low"), rel)), str(ev.get("title") or "")[:160], str(ev.get("summary") or "")[:600], json.dumps(ev.get("facts") or [], ensure_ascii=False), 1 if ev.get("verified") else 0, str(ev.get("raw_ref") or ""), r["event_id"]),
+                            "UPDATE events SET stock_name=?, source=?, source_url=?, source_id=?, source_reliability=?, event_type=?, polarity=?, severity=?, materiality_score=?, title=?, summary=?, facts_json=?, verified=?, raw_ref=?, published_at=?, dedupe_key=?, extraction_method=?, kpi_hints_json=?, llm_meta_json=? WHERE event_id=?",
+                            (
+                                str(ev.get("stock_name") or ""),
+                                src,
+                                str(ev.get("source_url") or ""),
+                                str(ev.get("source_id") or ""),
+                                round(rel, 2),
+                                typ,
+                                str(ev.get("polarity") or "neutral"),
+                                str(ev.get("severity") or "low"),
+                                float(ev.get("materiality_score") or compute_materiality(typ, str(ev.get("severity") or "low"), rel)),
+                                str(ev.get("title") or "")[:160],
+                                str(ev.get("summary") or "")[:600],
+                                json.dumps(ev.get("facts") or [], ensure_ascii=False),
+                                1 if ev.get("verified") else 0,
+                                str(ev.get("raw_ref") or ""),
+                                str(ev.get("published_at") or "")[:19],
+                                str(ev.get("dedupe_key") or ""),
+                                str(ev.get("extraction_method") or "parser"),
+                                json.dumps(ev.get("kpi_hints") or [], ensure_ascii=False),
+                                json.dumps(ev.get("llm_meta") or {}, ensure_ascii=False),
+                                r["event_id"],
+                            ),
                         )
                         conn.commit()
                     return {"event_id": r["event_id"], "created": False, "merged": True, "reason": "near_duplicate"}
@@ -641,6 +666,21 @@ class EventStore:
             conn.commit()
         return {"event_id": event_id, "created": True, "merged": False}
 
+    def has_content_hash(self, content_hash: str) -> bool:
+        """Read-only exact-duplicate probe used to pre-skip already extracted snippets."""
+        return self.get_event_by_content_hash(content_hash) is not None
+
+    def get_event_by_content_hash(self, content_hash: str) -> dict[str, Any] | None:
+        ch = str(content_hash or "")
+        if not ch:
+            return None
+        try:
+            with self._connect_ro() as conn:
+                row = conn.execute("SELECT * FROM events WHERE content_hash = ? LIMIT 1", (ch,)).fetchone()
+            return self._row(row) if row is not None else None
+        except Exception:
+            return None
+
     def upsert_many(self, events: list[dict[str, Any]]) -> dict[str, Any]:
         created = merged = errors = 0
         ids: list[str] = []
@@ -650,16 +690,18 @@ class EventStore:
                 res = self.upsert_event(ev)
                 if res.get("created"):
                     created += 1
-                    ids.append(res["event_id"])
+                    ids.append(str(res.get("event_id") or ""))
                 elif res.get("merged"):
                     merged += 1
-                    ids.append(res.get("event_id") or "")
+                    ids.append(str(res.get("event_id") or ""))
                 else:
                     errors += 1
+                    ids.append("")
                     if res.get("error"):
                         errs.append(str(res["error"]))
             except Exception as exc:
                 errors += 1
+                ids.append("")
                 errs.append(f"{type(exc).__name__}: {exc}")
         return {"created": created, "merged": merged, "errors": errors, "error_details": errs[:10], "event_ids": ids}
 
@@ -708,6 +750,87 @@ class EventStore:
 
     def events_for_ticker_since(self, ticker: str, since: str | None = None, *, limit: int = 50) -> list[dict[str, Any]]:
         return self.list_events(ticker=ticker, since=since, limit=limit)
+
+    def list_events_for_thesis(
+        self,
+        thesis_id: str,
+        *,
+        ticker: str,
+        since: str | None = None,
+        limit: int = 100,
+        errors_out: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return ticker events with thesis link metadata (linked events bypass ``since``)."""
+        tid = str(thesis_id or "").strip()
+        tk = str(ticker or "").strip().upper()
+        if not tk:
+            return []
+        has_links = False
+        try:
+            with self._connect_ro() as conn:
+                has_links = bool(
+                    conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='event_thesis_links'"
+                    ).fetchone()
+                )
+        except Exception:
+            has_links = False
+        if not has_links:
+            rows = self.list_events(ticker=tk, since=since, limit=limit)
+            for row in rows:
+                row["linked"] = False
+                row["link"] = None
+            return rows
+        sql = (
+            "SELECT e.*, l.thesis_id AS _link_thesis_id, l.kpi_key AS _link_kpi_key, "
+            "l.impact AS _link_impact, l.materiality AS _link_materiality, "
+            "l.linked_at AS _link_linked_at, l.linked_by AS _link_linked_by "
+            "FROM events e LEFT JOIN event_thesis_links l "
+            "ON l.event_id = e.event_id AND l.thesis_id = ? "
+            "WHERE (l.thesis_id IS NOT NULL OR e.ticker = ?)"
+        )
+        params: list[Any] = [tid, tk]
+        if since:
+            sql += " AND (l.thesis_id IS NOT NULL OR e.event_date >= ?)"
+            params.append(str(since)[:10])
+        sql += " ORDER BY e.event_date DESC, e.materiality_score DESC, e.event_id ASC LIMIT ?"
+        params.append(max(1, int(limit or 100)))
+        try:
+            with self._connect_ro() as conn:
+                rows = conn.execute(sql, params).fetchall()
+        except Exception:
+            if errors_out is not None:
+                errors_out.append("EVENT_JOIN_FALLBACK")
+            rows = self.list_events(ticker=tk, since=since, limit=limit)
+            for row in rows:
+                row["linked"] = False
+                row["link"] = None
+            return rows
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = self._row(r)
+            link_tid = d.pop("_link_thesis_id", None)
+            kpi_key = d.pop("_link_kpi_key", None)
+            impact = d.pop("_link_impact", None)
+            link_mat = d.pop("_link_materiality", None)
+            linked_at = d.pop("_link_linked_at", None)
+            linked_by = d.pop("_link_linked_by", None)
+            linked = bool(link_tid)
+            d["linked"] = linked
+            d["link"] = (
+                {
+                    "thesis_id": str(link_tid),
+                    "kpi_key": str(kpi_key or ""),
+                    "impact": str(impact or ""),
+                    "materiality": float(link_mat or 0.0),
+                    "linked_at": str(linked_at or ""),
+                    "linked_by": str(linked_by or ""),
+                }
+                if linked
+                else None
+            )
+            out.append(d)
+        return out
 
     def to_pit(self, pit_store: Any, ev: dict[str, Any]) -> bool:
         if pit_store is None or not isinstance(ev, dict):

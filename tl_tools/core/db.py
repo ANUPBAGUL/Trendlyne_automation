@@ -52,7 +52,10 @@ def open_db_ro(
     p = Path(db_path)
     if not p.is_file():
         raise FileNotFoundError(str(p))
-    uri = f"file:{p.as_posix()}?mode=ro"
+    # immutable=1 prevents SQLite from creating -wal/-shm sidecar files on reads.
+    # If a live WAL already exists, use normal read-only mode so we see its contents.
+    wal_exists = p.with_name(p.name + "-wal").is_file()
+    uri = f"file:{p.as_posix()}?mode=ro" if wal_exists else f"file:{p.as_posix()}?mode=ro&immutable=1"
     conn = sqlite3.connect(uri, uri=True, timeout=timeout)
     if row_factory:
         conn.row_factory = sqlite3.Row

@@ -2246,6 +2246,80 @@ def api_get_theses(
     })
 
 
+@app.get("/api/events")
+def api_get_events(
+    ticker: str = Query(default=""),
+    since: str = Query(default=""),
+    source: str = Query(default=""),
+    verified_only: bool = Query(default=False),
+    limit: int = Query(default=100, ge=1, le=500),
+):
+    from tl_tools.core.events import SOURCE_RELIABILITY, EventStore
+
+    errors: list[str] = []
+    tk = str(ticker or "").strip().upper()
+    if tk and not re.match(r"^[A-Z0-9._-]{1,24}$", tk):
+        raise HTTPException(status_code=400, detail="Invalid ticker filter.")
+    since_s = str(since or "").strip()
+    if since_s:
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", since_s):
+            raise HTTPException(status_code=400, detail="Invalid since date (expected YYYY-MM-DD).")
+        try:
+            datetime.strptime(since_s, "%Y-%m-%d")
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid since date (expected YYYY-MM-DD).")
+    src = str(source or "").strip().lower()
+    if src:
+        if not re.match(r"^[a-z_]{1,30}$", src):
+            raise HTTPException(status_code=400, detail="Invalid source filter.")
+        if src not in SOURCE_RELIABILITY:
+            raise HTTPException(status_code=400, detail=f"Unknown source filter: {src}")
+
+    rows: list[dict[str, Any]] = []
+    has_events_table = False
+    if JOURNAL_DB.is_file():
+        try:
+            with open_db_ro(JOURNAL_DB) as conn:
+                has_events_table = (
+                    conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone() is not None
+                )
+        except Exception:
+            logger.warning("Events registry open failed", exc_info=True)
+            errors.append("events: EVENT_STORE_ERROR")
+    if has_events_table:
+        try:
+            store = EventStore(JOURNAL_DB, ensure_schema=False)
+            rows = store.list_events(
+                ticker=tk or None,
+                since=since_s or None,
+                source=src or None,
+                verified_only=bool(verified_only),
+                limit=int(limit),
+            )
+            for row in rows:
+                row["context_only"] = bool(
+                    str(row.get("extraction_method") or "") == "llm_residual" and not row.get("verified")
+                )
+        except Exception:
+            logger.warning("Event store read failed", exc_info=True)
+            rows = []
+            errors.append("events: EVENT_STORE_ERROR")
+    return _safe_json(
+        {
+            "events": rows,
+            "count": len(rows),
+            "filters": {
+                "ticker": tk,
+                "since": since_s,
+                "source": src,
+                "verified_only": bool(verified_only),
+                "limit": int(limit),
+            },
+            "errors": errors,
+        }
+    )
+
+
 @app.get("/api/theses/{thesis_id}")
 def api_get_thesis(thesis_id: str):
     from tl_tools.core.thesis import ThesisStore
@@ -2271,13 +2345,29 @@ def api_get_thesis(thesis_id: str):
     position = positions.get(ticker)
     summary = _thesis_summary(thesis, position)
     events: list[dict[str, Any]] = []
+    linked_events: list[dict[str, Any]] = []
     try:
         from tl_tools.core.events import EventStore
 
         if _journal_has_table("events"):
             ev_store = EventStore(JOURNAL_DB, ensure_schema=False)
             since = str(thesis.get("knowledge_time") or thesis.get("valid_time") or "")[:10] or None
-            events = ev_store.list_events(ticker=ticker, since=since, limit=100)
+            if _journal_has_table("event_thesis_links"):
+                join_errors: list[str] = []
+                events = ev_store.list_events_for_thesis(tid, ticker=ticker, since=since, limit=100, errors_out=join_errors)
+                for code in join_errors:
+                    errors.append(f"events: {code}")
+            else:
+                events = ev_store.list_events(ticker=ticker, since=since, limit=100)
+                for ev in events:
+                    ev["linked"] = False
+                    ev["link"] = None
+                errors.append("events: LINKS_TABLE_MISSING")
+            for ev in events:
+                ev["context_only"] = bool(
+                    str(ev.get("extraction_method") or "") == "llm_residual" and not ev.get("verified")
+                )
+            linked_events = [ev for ev in events if ev.get("linked")]
     except Exception:
         logger.warning("Event store read failed for %s", ticker, exc_info=True)
         errors.append("events: EVENT_STORE_ERROR")
@@ -2318,6 +2408,8 @@ def api_get_thesis(thesis_id: str):
         "exit_rules": thesis.get("exit_rules") or [],
         "ev": summary["ev"],
         "events": events,
+        "linked_events": linked_events,
+        "events_linked_count": len(linked_events),
         "status_history": history,
         "position": summary["position"],
         "suggestions": summary["suggestions"],
