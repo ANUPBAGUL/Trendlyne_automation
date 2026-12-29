@@ -76,6 +76,12 @@ class ResearchJournal:
                 "lens_tags_json": "TEXT DEFAULT '[]'",
                 "scorecard_json": "TEXT DEFAULT '{}'",
                 "evidence_confidence": "TEXT DEFAULT ''",
+                "thesis_id": "TEXT DEFAULT ''",
+                "ev_return_pct": "REAL",
+                "ev_excess_pct": "REAL",
+                "ev_confidence": "TEXT DEFAULT ''",
+                "ev_per_unit_risk": "REAL",
+                "sizing_model": "TEXT DEFAULT ''",
             }
             for col_name, col_def in extra_cols.items():
                 if col_name not in cols:
@@ -237,8 +243,10 @@ class ResearchJournal:
                         reward_pct, rr_ratio, quant_score, quant_action, size_tier,
                         suggested_weight_pct, llm_action, verifier_downgraded,
                         gate_reasons_json, red_flags_json, lens_tags_json,
-                        scorecard_json, evidence_confidence
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        scorecard_json, evidence_confidence,
+                        thesis_id, ev_return_pct, ev_excess_pct, ev_confidence,
+                        ev_per_unit_risk, sizing_model
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         thread_id,
@@ -279,6 +287,12 @@ class ResearchJournal:
                         _json_field(e.get("lenses") or e.get("lens_tags"), "[]") if not isinstance(e.get("lens_tags_json"), str) or not e.get("lens_tags_json") else str(e.get("lens_tags_json")),
                         _json_field(e.get("scorecard_axes") or e.get("scorecard"), "{}") if not isinstance(e.get("scorecard_json"), str) or not e.get("scorecard_json") else str(e.get("scorecard_json")),
                         str(e.get("evidence_confidence", "")),
+                        str(e.get("thesis_id") or ""),
+                        e.get("ev_return_pct"),
+                        e.get("ev_excess_pct"),
+                        str(e.get("ev_confidence") or ""),
+                        e.get("ev_per_unit_risk"),
+                        str(e.get("sizing_model") or ""),
                     ),
                 )
             conn.commit()

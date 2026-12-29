@@ -97,6 +97,39 @@ def _matches_any(claim: float, evidence_nums: list[float], abs_tol: float, rel_t
     return False
 
 
+def collect_evidence_numbers(obj: Any) -> list[float]:
+    """Public wrapper: harvest all numeric values from evidence bundle/list/strings."""
+    out: list[float] = []
+    _collect_numbers(obj, out)
+    return out
+
+
+def extract_claimed_numbers(text: str) -> list[float]:
+    """Public wrapper: extract material numeric claims from prose."""
+    return _extract_claimed_numbers(text or "")
+
+
+def number_matches_evidence(
+    claim: float,
+    evidence_numbers: list[float],
+    *,
+    abs_tol: float = 0.1,
+    rel_tol: float = 0.01,
+) -> bool:
+    """Public wrapper: ground a claimed number against evidence numbers."""
+    return _matches_any(float(claim), evidence_numbers, abs_tol=abs_tol, rel_tol=rel_tol)
+
+
+def extract_source_tags(text: str) -> list[str]:
+    """Public wrapper: extract non-reserved [source] tags from prose."""
+    tags: list[str] = []
+    for m in _SOURCE_TAG_RE.finditer(text or ""):
+        tag = m.group(1).lower()
+        if tag not in _RESERVED_TAGS:
+            tags.append(tag)
+    return list(dict.fromkeys(tags))
+
+
 def _find_contradictions(text: str, bundle: dict[str, Any]) -> list[str]:
     low = (text or "").lower()
     metrics = bundle.get("metrics") or {}
@@ -208,6 +241,8 @@ def verify_evaluation(
     tolerance: float = 0.1,
     rel_tolerance: float = 0.01,
     market_regime: dict[str, Any] | None = None,
+    thesis_ev: dict[str, Any] | None = None,
+    decision_policy: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Verify one stock evaluation against real evidence & enforce hard caps (0 LLM tokens).
 
@@ -389,9 +424,53 @@ def verify_evaluation(
         action_downgraded = True
     updated["verifier_downgraded"] = bool(action_downgraded)
 
+    # Optional thesis/EV action policy (default legacy; thesis_v1 shadow-logged unless enabled)
+    ev_payload = thesis_ev if thesis_ev is not None else updated.get("thesis_ev")
+    if isinstance(ev_payload, dict) and ev_payload:
+        try:
+            import config as _cfg
+            from tl_tools.core.expectancy import select_action_policy
+
+            ver_status = (
+                str(updated.get("thesis_verification_status") or ev_payload.get("verification_status") or "FALLBACK")
+            )
+            policy_out = select_action_policy(
+                decision_policy or getattr(_cfg, "DECISION_POLICY", "legacy"),
+                legacy_action=str(updated.get("recommended_action", "SKIP")),
+                thesis_ev=ev_payload,
+                verification_status=ver_status,
+                conviction_score=score,
+                min_conviction_for_action=min_conviction_for_action,
+                hard_gate_blocked=bool(gate_reasons) or has_critical_flag,
+            )
+            updated["decision_policy"] = policy_out.get("decision_policy", "legacy")
+            updated["thesis_v1_action"] = policy_out.get("thesis_v1_action")
+            updated["thesis_v1_eligible"] = bool(policy_out.get("eligible"))
+            updated["thesis_v1_reasons"] = list(policy_out.get("reasons") or [])
+            if (
+                policy_out.get("decision_policy") == "thesis_v1"
+                and not gate_reasons
+                and not has_critical_flag
+                and not action_downgraded
+            ):
+                updated["recommended_action"] = policy_out.get("action", updated.get("recommended_action"))
+        except Exception:
+            # Never let optional EV policy break deterministic verification
+            if decision_policy:
+                updated["decision_policy"] = str(decision_policy)
+    elif decision_policy:
+        updated["decision_policy"] = str(decision_policy)
+
     # Purely deterministic volatility/drawdown position sizing (zero LLM guessing)
     final_act = str(updated.get("recommended_action", "SKIP"))
-    sizing = compute_deterministic_position_plan(evidence_bundle, market_regime, red_flags, eval_item=updated)
+    sizing = compute_deterministic_position_plan(
+        evidence_bundle,
+        market_regime,
+        red_flags,
+        eval_item=updated,
+        thesis_ev=ev_payload if isinstance(ev_payload, dict) and ev_payload else None,
+        sizing_policy={"decision_policy": updated.get("decision_policy")} if updated.get("decision_policy") else None,
+    )
     if final_act not in _ACTIONABLE_LABELS:
         updated["size_tier"] = "NONE"
         updated["suggested_weight_pct"] = 0.0
@@ -402,6 +481,20 @@ def verify_evaluation(
     updated["stop_distance_pct"] = sizing["stop_distance_pct"]
     updated["sizing_basis"] = sizing["sizing_basis"]
     updated["size_cap_reasons"] = sizing["reasons"]
+    for _k in (
+        "sizing_model",
+        "ev_return_pct",
+        "ev_excess_pct",
+        "ev_confidence",
+        "ev_per_unit_risk",
+        "kelly_cap_weight_pct",
+        "liquidity_cap_pct",
+        "binding_constraint",
+        "ev_reasons",
+        "ev_sizing_enabled",
+    ):
+        if _k in sizing:
+            updated[_k] = sizing[_k]
 
     passed = not (unverified_nums or invalid_sources or contradictions)
     result = {

@@ -10,6 +10,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 import graph
 from tl_tools.core.evidence import EvidenceStore
 from tl_tools.core.journal import ResearchJournal
+from tl_tools.core.thesis import ThesisStore
 from tl_tools.core.signal_card import build_signal_card, format_signal_card_prompt
 
 _ROW = {
@@ -127,6 +128,12 @@ def test_discovery_state_report_signal_card_axes_and_evidence_persistence(tmp_pa
     assert ev.get("lenses")
     assert ev.get("scorecard_axes")
     assert ev.get("evidence_confidence") in ("LOW", "MEDIUM", "HIGH")
+    # Phase 3 shadow thesis/EV wiring is active but flags stay OFF (legacy sizing)
+    assert ev.get("thesis_id") and ev.get("thesis_payload")
+    assert ev.get("sizing_model") == "legacy"
+    assert ev.get("decision_policy") == "legacy"
+    assert ev.get("ev_status") in ("OK", "NO_POSITIVE_EDGE", "INCOMPLETE")
+    assert ev.get("ev_return_pct") is not None or ev.get("ev_status") == "INCOMPLETE"
 
     assert analyst.prompts, "analyst should receive a signal-card prompt"
     prompt = analyst.prompts[0]
@@ -153,6 +160,10 @@ def test_discovery_state_report_signal_card_axes_and_evidence_persistence(tmp_pa
     assert "quality_compounder" in (aaa.get("lenses") or [])
     assert isinstance(aaa.get("axes"), dict) and aaa["axes"]
     assert aaa.get("rank_score") is not None
+    tstore = ThesisStore(journal.db_path)
+    got_thesis = tstore.get_thesis(ev["thesis_id"])
+    assert got_thesis is not None and got_thesis["ticker"] == "AAA"
+    assert got_thesis["scenarios"] and len(tstore.list_versions(ev["thesis_id"])) == 1
 
 
 def test_report_discovery_sections_are_conditional():

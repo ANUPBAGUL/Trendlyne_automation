@@ -1,6 +1,6 @@
 # Implementation Plan & v2 Upgrade Roadmap
 
-## Current Status (2026-12-28 — `562 passed, 2 warnings` offline pytest; historical Sprint notes from 2026-12-23 `a5f710d`)
+## Current Status (2026-12-28 — `574 passed, 2 warnings` offline pytest; historical Sprint notes from 2026-12-23 `a5f710d`)
 
 - **Sprint 1 — Screener Export Verification** ✅: `config.py`, `sprint1.py`, live CSV export verified (10 rows at `Page Size: 10`).
 - **Sprint 2 — Deterministic Tools** ✅: `tools.py` implements CSV validation + applied/skipped filter tracking, fail-fast autocomplete navigation, strict `<=2,500` char snapshots (`VISAKAIND` live-verified), single-tab reuse, `.dropdown-menu.wldd` visible-only watchlist detection (`INFY` live-verified returning `FAILED_MODAL_TARGET_NOT_FOUND` cleanly), and safe Telegram chunking.

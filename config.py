@@ -402,3 +402,14 @@ MODELS: dict[str, str] = {
     "critic": "gemini-3.1-flash-lite",
     "critic_fallback": "openai/gpt-oss-120b",
 }
+
+# Phase 3 thesis / EV / sizing flags (defaults OFF; human-only flip after calibration PROMOTABLE)
+ENABLE_EV_SIZING = False
+DECISION_POLICY = "legacy"  # legacy | thesis_v1
+BENCHMARK_EXPECTED_RETURN_PCT = 8.0
+RISK_FREE_RATE_PCT = 6.5
+THESIS_KELLY_FRACTION = 0.25
+MIN_EV_PER_UNIT_RISK = 0.15
+EV_MIN_CONFIDENCE = "MEDIUM"
+EV_MIN_COVERAGE_PCT = 60.0
+THESIS_LLM_DAILY_CAP = 40

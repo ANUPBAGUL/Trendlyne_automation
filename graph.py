@@ -448,6 +448,12 @@ def persist_journal_from_state(
                 "lenses": list(e.get("lenses") or []),
                 "scorecard_axes": e.get("scorecard_axes") or {},
                 "evidence_confidence": str(e.get("evidence_confidence") or ""),
+                "thesis_id": str(e.get("thesis_id") or ""),
+                "ev_return_pct": e.get("ev_return_pct"),
+                "ev_excess_pct": e.get("ev_excess_pct"),
+                "ev_confidence": str(e.get("ev_confidence") or ""),
+                "ev_per_unit_risk": e.get("ev_per_unit_risk"),
+                "sizing_model": str(e.get("sizing_model") or ""),
             }
         )
     count = journal.log_entries(thread_id, entries)
@@ -522,6 +528,19 @@ def persist_journal_from_state(
         )
     except Exception as exc:
         print(f"[events] warning: failed to record events: {exc}")
+    try:
+        from tl_tools.core.thesis import ThesisStore
+
+        t_store = ThesisStore(journal.db_path)
+        for e in evals:
+            tp = e.get("thesis_payload") if isinstance(e, dict) else None
+            if isinstance(tp, dict) and tp:
+                tp2 = dict(tp)
+                tp2.setdefault("source_thread", str(thread_id))
+                tp2.setdefault("run_date", str(e.get("run_date") or ""))
+                t_store.create_thesis(tp2, thesis_id=e.get("thesis_id") or tp2.get("thesis_id"))
+    except Exception as exc:
+        print(f"[thesis] warning: failed to persist theses: {exc}")
     return count
 
 
@@ -1536,6 +1555,29 @@ def format_markdown_report(state: ResearchState, execution_logs: list[str] | Non
                     f"- **Quant Model (0 tokens)**: {item['quant_score']}/10 "
                     f"(`{item.get('quant_action', '?')}`{cov_txt})"
                 )
+            if item.get("thesis_id") or item.get("ev_status") or item.get("ev_return_pct") is not None:
+                _ev_bits: list[str] = []
+                if item.get("ev_status"):
+                    _ev_bits.append(f"status {item['ev_status']}")
+                if isinstance(item.get("ev_return_pct"), (int, float)):
+                    _ev_bits.append(f"EV {float(item['ev_return_pct']):.2f}%")
+                if isinstance(item.get("ev_excess_pct"), (int, float)):
+                    _ev_bits.append(f"vs hurdle {float(item['ev_excess_pct']):+.2f}%")
+                if item.get("ev_confidence"):
+                    _ev_bits.append(f"conf {item['ev_confidence']}")
+                if isinstance(item.get("ev_per_unit_risk"), (int, float)):
+                    _ev_bits.append(f"EV/risk {float(item['ev_per_unit_risk']):.2f}")
+                if isinstance(item.get("kelly_cap_weight_pct"), (int, float)):
+                    _ev_bits.append(f"Kelly cap {float(item['kelly_cap_weight_pct']):.1f}%")
+                if isinstance(item.get("liquidity_cap_pct"), (int, float)):
+                    _ev_bits.append(f"Liq cap {float(item['liquidity_cap_pct']):.1f}%")
+                if item.get("sizing_model"):
+                    _ev_bits.append(f"model `{item['sizing_model']}`")
+                if item.get("thesis_verification_status"):
+                    _ev_bits.append(f"thesis {item['thesis_verification_status']}")
+                if item.get("thesis_id"):
+                    _ev_bits.append(f"id `{item['thesis_id']}`")
+                lines.append("- **Thesis EV (shadow)**: " + " | ".join(_ev_bits))
             if item.get("bull_points"):
                 lines.append("- **Bull Points**: " + "; ".join(item["bull_points"]))
             if item.get("bear_risks"):
@@ -3490,6 +3532,60 @@ def build_graph(
                         horizon=str(state.get("horizon") or "auto"),
                     )
                 )
+                # Phase 3: deterministic thesis contract + shadow EV/Kelly (0 LLM tokens, flags OFF)
+                if not isinstance(item.get("thesis_payload"), dict):
+                    try:
+                        from tl_tools.core import thesis as thesis_mod
+                        from tl_tools.core.expectancy import build_thesis_ev
+
+                        _payload = thesis_mod.build_deterministic_thesis(bundle_t, item)
+                        _anchors = ((_payload.get("verification") or {}).get("anchors") or {})
+                        _ver = thesis_mod.verify_thesis_draft(
+                            _payload,
+                            bundle=bundle_t,
+                            executed_sources=executed_sources,
+                            allowed_tickers={t},
+                            anchors=_anchors,
+                        )
+                        _t_payload = dict(_ver.get("payload") or _payload)
+                        _t_hash = thesis_mod.compute_thesis_hash(_t_payload)
+                        _tid = f"TH-{_t_hash[:12].upper()}"
+                        _t_payload["thesis_id"] = _tid
+                        _t_snap = bundle_t.get("snapshot") or {}
+                        _t_ut = _t_snap.get("upstox_tech") or {}
+                        _adv_raw = _t_ut.get("avg_tv_cr_20d")
+                        try:
+                            _adv_cr = float(_adv_raw) if _adv_raw is not None else None
+                        except (TypeError, ValueError):
+                            _adv_cr = None
+                        _cap_raw = (bundle_t.get("book_context") or {}).get("total_capital_inr")
+                        try:
+                            _cap_inr = float(_cap_raw) if _cap_raw is not None else None
+                        except (TypeError, ValueError):
+                            _cap_inr = None
+                        _tev = build_thesis_ev(
+                            _t_payload,
+                            ltp=_ver.get("ltp"),
+                            coverage_pct=bundle_t.get("evidence_coverage_pct"),
+                            verification_status=_ver.get("verification_status"),
+                            freshness_days=None,
+                            capital_inr=_cap_inr,
+                            adv_cr=_adv_cr,
+                        )
+                        item["thesis_id"] = _tid
+                        item["thesis_payload"] = _t_payload
+                        item["thesis_verification_status"] = str(_ver.get("verification_status") or "FALLBACK")
+                        item["thesis_ev"] = _tev
+                        item["ev_status"] = _tev.get("status")
+                        item["ev_return_pct"] = _tev.get("ev_return_pct")
+                        item["ev_excess_pct"] = _tev.get("ev_excess_pct")
+                        item["ev_confidence"] = _tev.get("ev_confidence")
+                        item["ev_per_unit_risk"] = _tev.get("ev_per_unit_risk")
+                        item["kelly_cap_weight_pct"] = _tev.get("kelly_cap_weight_pct")
+                        item["liquidity_cap_pct"] = _tev.get("liquidity_cap_pct")
+                        item["sizing_model"] = "legacy"
+                    except Exception as exc:
+                        logs.append(f"[thesis] Shadow thesis/EV skipped for {t}: {type(exc).__name__}")
 
         out_state: dict[str, Any] = {
             "raw_evaluations": raw_evals,

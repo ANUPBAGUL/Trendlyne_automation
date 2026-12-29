@@ -6,6 +6,7 @@ import math
 import re
 from typing import Any
 
+import config
 from tl_tools.core.portfolio import evaluate_portfolio_kill_switch
 
 # Factor weights for rank_candidates (missing columns simply skipped & weights re-normalized)
@@ -1981,12 +1982,18 @@ def compute_deterministic_position_plan(
     *,
     risk_per_trade_pct: float = 0.75,
     max_single_weight_pct: float = 10.0,
+    thesis_ev: dict[str, Any] | None = None,
+    sizing_policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute illustrative volatility/drawdown sizing strictly in Python (0 LLM guessing).
 
     Uses an explicit fixed risk unit (default 0.75% of hypothetical portfolio per trade) divided
     by stop distance (verified invalidation_price, else 20d swing low, else 2x ATR-14), then
     applies regime and red-flag multipliers plus deterministic tier caps.
+
+    Optional `thesis_ev` / `enable_ev_sizing` (default False) may only reduce/block size and
+    attaches shadow EV/Kelly/liquidity metadata. Numeric legacy output is unchanged when
+    `thesis_ev=None` (and when EV sizing is disabled).
     """
     b = bundle or {}
     flags = red_flags if red_flags is not None else (b.get("red_flags") or [])
@@ -2003,6 +2010,49 @@ def compute_deterministic_position_plan(
     cap_info = compute_position_sizing_cap(b, regime, flags)
     max_tier = cap_info["max_size_tier"]
     reasons = list(cap_info["reasons"])
+
+    tev = thesis_ev if isinstance(thesis_ev, dict) and thesis_ev else None
+    spol = sizing_policy if isinstance(sizing_policy, dict) else {}
+    ev_enabled = bool(spol.get("enable_ev_sizing", getattr(config, "ENABLE_EV_SIZING", False)))
+    ev_reasons: list[str] = []
+    ev_binding = "none"
+    ev_conf_label = "LOW"
+    ev_conf_scale = 1.0
+    ev_kelly_cap: float | None = None
+    ev_liq_cap: float | None = None
+    ev_meta: dict[str, Any] = {}
+    if tev is not None:
+        ev_conf_label = str(tev.get("ev_confidence") or "LOW").upper()
+        ev_conf_scale = {"HIGH": 1.0, "MEDIUM": 0.85, "LOW": 0.7}.get(ev_conf_label, 0.7)
+        ev_kelly_cap = _to_float(tev.get("kelly_cap_weight_pct"))
+        ev_liq_cap = _to_float(tev.get("liquidity_cap_pct"))
+        ev_meta = {
+            "sizing_model": "thesis_ev_v1" if ev_enabled else "legacy",
+            "ev_sizing_enabled": ev_enabled,
+            "ev_return_pct": tev.get("ev_return_pct"),
+            "ev_excess_pct": tev.get("ev_excess_pct"),
+            "ev_confidence": ev_conf_label,
+            "ev_per_unit_risk": tev.get("ev_per_unit_risk"),
+            "kelly_cap_weight_pct": ev_kelly_cap,
+            "liquidity_cap_pct": ev_liq_cap,
+            "binding_constraint": "none",
+            "ev_reasons": [],
+        }
+
+    def _finish(result: dict[str, Any], *, binding: str | None = None) -> dict[str, Any]:
+        if tev is None:
+            return result
+        out = dict(result)
+        meta = dict(ev_meta)
+        meta["ev_reasons"] = list(dict.fromkeys(ev_reasons))
+        meta["binding_constraint"] = str(binding or ev_binding or "none")
+        out.update(meta)
+        out["reasons"] = list(dict.fromkeys([*(out.get("reasons") or []), *ev_reasons]))
+        return out
+
+    if tev is not None and not ev_enabled:
+        ev_reasons.append("ev_sizing_disabled_shadow_only")
+        ev_binding = "legacy_no_ev"
 
     # Real portfolio drawdown & hard-limit brakes (active only when real fields exist)
     dd_pct = _to_float(book.get("drawdown_pct"))
@@ -2047,26 +2097,76 @@ def compute_deterministic_position_plan(
             if cur_wt is not None and max_single_weight_pct - cur_wt <= 0.0:
                 hard_blocks.append("already_at_max_weight")
 
+    # EV sizing (opt-in, shadow by default): may only reduce/block size, never upgrade
+    if tev is not None and ev_enabled:
+        ev_status = str(tev.get("status") or "INCOMPLETE").upper()
+        ev_ret = _to_float(tev.get("ev_return_pct"))
+        ev_excess = _to_float(tev.get("ev_excess_pct"))
+        ev_per_risk = _to_float(tev.get("ev_per_unit_risk"))
+        ver_u = str(tev.get("verification_status") or "").upper()
+        min_ev_risk = _to_float(spol.get("min_ev_per_unit_risk"))
+        if min_ev_risk is None:
+            min_ev_risk = float(getattr(config, "MIN_EV_PER_UNIT_RISK", 0.15) or 0.15)
+        if ev_status != "OK" or ev_ret is None:
+            hard_blocks.append("ev_incomplete")
+            ev_reasons.append("ev_incomplete")
+            ev_binding = "ev_incomplete"
+        elif ev_ret <= 0.0 or ev_excess is None or ev_excess <= 0.0:
+            hard_blocks.append("ev_non_positive_edge")
+            ev_reasons.append("ev_non_positive_edge")
+            ev_binding = "ev_non_positive_edge"
+        elif ver_u in ("FLAGGED", "FALLBACK"):
+            max_tier = cap_size_tier(max_tier, "STARTER")
+            ev_reasons.append(f"ev_verification_{ver_u.lower()}_starter_cap")
+            ev_binding = "ev_verification_cap"
+        else:
+            if ev_per_risk is None or ev_per_risk < min_ev_risk:
+                max_tier = cap_size_tier(max_tier, "STARTER")
+                ev_reasons.append(f"ev_per_unit_risk_below_{min_ev_risk:g}_starter_cap")
+                ev_binding = "ev_risk_starter_cap"
+            elif ev_per_risk < max(min_ev_risk * 2.0, 0.5):
+                max_tier = cap_size_tier(max_tier, "HALF")
+                ev_reasons.append("ev_risk_mid_half_cap")
+                ev_binding = "ev_risk_half_cap"
+            if ev_conf_label == "LOW":
+                max_tier = cap_size_tier(max_tier, "STARTER")
+                ev_reasons.append("ev_confidence_low_starter_cap")
+                ev_binding = "ev_confidence_low_cap"
+        if ev_kelly_cap is not None and ev_kelly_cap <= 0.0:
+            hard_blocks.append("kelly_cap_zero")
+            ev_reasons.append("kelly_cap_zero")
+            ev_binding = "kelly_cap_zero"
+
     if hard_blocks:
         reasons.extend(hard_blocks)
-        return {
-            "size_tier": "NONE",
-            "size_tier_cap": "NONE",
-            "suggested_weight_pct": 0.0,
-            "stop_distance_pct": None,
-            "sizing_basis": "blocked by portfolio limit: " + ", ".join(hard_blocks),
-            "reasons": reasons,
-        }
+        block_binding = next(
+            (b for b in hard_blocks if b.startswith(("ev_", "kelly_"))),
+            hard_blocks[0],
+        )
+        return _finish(
+            {
+                "size_tier": "NONE",
+                "size_tier_cap": "NONE",
+                "suggested_weight_pct": 0.0,
+                "stop_distance_pct": None,
+                "sizing_basis": "blocked by portfolio limit: " + ", ".join(hard_blocks),
+                "reasons": reasons,
+            },
+            binding=block_binding,
+        )
 
     if max_tier == "NONE":
-        return {
-            "size_tier": "NONE",
-            "size_tier_cap": "NONE",
-            "suggested_weight_pct": 0.0,
-            "stop_distance_pct": None,
-            "sizing_basis": "blocked by critical red flag",
-            "reasons": reasons,
-        }
+        return _finish(
+            {
+                "size_tier": "NONE",
+                "size_tier_cap": "NONE",
+                "suggested_weight_pct": 0.0,
+                "stop_distance_pct": None,
+                "sizing_basis": "blocked by critical red flag",
+                "reasons": reasons,
+            },
+            binding="critical_red_flag_cap",
+        )
 
     ltp = _to_float(ut.get("ltp"))
     atr_pct = _to_float(ut.get("atr_14_pct"))
@@ -2087,14 +2187,17 @@ def compute_deterministic_position_plan(
         stop_src = "2xATR14"
 
     if stop_dist_pct is None or stop_dist_pct <= 0:
-        return {
-            "size_tier": cap_size_tier("STARTER", max_tier),
-            "size_tier_cap": max_tier,
-            "suggested_weight_pct": None,
-            "stop_distance_pct": None,
-            "sizing_basis": "no ATR/stop data; conservative STARTER default",
-            "reasons": reasons,
-        }
+        return _finish(
+            {
+                "size_tier": cap_size_tier("STARTER", max_tier),
+                "size_tier_cap": max_tier,
+                "suggested_weight_pct": None,
+                "stop_distance_pct": None,
+                "sizing_basis": "no ATR/stop data; conservative STARTER default",
+                "reasons": reasons,
+            },
+            binding="no_stop_data",
+        )
 
     eff_stop = max(stop_dist_pct, 3.0)
     raw_wt = min(max_single_weight_pct, risk_per_trade_pct / (eff_stop / 100.0))
@@ -2140,9 +2243,26 @@ def compute_deterministic_position_plan(
         w_mult = 0.6 if len(risk_warns) >= 2 else 0.75
         mult *= w_mult
         basis_bits.append(f"{len(risk_warns)} warn {w_mult}x")
+    if tev is not None and ev_enabled and ev_conf_scale < 1.0:
+        mult *= ev_conf_scale
+        basis_bits.append(f"EV confidence {ev_conf_label} {ev_conf_scale:.2f}x")
+        ev_reasons.append(f"ev_confidence_scale_{ev_conf_label.lower()}_{ev_conf_scale:g}x")
 
     wt = round(max(0.5, min(max_single_weight_pct, raw_wt * mult)), 1)
 
+    # EV Kelly / liquidity caps run before existing portfolio headroom clamps
+    if tev is not None and ev_enabled:
+        for _cap_name, _cap_val in (("kelly_cap", ev_kelly_cap), ("liquidity_cap", ev_liq_cap)):
+            if _cap_val is None or _cap_val < 0.0:
+                continue
+            if wt > _cap_val:
+                wt = round(max(0.0, _cap_val), 1)
+                reasons.append(f"{_cap_name}<={wt:.1f}%")
+                basis_bits.append(f"{_cap_name} {wt:.1f}%")
+                ev_reasons.append(f"{_cap_name}_binding:{wt:.1f}%")
+                ev_binding = _cap_name
+
+    wt_before_portfolio = wt
     # Apply real portfolio headroom clamps (cluster/gross/heat + sector, cash, single weight)
     if pf_configured:
         cluster_room = _to_float(book.get("cluster_room_pct"))
@@ -2180,6 +2300,9 @@ def compute_deterministic_position_plan(
                     wt = stock_room
                     reasons.append(f"single_weight_room<={wt:.1f}%")
                     basis_bits.append(f"single room {wt:.1f}%")
+    if tev is not None and ev_enabled and wt < wt_before_portfolio - 1e-9:
+        ev_binding = "portfolio_limit"
+        ev_reasons.append("portfolio_limit_cap")
     if wt < 0.5:
         wt = 0.0
 
@@ -2199,17 +2322,20 @@ def compute_deterministic_position_plan(
         wt = round(tier_cap_wt, 1)
         basis_bits.append(f"capped {final_tier} <= {wt:.1f}%")
 
-    return {
-        "size_tier": final_tier,
-        "size_tier_cap": max_tier,
-        "suggested_weight_pct": wt,
-        "stop_distance_pct": round(stop_dist_pct, 1),
-        "sizing_basis": " | ".join(basis_bits),
-        "reasons": reasons,
-        "kill_switch_level": str((book.get("kill_switch") or {}).get("level") or "GREEN"),
-        "cluster": str(book.get("cluster") or ""),
-        "cluster_room_pct": _to_float(book.get("cluster_room_pct")),
-        "gross_room_pct": _to_float(book.get("gross_room_pct")),
-        "heat_room_pct": _to_float(book.get("heat_room_pct")),
-        "new_trade_heat_pct": round(wt * eff_stop / 100.0, 3),
-    }
+    return _finish(
+        {
+            "size_tier": final_tier,
+            "size_tier_cap": max_tier,
+            "suggested_weight_pct": wt,
+            "stop_distance_pct": round(stop_dist_pct, 1),
+            "sizing_basis": " | ".join(basis_bits),
+            "reasons": reasons,
+            "kill_switch_level": str((book.get("kill_switch") or {}).get("level") or "GREEN"),
+            "cluster": str(book.get("cluster") or ""),
+            "cluster_room_pct": _to_float(book.get("cluster_room_pct")),
+            "gross_room_pct": _to_float(book.get("gross_room_pct")),
+            "heat_room_pct": _to_float(book.get("heat_room_pct")),
+            "new_trade_heat_pct": round(wt * eff_stop / 100.0, 3),
+        },
+        binding=ev_binding,
+    )

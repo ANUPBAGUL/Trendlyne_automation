@@ -471,6 +471,7 @@ def get_ticker_portfolio_context(
         "drawdown_pct": dd,
         "risk_per_trade_pct": float(p.get("risk_per_trade_pct") or DEFAULT_RISK_PER_TRADE_PCT),
         "max_single_weight_pct": float(p.get("max_single_weight_pct") or DEFAULT_MAX_SINGLE_WEIGHT_PCT),
+        "total_capital_inr": p.get("total_capital_inr"),
         "open_heat_pct": open_heat,
         "max_portfolio_heat_pct": max_heat,
         "heat_room_pct": heat_room,
