@@ -1,6 +1,6 @@
 # Security, Privacy & Compliance Guardrails
 
-> **Current baseline (2026-12-30)**: **`721 passed, 2 warnings`** offline `pytest` (commit `89dc1cd`); Phase 5–9 guardrails below plus cross-provider Pre-Mortem Critic & 14d hard-block cooldowns are implemented and tested; forward calibration stays `PRIOR_ONLY`/`PAPER_ONLY` with executor forced dry-run until the forward gate clears.
+> **Current baseline (2026-12-30)**: **`725 passed, 2 warnings`** offline `pytest` (commit `6c74898`); Phase 5–9 guardrails below plus cross-provider Pre-Mortem Critic & 14d hard-block cooldowns are implemented and tested; forward calibration stays `PRIOR_ONLY`/`PAPER_ONLY` with executor forced dry-run until the forward gate clears.
 
 ## 1. Zero-Bypass Automation Rules
 - **No CAPTCHA / Anti-Bot Bypass**: Uses your real signed-in Chrome profile (`chrome_profile`). If Trendlyne displays a login screen, 2FA prompt, CAPTCHA, or rate limit (`429`), the script **pauses immediately** and alerts you—never attempts to bypass.

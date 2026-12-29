@@ -1,6 +1,6 @@
 # System Brief — Trendlyne Zero-Cost Multi-Agent Stock Researcher
 
-> **Snapshot**: `2026-12-30` — **`721 passed, 2 warnings`** offline `pytest`; live CDP scan `scan_20261230_012818_261685` + direct Groq Pre-Mortem Critic verified<br>
+> **Snapshot**: `2026-12-30` — **`725 passed, 2 warnings`** offline `pytest`; live CDP scan `scan_20261230_012818_261685` + direct Groq Pre-Mortem Critic verified<br>
 > **Disclaimer**: Personal research automation only — not financial advice, no broker/order APIs, every watchlist mutation requires explicit human `y/n` approval, and paper mode keeps executor writes dry-run while forward validation is `PAPER_ONLY`.
 
 ---
@@ -160,7 +160,7 @@ python tool_promoter.py --list
 python tool_promoter.py --check <tool_name>
 python tool_promoter.py --promote <tool_name>
 
-# Run full offline test suite (baseline: 721 passed, 2 warnings)
+# Run full offline test suite (baseline: 725 passed, 2 warnings)
 python -m pytest -q
 ```
 
@@ -168,7 +168,7 @@ python -m pytest -q
 
 ## 7. Honest Current Status
 
-- **Verified Offline (`2026-12-30`)**: `721 passed, 2 warnings` across `tests/` and `tl_tools/approved/` (commit `89dc1cd`), covering Two-Score separation, multibagger seeds, tax-aware sleeve hurdles, expectations-first anchors, horizon-matched stops, 14d hard-block cooldowns, cross-provider Pre-Mortem Critic, López de Prado validation math (`deflated_sharpe_ratio`, `purged_embargoed_splits`, `probability_of_backtest_overfitting`), Tool Lifecycle Manager, and STCG backtest fix.
+- **Verified Offline (`2026-12-30`)**: `725 passed, 2 warnings` across `tests/` and `tl_tools/approved/` (commit `6c74898`), covering Two-Score separation, multibagger seeds, tax-aware sleeve hurdles, expectations-first anchors, horizon-matched stops, 14d hard-block cooldowns, cross-provider Pre-Mortem Critic, López de Prado validation math (`deflated_sharpe_ratio`, `purged_embargoed_splits`, `probability_of_backtest_overfitting`), Tool Lifecycle Manager, and STCG backtest fix.
 - **Verified Live (`2026-12-30`)**: Full live CDP dry-run scan `scan_20261230_012818_261685` (`exports/report_20261230_013018.md`, `18/18` pages, `100%` Forensics coverage across all 5 finalists, `group_insider` `deduped=7` / `immaterial_filtered=8`, horizon-matched `long_term` stops `-8.0%` to `-17.14%`, `verifier.py` downgrades on `[technical]` & `FORENSIC_ACCRUAL_RISK`, `0` retries/timeouts/fallbacks). Also verified live Upstox NIFTY50 (`0.53s`), Global Macro (`3.79s`), Gemini Analyst `analysis_memo` (`3.61s`), and direct Groq Pre-Mortem Critic (`1.46s`).
 - **Registered Scheduler (local machine)**: `TrendlyneBenchTracker` (Mon–Fri 16:00), `TrendlynePlatformScout` (Sundays 10:00), `TrendlyneOutcomeMaturation` (Mon–Fri 16:15) — all visible via `/api/scheduler`; fresh clones must register tasks once (API/scripts require `confirm=true` / explicit `-Register*` flag).
 - **Still Unverified Live / Pending / Honest Limits**:

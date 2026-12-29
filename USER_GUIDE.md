@@ -303,7 +303,7 @@ Get-ScheduledTask -TaskName "TrendlynePlatformScout" | Get-ScheduledTaskInfo
 ```powershell
 python -m pytest -q
 ```
-Expected baseline: **`721 passed, 2 warnings`** (covers `tests/` and `tl_tools/approved/`). Follow [TESTING_STRATEGY.md](TESTING_STRATEGY.md) for any coding changes.
+Expected baseline: **`725 passed, 2 warnings`** (covers `tests/` and `tl_tools/approved/`). Follow [TESTING_STRATEGY.md](TESTING_STRATEGY.md) for any coding changes.
 
 ### Horizon Modes & Core Universe (2026-12-30)
 - **`auto` (default)** / **`long_term`**: Core LTCG compounder/value screens (`quality_growth`, `ocf_compounders_5y`, `rel_sector_compounders`, `self_pe_reset_compounders`, BFSI `backup_value`), wide stops (`8–25%`), Grade-A pullbacks protected on `CORE_WATCH`.

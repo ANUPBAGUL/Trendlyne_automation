@@ -7,7 +7,8 @@ A **₹0**, local-first multi-agent system on **Windows 10/11** that autonomousl
 > No broker connections, no automated orders. Every watchlist addition and alert is gated by `interrupt_before=["executor"]` for explicit `y/n` approval, and paper mode keeps executor writes dry-run until calibration gates are promoted.
 
 > [!TIP]
-> **New here or sharing this repo?** Start with **[SETUP.md](SETUP.md)** — it has step-by-step fresh-clone Windows setup, Trendlyne screener/watchlist instructions, a full repo map, and a paste-ready onboarding prompt for your friend's coding agent.
+> **AI coding agent?** Read **[START_HERE_AI.md](START_HERE_AI.md)** first (60-second map of mission, architecture, rules, and known gaps — zero historical clutter).
+> **Human / fresh clone?** Start with **[SETUP.md](SETUP.md)** for step-by-step Windows setup, Trendlyne screener/watchlist instructions, and a paste-ready onboarding prompt.
 
 ---
 
@@ -44,6 +45,7 @@ A **₹0**, local-first multi-agent system on **Windows 10/11** that autonomousl
 
 | Document | Purpose |
 | --- | --- |
+| [START_HERE_AI.md](START_HERE_AI.md) | **AI coding agent quick-start (read first!)**: 60-second mission, end-to-end diagram, repo map, hard rules, and honest gaps |
 | [SETUP.md](SETUP.md) | **Fresh-clone onboarding (human + coding agent)**: step-by-step install, `.env`, Trendlyne setup, repo map, and paste-ready agent prompt |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | System diagram, directory structure, component specs (`config.py`, `tools.py`, `graph.py`, `tl_tools/`, `maturation`, `valuation`, `platform_scout.py`) |
 | [AGENTS.md](AGENTS.md) | LangGraph `ResearchState`, node specs, Gemini/Groq fallback, Critic, retry loop, HITL gate, research-desk phases 0–9 |
@@ -51,7 +53,7 @@ A **₹0**, local-first multi-agent system on **Windows 10/11** that autonomousl
 | [TRENDLYNE_AUTOMATION.md](TRENDLYNE_AUTOMATION.md) | Chrome CDP (`9222`), CSV export workflow, autocomplete ticker lookup, `.dropdown-menu.wldd` watchlist flow, live query gotchas |
 | [DATA_MODEL.md](DATA_MODEL.md) | `ResearchState` fields, CSV/snapshot/filings payloads, `journal.db`, `cache.db`, `SqliteSaver`, calibration/maturation artifacts |
 | [SCORING_FRAMEWORK.md](SCORING_FRAMEWORK.md) | Deterministic filters, `rank_candidates`, `check_red_flags`, `verifier.py`, Critic, 5-state action taxonomy, Phase 7–9 formulas |
-| [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) | Historical Sprint 1–4 plan, v2 roadmap, and remaining manual/optional steps (current offline suite: **721 passed, 2 warnings**) |
+| [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) | Historical Sprint 1–4 plan, v2 roadmap, and remaining manual/optional steps (current offline suite: **725 passed, 2 warnings**) |
 | [TESTING_STRATEGY.md](TESTING_STRATEGY.md) | **5-tier honest testing strategy** for future coding agents (offline, security, live read-only, UI/SSE audit, forward edge) |
 | [SYSTEM_BRIEF.md](SYSTEM_BRIEF.md) | Standalone executive overview, Mermaid diagram, live URLs, and command cheat sheet |
 | [USER_GUIDE.md](USER_GUIDE.md) | **Operator handbook**: pre-flight checks, one-click `Run Full Analysis`, 14 UI tabs, all 11 live screeners, valuation/forensics, maturation, tool promotion, and troubleshooting |
@@ -63,7 +65,7 @@ A **₹0**, local-first multi-agent system on **Windows 10/11** that autonomousl
 
 **Workspace**: `d:\Projects\trendlyne_automation_researcher` (`origin/master` at `https://github.com/ANUPBAGUL/Trendlyne_automation.git`; all paths resolve from `BASE_DIR`).
 
-- **Implemented & Verified (`721 passed, 2 warnings` offline `pytest`; live scan `scan_20261230_012818_261685` + direct Groq Pre-Mortem Critic verified)**:
+- **Implemented & Verified (`725 passed, 2 warnings` offline `pytest` at `6c74898`; live scans `scan_20261230_012818_261685` & `scan_20261230_020151_732653` + direct Groq Pre-Mortem Critic verified)**:
   - **2026-12-30 Strategy & Research Upgrades (`17f755b` → `89dc1cd`)**: Two-Score separation (`business_score` vs `timing_score`, protecting Grade-A compounders on `CORE_WATCH`), **Multibagger Seed** diagnostic + `multibagger` & `event_1d` horizon profiles, tax-aware `SLEEVE_RULES` (STCG vs LTCG hurdles), `consensus_target` demoted to diagnostic `consensus_reference` (`valuation_base` → `high_52w` → `swing_high_20d`), horizon-matched stops (`swing` `3%+` vs `long_term` `8–25%`), `tl_tools/core/universe.py` (14d hard-block cooldowns + curated core universe), un-anchored Analyst (`analysis_memo`, valid citation tags) + cross-provider Groq Pre-Mortem Critic, `1,200`-char PDF preservation, `group_insider` dedupe + `₹1.0 Cr` noise filter, `tl_tools/core/tool_lifecycle.py`, and López de Prado validation math (`deflated_sharpe_ratio`, `purged_embargoed_splits`, `probability_of_backtest_overfitting`).
   - **One-Click Full Pipeline & Setup**: Global **`Run Full Analysis`** sidebar button (`POST /api/pipeline/run-full` — pre-flight checks → feed & pulse refresh → 2-screener union + CSV export + scan → report + journal → Bench sync → auto-open Story Replay, strictly dry-run/report-only) + `setup_system.bat` + `upstox_auth.py` (`--check`, masked `--update-token`, `--oauth`).
   - **Local Research Desk Story UI (14 tabs)**: `ui_server.py` (FastAPI loopback `127.0.0.1:8765`, `Cache-Control: no-store`, strict loopback Host/Origin guard, `confirm=true` mutations, SSE streaming, zero-secret-leak APIs, `errors: []`) + zero-build `.innerHTML`-free SPA (`ui/index.html`, `ui/styles.css`, `ui/app.js`): Story Replay (zero-token **Executive Brief** card, full replay, HITL `y/n`), **Discovery Desk** (lens/eligibility funnel + scorecard), **Market Today** (`Alpha Signals` + regime/hysteresis + playbook + macro/sentiment/rotation), Recommended Stocks, Tracking Bench, **Theses & Sell State** (thesis registry/sell-state + read-only Event Timeline), Stock Dossier, Radar & Audit, Backtest Lab, Run Lab (SSE scans + single-stock + read-only sandbox), **Portfolio & Auth** (portfolio editor, Upstox token check/updater, Reports Archive, allowlisted Windows Task Scheduler, cache maintenance), Curiosity & Tools (Atlas/PIT/Sync Diff, staging-only builders), Journal & Edge (scan quality, ablation, Attribution/Shadow Lab, fast/slow calibration), and **Guide & Checklist** (live auto-detected setup checklist).

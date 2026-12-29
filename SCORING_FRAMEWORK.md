@@ -1,6 +1,6 @@
 # Screening & Conviction Scoring Framework
 
-> **Current baseline (2026-12-30)**: **`721 passed, 2 warnings`** offline `pytest` (commit `89dc1cd`). Phase 8 grounding guards, Phase 9 valuation/forensics, Two-Score separation, Multibagger Seeds, tax-aware sleeve hurdles, horizon-matched stops, expectations-first anchors, cross-provider Pre-Mortem Critic, and López de Prado validation math (`DSR`, `Purged/Embargoed CV`, `CSCV PBO`) are implemented; paper-mode flags stay OFF/legacy until forward outcomes mature.
+> **Current baseline (2026-12-30)**: **`725 passed, 2 warnings`** offline `pytest` (commit `6c74898`). Phase 8 grounding guards, Phase 9 valuation/forensics, Two-Score separation, Multibagger Seeds, tax-aware sleeve hurdles, horizon-matched stops, expectations-first anchors, cross-provider Pre-Mortem Critic, and López de Prado validation math (`DSR`, `Purged/Embargoed CV`, `CSCV PBO`) are implemented; paper-mode flags stay OFF/legacy until forward outcomes mature.
 
 ## Two-Score Separation, Multibagger Seeds & Sleeve Hurdles (2026-12-30)
 

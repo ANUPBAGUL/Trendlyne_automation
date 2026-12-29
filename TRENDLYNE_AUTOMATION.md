@@ -1,6 +1,6 @@
 # Trendlyne Chrome CDP Automation Playbook
 
-> **Current baseline (2026-12-30)**: **`721 passed, 2 warnings`** offline `pytest` (commit `89dc1cd`); read-only Trendlyne automation includes 11 configured screeners (`CORE_LONG_TERM_SCREENERS` vs `OPT_IN_TACTICAL_SCREENERS`), 10 finalist `stock_section` readers, 6 alpha feeds (`group_insider` deduplicates + filters `< ₹1 Cr` noise), `1,200`-char BSE/NSE PDF excerpts, 14d hard-block cooldowns, and the valuation/forensics + maturation pipeline documented in [ARCHITECTURE.md](ARCHITECTURE.md) and [SYSTEMATIC_RESEARCH_DESK_PLAN.md](SYSTEMATIC_RESEARCH_DESK_PLAN.md).
+> **Current baseline (2026-12-30)**: **`725 passed, 2 warnings`** offline `pytest` (commit `6c74898`); read-only Trendlyne automation includes 11 configured screeners (`CORE_LONG_TERM_SCREENERS` vs `OPT_IN_TACTICAL_SCREENERS`), 10 finalist `stock_section` readers, 6 alpha feeds (`group_insider` deduplicates + filters `< ₹1 Cr` noise), `1,200`-char BSE/NSE PDF excerpts, 14d hard-block cooldowns, and the valuation/forensics + maturation pipeline documented in [ARCHITECTURE.md](ARCHITECTURE.md) and [SYSTEMATIC_RESEARCH_DESK_PLAN.md](SYSTEMATIC_RESEARCH_DESK_PLAN.md).
 
 This playbook covers reliable, polite automation of your **existing standard Trendlyne web subscription** via **Playwright + Chrome DevTools Protocol (`--remote-debugging-port=9222`)**—without Trendlyne's MCP add-on and without bypassing any login, paywall, or anti-bot gate.
 

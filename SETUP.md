@@ -57,7 +57,7 @@ UPSTOX_ACCESS_TOKEN=
 > ```powershell
 > python -m pytest -q
 > ```
-> Expected baseline: **`721 passed, 2 warnings`** (commit `89dc1cd`).
+> Expected baseline: **`725 passed, 2 warnings`** (commit `6c74898`).
 
 ---
 

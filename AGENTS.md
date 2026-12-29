@@ -1,5 +1,7 @@
 # Multi-Agent Design & Contracts
 
+> **New AI coding agent?** Read **[START_HERE_AI.md](START_HERE_AI.md)** first for a concise 60-second overview before diving into the full contracts and historical phase log below.
+
 ## Design Philosophy: Zero-LLM Browser + Bounded Reasoning
 
 - **Deterministic Python (`tools.py`)**: All Chrome CDP navigation, CSV downloads, `pandas` filtering, ticker autocomplete lookups, compact snapshot extraction, idempotent watchlist adds, report writing, and Telegram pushes. LLMs **never** see raw HTML, screenshots, or accessibility trees.
@@ -179,7 +181,7 @@ Runs in pure Python immediately after `Analyst / Critic` (**0 tokens** on clean 
     - `tl_tools/core/portfolio.py` + `portfolio.example.json`: Optional local gitignored `data/portfolio.json` wired into `book_context`, `check_red_flags()` (real sector crowding `>= 85%` of cap), and `compute_deterministic_position_plan()` (drawdown brakes, sector room, cash floor, max positions, single-stock add-on room). Never fabricates holdings/cash when unconfigured.
     - `tl_tools/core/journal.py` + `graph.py` + `tl_tools/core/verifier.py`: Added `scan_quality` scorecard table, `entry_zone` `>8%` unqualified contradiction check + `discipline_warnings`, `BSE_EQ|<ISIN>` CSV lookup, `tape_1d` + `structural_trend` regime split, `Date Alignment Note`, Gift Nifty headline dedupe, `TIER_A_ALLOWED_IMPORTS` strict allowlist in `tool_promoter.py`, and snapshot priority compaction in `tools.py`.
     - `tl_tools/approved/upstox_data.py`: `check_radar_price_triggers()` now evaluates structured `trigger_rule_json` first and normalizes Unicode dashes (`[\u2010-\u2015\u2212]`) + `ma`/`day ma`/`dma` guards in legacy prose fallback.
-    - `pytest.ini`: `testpaths = tests tl_tools/approved` (all approved plugin tests included and passing; current full suite `721 passed, 2 warnings`).
+    - `pytest.ini`: `testpaths = tests tl_tools/approved` (all approved plugin tests included and passing; current full suite `725 passed, 2 warnings`).
     - **Dashboard overhaul (`5a1fe3c` → `ceeb26e`)**: Fixed mtime CSV sorting, removed silent `"NEUTRAL"`/`"OK"` defaults, surfaced `errors: []` across APIs, exposed `scan_quality`/`quant_*`/`tape_1d`/`structural_trend`/`discipline_warnings`/`approved_plugins_used`/6 hidden Story speakers, added **Market Today**, **Portfolio & Auth** (editable `data/portfolio.json`, live Upstox token check/masked updater, Reports Archive, allowlisted Windows Task Scheduler, Cache Maintenance), full Bench actions (`Sold`/`Audited`/`Note`/`Horizon`), and **Staging-Only Builders** (`Tool Smith`, `Screener Builder`, `Page Profiler`) behind `confirm=true` + `_loopback_origin_guard`.
   - **2026-12-28 updates (`9a4e19e` → `683ebf3`)**:
     - **5-Regime Playbook Matrix & Holiday Gate (`1491315`, `0ab198b`, `dd93f57`)**: Added `BULL_EXPANSION` / `BULL_PULLBACK` / `EARLY_RECOVERY` / `SIDEWAYS_CHOP` / `BEAR_DEFENSIVE` / `UNKNOWN` playbooks, Upstox NIFTY 50 bar-change holiday gate (`--skip-if-unchanged`), and `min_vol_ratio` enforcement on `macd_positive`.
@@ -222,7 +224,8 @@ Runs in pure Python immediately after `Analyst / Critic` (**0 tokens** on clean 
       - `config.py`: Separated `CORE_LONG_TERM_SCREENERS` vs `OPT_IN_TACTICAL_SCREENERS`; added `SLEEVE_RULES` and `HORIZON_PROFILES["event_1d"]` (`diagnostic_only=True`, no buy calls) + `HORIZON_PROFILES["multibagger"]`; defaulted `auto` to core long-term compounders.
       - `tl_tools/core/universe.py`: Added read-only `get_hard_block_cooldowns(days=14)` (wired into `graph.py` snapshot selection to deprioritize `LOW_LIQUIDITY`/`ASM_GSM_SURVEILLANCE`/`FORENSIC_ACCRUAL_RISK`/`CORP_ACTION_SUSPECT`) and `build_core_universe(max_size=30)`.
       - `graph.py`: Renders `Two-Score`, `Multibagger Seed`, `Consensus Ref`, and `Sleeve Hurdle` lines in reports.
-  - **Current baseline**: **`721 passed, 2 warnings`** (offline `pytest`, workspace; live-verified `scan_20261230_012818_261685` + direct Groq Pre-Mortem Critic smoke test).
+- **Live Edge & Score Calibration (`6c74898`)**: Smooth Mauboussin `tanh` growth fade + cyclical peak haircut + no low-PE doubling in `valuation.py`; multibagger data gate (`8`-criteria denominator, both YoY growths required, rejects negative upside); `SECTOR_DISAGREEMENT` note + `WAIT_ENTRY_ZONE_BREACHED` bucket alignment; `CROSS_PROVIDER_DEGRADED` Critic fallback warning in `graph.py`.
+  - **Current baseline**: **`725 passed, 2 warnings`** (offline `pytest`, workspace; live scans `scan_20261230_012818_261685` & `scan_20261230_020151_732653` + direct Groq Pre-Mortem Critic verified).
 
 ---
 

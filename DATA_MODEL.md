@@ -1,6 +1,6 @@
 # Data Model & Artifacts
 
-> **Current baseline (2026-12-30)**: **`721 passed, 2 warnings`** offline `pytest` (commit `89dc1cd`); forward edge remains `PRIOR_ONLY` / `PAPER_ONLY` with 0 matured outcomes.
+> **Current baseline (2026-12-30)**: **`725 passed, 2 warnings`** offline `pytest` (commit `6c74898`); forward edge remains `PRIOR_ONLY` / `PAPER_ONLY` with 0 matured outcomes.
 
 This lightweight architecture uses **flat CSV exports**, **JSON-serializable LangGraph state**, **SQLite checkpointing (`SqliteSaver`)**, and **Markdown reports**—no heavy database migrations needed.
 
