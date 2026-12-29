@@ -437,7 +437,25 @@ def evaluate_position_state(
             trigger_rule = None
     trigger_eval = evaluate_trigger_rule(trigger_rule, tech)
     if trigger_eval["status"] == "fired":
-        flags.append("CUSTOM_TRIGGER_FIRED")
+        trig_text_low = str(position.get("revisit_trigger") or "").lower()
+        r_kind = str((trigger_rule or {}).get("kind") or "").lower()
+        r_val = _safe_float((trigger_rule or {}).get("value"))
+        called_px = _safe_float(position.get("first_called_price"))
+        called_dt = _parse_date(position.get("first_called_date"))
+        eod_dt = _parse_date(last_eod_date)
+        inverted_support = (
+            "support" in trig_text_low
+            and r_kind == "price_above"
+            and r_val is not None
+            and called_px is not None
+            and called_px > r_val
+        )
+        if inverted_support:
+            flags.append("TRIGGER_REVIEW_DIRECTION")
+        elif called_dt is not None and eod_dt is not None and eod_dt <= called_dt:
+            flags.append("TRIGGER_ALREADY_MET_AT_ENROLLMENT")
+        else:
+            flags.append("CUSTOM_TRIGGER_FIRED")
     elif trigger_eval["status"] == "manual":
         flags.append("MANUAL_TRIGGER_NEEDS_AUDIT")
 

@@ -380,6 +380,7 @@ LIMITS: dict[str, float | int] = {
     "max_deep_snapshots": 5,
     "max_snapshot_chars": 2500,
     "max_page_loads": 18,
+    "max_prefilter_upstox": 60,
     "min_conviction_for_action": 7,
     "min_conviction_for_radar": 5,
     "critic_min_score": 7,

@@ -432,3 +432,76 @@ def test_markdown_report_suppresses_partial_exit_plan_on_skip() -> None:
     alt_section = md.split("### ALT")[1]
     assert "Partial Exit Plan" not in skp_section
     assert "Partial Exit Plan" in alt_section
+
+
+def test_bench_trigger_guards_enrollment_and_inverted_support() -> None:
+    from datetime import date, timedelta
+
+    import bench_tracker
+
+    def _candles(end_date: str, px: float, n: int = 30):
+        d = date.fromisoformat(end_date)
+        out = []
+        while len(out) < n:
+            if d.weekday() < 5:
+                out.append({"date": d.isoformat(), "open": px, "high": px, "low": px, "close": px, "volume": 100000})
+            d -= timedelta(days=1)
+        out.reverse()
+        return out
+
+    # Same-day / pre-enrollment bar satisfying rule -> TRIGGER_ALREADY_MET_AT_ENROLLMENT (not CUSTOM_TRIGGER_FIRED)
+    res_same = bench_tracker.evaluate_position_state(
+        {
+            "ticker": "ACE",
+            "bench_state": "WAIT_FOR_ENTRY",
+            "horizon": "long_term",
+            "first_called_date": "2026-12-28",
+            "first_called_price": 1324.5,
+            "revisit_trigger": "Price crosses above 50-DMA",
+            "trigger_rule": {"kind": "price_above", "value": 1207.77},
+        },
+        _candles("2026-12-28", 1324.5),
+        nifty_candles=_candles("2026-12-28", 24000.0),
+        as_of=date(2026, 12, 29),
+    )
+    assert "TRIGGER_ALREADY_MET_AT_ENROLLMENT" in res_same["flags"]
+    assert "CUSTOM_TRIGGER_FIRED" not in res_same["flags"]
+
+    # Post-enrollment bar satisfying valid rule -> CUSTOM_TRIGGER_FIRED
+    res_post = bench_tracker.evaluate_position_state(
+        {
+            "ticker": "ACE",
+            "bench_state": "WAIT_FOR_ENTRY",
+            "horizon": "long_term",
+            "first_called_date": "2026-12-27",
+            "first_called_price": 1190.0,
+            "revisit_trigger": "Price crosses above 1207",
+            "trigger_rule": {"kind": "price_above", "value": 1207.0},
+        },
+        _candles("2026-12-28", 1220.0),
+        nifty_candles=_candles("2026-12-28", 24000.0),
+        as_of=date(2026, 12, 29),
+    )
+    assert "CUSTOM_TRIGGER_FIRED" in res_post["flags"]
+
+    # Inverted support test ("Support test at 820" stored as price_above 820) -> TRIGGER_REVIEW_DIRECTION
+    res_inv = bench_tracker.evaluate_position_state(
+        {
+            "ticker": "HDFCBANK",
+            "bench_state": "WAIT_FOR_ENTRY",
+            "horizon": "long_term",
+            "first_called_date": "2026-12-27",
+            "first_called_price": 857.55,
+            "revisit_trigger": "Support test at 820",
+            "trigger_rule": {"kind": "price_above", "value": 820.0},
+        },
+        _candles("2026-12-28", 857.55),
+        nifty_candles=_candles("2026-12-28", 24000.0),
+        as_of=date(2026, 12, 29),
+    )
+    assert "TRIGGER_REVIEW_DIRECTION" in res_inv["flags"]
+    assert "CUSTOM_TRIGGER_FIRED" not in res_inv["flags"]
+
+
+def test_prefilter_upstox_cap_covers_full_pool() -> None:
+    assert int(config.LIMITS["max_prefilter_upstox"]) >= 50

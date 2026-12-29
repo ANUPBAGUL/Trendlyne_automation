@@ -2949,7 +2949,8 @@ def build_graph(
                 if n_st in ("ok", "cache_hit") and nc:
                     prefetched_nifty = nc
                     clean_for_prefetch = [r for r in all_pool if not _is_row_under_surveillance(r, asm_ctx_pre)]
-                    for row in clean_for_prefetch[:25]:
+                    prefilter_cap = max(1, int(config.LIMITS.get("max_prefilter_upstox", 60)))
+                    for row in clean_for_prefetch[:prefilter_cap]:
                         tk = str(row.get("ticker", "")).strip().upper()
                         if not tk:
                             continue
