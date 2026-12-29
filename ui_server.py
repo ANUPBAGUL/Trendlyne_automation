@@ -27,7 +27,7 @@ import re
 import sqlite3
 import threading
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -38,7 +38,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from langgraph.checkpoint.sqlite import SqliteSaver
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 import audit_report
 import backtest_lab
@@ -52,7 +52,10 @@ import single_stock_research
 import tools
 from tl_tools.approved import nse_announcements, stock_section, upstox_data
 from tl_tools.loader import discover_approved_plugins, load_tool_usage_stats
+from tl_tools.core import benchmark as benchmark_mod
 from tl_tools.core import portfolio as portfolio_mod
+from tl_tools.core import portfolio_analytics
+from tl_tools.core import validation as validation_mod
 from tl_tools.core.cache import TTLCache
 from tl_tools.core.db import open_db, open_db_ro
 from tl_tools.core.journal import ResearchJournal
@@ -70,6 +73,7 @@ REVIEWS_JSON_PATH = config.DATA_DIR / "journal_reviews.json"
 logger = logging.getLogger(__name__)
 _RUN_LOCK = threading.Lock()
 _THESIS_WRITE_LOCK = threading.Lock()
+_PORTFOLIO_WRITE_LOCK = threading.Lock()
 _ACTIVE_STREAMS: dict[str, dict[str, Any]] = {}
 _STREAM_RETENTION_SEC = 30 * 60
 
@@ -191,7 +195,7 @@ class BenchActionRequest(BaseModel):
     entry_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
     horizon: Literal["swing_1w", "positional_1m", "long_term"] | None = None
     note: str = Field(default="", max_length=240)
-    qty: float | None = Field(default=None, gt=0, le=1e12, allow_inf_nan=False)
+    qty: float | None = Field(default=None, ge=1e-6, le=1e12, allow_inf_nan=False)
     trim_pct: float | None = Field(default=None, gt=0, le=100, allow_inf_nan=False)
     rule_key: str = Field(default="", max_length=64)
     detail_key: str = Field(default="", max_length=120)
@@ -435,7 +439,7 @@ def _read_cache_key(key: str) -> dict[str, Any] | None:
     if not CACHE_DB.is_file():
         return None
     try:
-        with open_db(CACHE_DB, row_factory=False) as conn:
+        with open_db_ro(CACHE_DB, row_factory=False) as conn:
             row = conn.execute("SELECT payload_json FROM cache_entries WHERE key = ?", (key,)).fetchone()
         if not row:
             return None
@@ -1047,7 +1051,7 @@ def api_stock_dossier(ticker: str):
     errors: list[str] = []
     if JOURNAL_DB.is_file():
         try:
-            with open_db(JOURNAL_DB) as conn:
+            with open_db_ro(JOURNAL_DB) as conn:
                 journal_rows = [
                     dict(r)
                     for r in conn.execute(
@@ -1080,7 +1084,7 @@ def api_stock_dossier(ticker: str):
     candidate_keys = [k for k in (inst_key, f"BSE_EQ|{isin}" if isin else "", f"NSE_EQ|{isin}" if isin else "") if k]
     if CACHE_DB.is_file() and candidate_keys:
         try:
-            with open_db(CACHE_DB, row_factory=False) as conn:
+            with open_db_ro(CACHE_DB, row_factory=False) as conn:
                 uniq_keys = list(dict.fromkeys(candidate_keys))
                 best_row = None
                 for ck in uniq_keys:
@@ -1104,13 +1108,46 @@ def api_stock_dossier(ticker: str):
     sec_guess = str((csv_row or {}).get("Sector") or (csv_row or {}).get("Sector Name") or (journal_rows[0].get("sector") if journal_rows else "") or "")
     pf_ctx = portfolio_mod.get_ticker_portfolio_context(sym, sec_guess)
     evidence_history: list[dict[str, Any]] = []
-    if JOURNAL_DB.is_file():
+    if JOURNAL_DB.is_file() and _journal_has_table("candidate_evidence"):
         try:
             from tl_tools.core.evidence import EvidenceStore
 
-            evidence_history = EvidenceStore(JOURNAL_DB).get_ticker_history(sym, limit=30)
+            evidence_history = EvidenceStore(JOURNAL_DB, ensure_schema=False).get_ticker_history(sym, limit=30)
         except Exception as exc:
             errors.append(f"evidence_history: {exc}")
+    # Read-only Phase 6 position/thesis analytics; never errors 500 on missing data.
+    pa_dossier: dict[str, Any] = {"status": "UNCONFIGURED", "position": None, "thesis": None, "errors": []}
+    try:
+        ov = _portfolio_overview(tickers=[sym])
+        position_row = next((r for r in (ov.get("positions") or []) if str(r.get("ticker") or "").upper() == sym), None)
+        thesis_row = next((t for t in (ov.get("theses") or []) if sym in (t.get("tickers") or [])), None)
+        pf_loaded = portfolio_mod.load_portfolio()
+        holding = (pf_loaded.get("holdings_by_ticker") or {}).get(sym)
+        pa_dossier = {
+            "status": ov.get("status"),
+            "as_of": ov.get("as_of"),
+            "benchmark": ov.get("benchmark"),
+            "position": position_row,
+            "thesis": thesis_row,
+            "portfolio": {
+                "in_portfolio": bool(holding),
+                "weight_pct": (holding or {}).get("weight_pct"),
+                "entry_date": (holding or {}).get("entry_date"),
+                "stop_price": (holding or {}).get("stop_price"),
+                "thesis_id": (holding or {}).get("thesis_id"),
+                "correlation_group": (holding or {}).get("correlation_group"),
+                "heat_contrib_pct": (position_row or {}).get("heat_contrib_pct"),
+                "sector_weight_pct": pf_ctx.get("sector_weight_pct"),
+                "sector_room_pct": pf_ctx.get("sector_room_pct"),
+                "cluster_weight_pct": pf_ctx.get("cluster_weight_pct"),
+                "cluster_room_pct": pf_ctx.get("cluster_room_pct"),
+                "kill_switch_level": ((pf_ctx.get("kill_switch") or {}).get("level")),
+            },
+            "errors": list(ov.get("errors") or []),
+        }
+    except Exception as exc:
+        logger.warning("Dossier portfolio analytics failed for %s: %s", sym, exc)
+        pa_dossier["errors"] = [f"portfolio_analytics: {type(exc).__name__}"]
 
     return {
         "ticker": sym,
@@ -1124,6 +1161,7 @@ def api_stock_dossier(ticker: str):
         "journal_history": _safe_json(journal_rows),
         "evidence_history": _safe_json(evidence_history),
         "portfolio_context": _safe_json(pf_ctx),
+        "portfolio_analytics": _safe_json(pa_dossier),
         "errors": errors,
     }
 
@@ -1241,7 +1279,7 @@ def api_journal(
     scan_quality: list[dict[str, Any]] = []
     if JOURNAL_DB.is_file():
         try:
-            with open_db(JOURNAL_DB) as conn:
+            with open_db_ro(JOURNAL_DB) as conn:
                 available_decisions = [
                     str(r[0])
                     for r in conn.execute(
@@ -1270,14 +1308,16 @@ def api_journal(
             errors.append(f"journal.db: {exc}")
             logger.warning("Failed to query journal_entries: %s", exc)
         try:
-            scan_quality = ResearchJournal(JOURNAL_DB).list_scan_quality(limit=20)
+            if _journal_has_table("scan_quality"):
+                scan_quality = ResearchJournal(JOURNAL_DB, ensure_schema=False).list_scan_quality(limit=20)
         except Exception as exc:
             errors.append(f"scan_quality: {exc}")
 
     open_radar: list[dict[str, Any]] = []
     if JOURNAL_DB.is_file():
         try:
-            open_radar = ResearchJournal(JOURNAL_DB).get_open_radar_triggers(limit=15)
+            if _journal_has_table("journal_entries"):
+                open_radar = ResearchJournal(JOURNAL_DB, ensure_schema=False).get_open_radar_triggers(limit=15)
         except Exception as exc:
             errors.append(f"open_radar: {exc}")
     reviews = None
@@ -1288,11 +1328,11 @@ def api_journal(
             errors.append(f"journal_reviews.json: {exc}")
 
     discovery_summary: dict[str, Any] = {"latest_scan": None, "lens_counts": {}, "gate_counts": {}}
-    if JOURNAL_DB.is_file():
+    if JOURNAL_DB.is_file() and _journal_has_table("evidence_runs"):
         try:
             from tl_tools.core.evidence import EvidenceStore
 
-            _ev_latest = EvidenceStore(JOURNAL_DB).latest_scan()
+            _ev_latest = EvidenceStore(JOURNAL_DB, ensure_schema=False).latest_scan()
             if _ev_latest:
                 discovery_summary = {
                     "latest_scan": {
@@ -2565,13 +2605,60 @@ def api_thesis_action(thesis_id: str, req: ThesisActionRequest):
 # ---------------------------------------------------------------------------
 
 
+def _portfolio_overview(tickers: list[str] | None = None, as_of: str | None = None) -> dict[str, Any]:
+    """Read-only Phase 6 portfolio overview (no DB writes, no schema creation, no network)."""
+    errors: list[str] = []
+    pf = portfolio_mod.load_portfolio()
+    book = bench_tracker.read_bench_book(JOURNAL_DB, tickers=tickers)
+    theses: list[dict[str, Any]] = []
+    if JOURNAL_DB.is_file() and _journal_has_table("theses"):
+        try:
+            from tl_tools.core.thesis import ThesisStore
+
+            theses = ThesisStore(JOURNAL_DB, ensure_schema=False).list_theses(limit=500)
+        except Exception as exc:
+            logger.warning("Portfolio overview thesis read failed: %s", exc)
+            errors.append(f"theses: {type(exc).__name__}")
+    try:
+        bench_ctx = benchmark_mod.read_nifty500_proxy_close(as_of)
+    except Exception as exc:
+        bench_ctx = {
+            "symbol": "NIFTY500_PROXY", "is_tri": False,
+            "basis": "upstox_nifty500_price_index_cached", "price": None, "date": "",
+            "source": "unavailable", "cache_age_hours": None, "stale": False,
+            "warning": benchmark_mod.NIFTY500_PROXY_WARNING,
+            "errors": [f"benchmark:{type(exc).__name__}"],
+        }
+        errors.append(f"benchmark: {type(exc).__name__}")
+    try:
+        gate = validation_mod.compute_forward_validation_gate(REVIEWS_JSON_PATH)
+    except Exception as exc:
+        gate = {"status": "PAPER_ONLY", "paper_mode": True, "matured_reviews": 0,
+                "min_required": validation_mod.MIN_MATURED_FOR_EDGE, "errors": [str(exc)]}
+    overview = portfolio_analytics.build_portfolio_overview(
+        pf,
+        book,
+        theses,
+        benchmark_ctx=bench_ctx,
+        as_of=as_of,
+        tickers=tickers,
+        validation_gate=gate,
+    )
+    if errors:
+        overview["errors"] = list(overview.get("errors") or []) + errors
+    return overview
+
+
 @app.get("/api/bench")
 def api_get_bench(state: str = Query(default=""), include_archived: bool = Query(default=False)):
     if not JOURNAL_DB.is_file() or not _journal_has_table("tracked_positions"):
+        overview = _portfolio_overview()
         return _safe_json({
             "positions": [], "counts": {}, "thesis_counts": {}, "total_active": 0,
             "cap": bench_tracker.DEFAULT_BENCH_CAP, "issue_count": 0,
-            "custom_triggers_fired": 0, "last_check_at": "", "errors": [],
+            "custom_triggers_fired": 0, "last_check_at": "",
+            "errors": list(overview.get("errors") or []),
+            "portfolio_analytics": {k: v for k, v in overview.items() if k != "positions"},
         })
     bt = bench_tracker.BenchTracker(JOURNAL_DB, ensure_schema=False)
     all_active = bt.list_positions(include_archived=False)
@@ -2606,6 +2693,26 @@ def api_get_bench(state: str = Query(default=""), include_archived: bool = Query
         th_st = str(r.get("thesis_status") or "").strip().upper()
         if th_st:
             thesis_counts[th_st] = thesis_counts.get(th_st, 0) + 1
+    overview = _portfolio_overview()
+    pa_rows = {str(x.get("ticker") or "").upper(): x for x in (overview.get("positions") or []) if isinstance(x, dict)}
+    for r in rows:
+        pr = pa_rows.get(str(r.get("ticker") or "").upper())
+        if not pr:
+            continue
+        r["paper_cost_basis_inr"] = pr.get("paper_cost_basis_inr")
+        r["paper_market_value_inr"] = pr.get("paper_market_value_inr")
+        r["benchmark_ret_pct"] = pr.get("benchmark_ret_pct")
+        r["alpha_vs_nifty500_proxy_pct"] = pr.get("alpha_vs_nifty500_proxy_pct")
+        r["thesis_expected_return_pct"] = pr.get("thesis_expected_return_pct")
+        r["thesis_ev_status"] = pr.get("thesis_ev_status")
+        r["thesis_weight_pct"] = pr.get("thesis_weight_pct")
+        r["weight_source"] = pr.get("weight_source")
+        r["excluded_from_paper_book"] = bool(pr.get("excluded_from_paper_book"))
+        r["analytics_flags"] = list(dict.fromkeys((pr.get("analytics_flags") or []) + (pr.get("flags") or [])))
+    for e in overview.get("errors") or []:
+        if e not in errors:
+            errors.append(str(e))
+    analytics = {k: v for k, v in overview.items() if k != "positions"}
     return _safe_json(
         {
             "positions": rows,
@@ -2617,6 +2724,7 @@ def api_get_bench(state: str = Query(default=""), include_archived: bool = Query
             "custom_triggers_fired": custom_fired_count,
             "last_check_at": last_check_at,
             "errors": errors,
+            "portfolio_analytics": analytics,
         }
     )
 
@@ -2711,7 +2819,7 @@ def _read_cache_entry_with_meta(key: str) -> tuple[dict[str, Any] | None, dict[s
     if not CACHE_DB.is_file():
         return None, meta
     try:
-        with open_db(CACHE_DB, timeout=5.0, row_factory=False) as conn:
+        with open_db_ro(CACHE_DB, timeout=5.0, row_factory=False) as conn:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(cache_entries)").fetchall()}
             sel = "payload_json, created_at, expires_at" if "expires_at" in cols else "payload_json, created_at, NULL"
             row = conn.execute(f"SELECT {sel} FROM cache_entries WHERE key = ?", (key,)).fetchone()
@@ -2738,7 +2846,43 @@ def _read_cache_entry_with_meta(key: str) -> tuple[dict[str, Any] | None, dict[s
         return None, meta
 
 
+class PortfolioHoldingIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ticker: str = Field(min_length=1, max_length=24, pattern=r"^[A-Za-z0-9._-]+$")
+    sector: str = Field(default="", max_length=48)
+    # Legacy numeric fields remain permissive at the model layer and are sanitized to
+    # None in api_save_portfolio (preserves pre-Phase-6 tolerance of NaN/negative inputs).
+    weight_pct: float | None = None
+    value_inr: float | None = None
+    qty: float | None = None
+    avg_price: float | None = None
+    risk_pct: float | None = None
+    entry_date: str | None = None
+    stop_price: float | None = Field(default=None, gt=0, le=1_000_000_000, allow_inf_nan=False)
+    thesis_id: str | None = Field(default=None, max_length=64, pattern=r"^[A-Za-z0-9._:-]*$")
+    correlation_group: str | None = Field(default=None, max_length=32, pattern=r"^[A-Za-z0-9 _.-]*$")
+
+    @field_validator("entry_date")
+    @classmethod
+    def _valid_entry_date(cls, value: str | None) -> str | None:
+        if value is None or str(value).strip() == "":
+            return None
+        s = str(value).strip()
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+            raise ValueError("entry_date must be a valid YYYY-MM-DD date")
+        try:
+            d = date.fromisoformat(s)
+        except ValueError as exc:
+            raise ValueError("entry_date must be a valid YYYY-MM-DD date") from exc
+        if d < date(1990, 1, 1) or d > date.today() + timedelta(days=1):
+            raise ValueError("entry_date must be between 1990-01-01 and today")
+        return d.isoformat()
+
+
 class PortfolioSaveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     total_capital_inr: float | None = Field(default=None, ge=0, le=1_000_000_000_000, allow_inf_nan=False)
     cash_pct: float | None = Field(default=None, ge=0, le=100, allow_inf_nan=False)
     current_drawdown_pct: float | None = Field(default=None, ge=0, le=100, allow_inf_nan=False)
@@ -2747,7 +2891,20 @@ class PortfolioSaveRequest(BaseModel):
     max_sector_weight_pct: float = Field(default=25.0, ge=5.0, le=100.0, allow_inf_nan=False)
     max_positions: int = Field(default=15, ge=1, le=100)
     min_cash_pct: float = Field(default=10.0, ge=0.0, le=95.0, allow_inf_nan=False)
-    holdings: list[dict[str, Any]] = Field(default_factory=list, max_length=200)
+    max_correlation_cluster_pct: float | None = Field(default=None, ge=5.0, le=100.0, allow_inf_nan=False)
+    max_portfolio_heat_pct: float | None = Field(default=None, ge=0.5, le=20.0, allow_inf_nan=False)
+    holdings: list[PortfolioHoldingIn] = Field(default_factory=list, max_length=200)
+    confirm: bool = False
+    replace_corrupt: bool = False
+
+
+class PortfolioHoldingPatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    entry_date: str | None = None
+    stop_price: float | None = Field(default=None, gt=0, le=1_000_000_000, allow_inf_nan=False)
+    thesis_id: str | None = Field(default=None, max_length=64)
+    correlation_group: str | None = Field(default=None, max_length=32)
     confirm: bool = False
 
 
@@ -2973,54 +3130,226 @@ def api_get_portfolio():
     return _safe_json({**pf, "summary": portfolio_mod.format_portfolio_summary(pf)})
 
 
+@app.get("/api/portfolio/analytics")
+def api_get_portfolio_analytics(as_of: str = Query(default="")):
+    """Read-only paper-book / thesis-attribution / expected-return / heat overview."""
+    a = str(as_of or "").strip()
+    if a:
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", a):
+            raise HTTPException(status_code=400, detail="Invalid as_of date (expected YYYY-MM-DD).")
+        try:
+            d = datetime.strptime(a, "%Y-%m-%d").date()
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid as_of date (expected YYYY-MM-DD).")
+        if d < date(1990, 1, 1) or d > date.today() + timedelta(days=1):
+            raise HTTPException(status_code=400, detail="as_of date out of allowed range.")
+    return _safe_json(_portfolio_overview(as_of=a or None))
+
+
 @app.post("/api/portfolio")
 def api_save_portfolio(req: PortfolioSaveRequest):
-    """Save user's real local data/portfolio.json atomically (never invents missing values)."""
     if not req.confirm:
         raise HTTPException(status_code=400, detail="Explicit confirmation required (confirm=true).")
+    with _PORTFOLIO_WRITE_LOCK:
+        return _api_save_portfolio_locked(req)
+
+
+def _api_save_portfolio_locked(req: PortfolioSaveRequest):
+    """Save user's real local data/portfolio.json atomically (caller holds write lock)."""
+    fp = portfolio_mod.DEFAULT_PORTFOLIO_PATH
+    existing_raw: dict[str, Any] = {}
+    corrupt_existing = False
+    if fp.is_file():
+        try:
+            parsed = json.loads(fp.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                existing_raw = parsed
+            else:
+                corrupt_existing = True
+        except Exception:
+            corrupt_existing = True
+    warnings: list[str] = []
+    if corrupt_existing:
+        if not req.replace_corrupt:
+            raise HTTPException(status_code=409, detail="portfolio.json is corrupt; set replace_corrupt=true to overwrite")
+        try:
+            backup = fp.with_name(f"{fp.name}.corrupt-{datetime.now().strftime('%Y%m%d%H%M%S')}")
+            backup.write_bytes(fp.read_bytes())
+            warnings.append(f"previous corrupt portfolio.json backed up to {backup.name}")
+        except OSError:
+            warnings.append("previous corrupt portfolio.json could not be backed up")
+
+    def _opt_f(v: Any, *, positive: bool = False) -> float | None:
+        if v is None or v == "" or isinstance(v, bool):
+            return None
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(f):
+            return None
+        if positive and f <= 0:
+            return None
+        if not positive and f < 0:
+            return None
+        return f
+
+    using_existing_holdings = not ("holdings" in req.model_fields_set or not isinstance(existing_raw.get("holdings"), list))
+    raw_holdings = existing_raw.get("holdings") or [] if using_existing_holdings else req.holdings
+    existing_by_tk: dict[str, dict[str, Any]] = {}
+    if isinstance(existing_raw.get("holdings"), list):
+        for item in existing_raw["holdings"]:
+            if isinstance(item, dict):
+                etk = str(item.get("ticker") or "").strip().upper()
+                if etk and etk not in existing_by_tk:
+                    existing_by_tk[etk] = item
     clean_holdings: list[dict[str, Any]] = []
-    for h in req.holdings:
-        if not isinstance(h, dict):
-            continue
-        tk = re.sub(r"[^A-Z0-9._-]+", "", str(h.get("ticker") or "").strip().upper())
+    seen_tickers: set[str] = set()
+    known_holding_keys = {
+        "ticker", "sector", "weight_pct", "value_inr", "qty", "avg_price", "risk_pct",
+        "entry_date", "stop_price", "thesis_id", "correlation_group",
+    }
+    for h in raw_holdings:
+        if isinstance(h, dict):
+            ticker_raw = h.get("ticker")
+            sector_raw = h.get("sector")
+            item = h
+        else:
+            ticker_raw = getattr(h, "ticker", "")
+            sector_raw = getattr(h, "sector", "")
+            item = h
+        tk = re.sub(r"[^A-Z0-9._-]+", "", str(ticker_raw or "").strip().upper())
         if not tk:
             continue
-        sec = str(h.get("sector") or "").strip().upper()
-        def _opt_f(v: Any) -> float | None:
-            if v is None or v == "":
-                return None
-            try:
-                f = float(v)
-                return f if (math.isfinite(f) and f >= 0.0) else None
-            except (TypeError, ValueError):
-                return None
-        clean_holdings.append({
+        if tk in seen_tickers:
+            if not using_existing_holdings:
+                raise HTTPException(status_code=400, detail=f"Duplicate holding ticker: {tk}")
+        seen_tickers.add(tk)
+        sec = str(sector_raw or "").strip().upper()
+
+        def _hv(name: str, default: Any = None) -> Any:
+            return item.get(name, default) if isinstance(item, dict) else getattr(item, name, default)
+
+        holding_out: dict[str, Any] = {
             "ticker": tk,
             "sector": sec,
-            "weight_pct": _opt_f(h.get("weight_pct")),
-            "value_inr": _opt_f(h.get("value_inr")),
-            "qty": _opt_f(h.get("qty")),
-            "avg_price": _opt_f(h.get("avg_price")),
-        })
+            "weight_pct": _opt_f(_hv("weight_pct")),
+            "value_inr": _opt_f(_hv("value_inr")),
+            "qty": _opt_f(_hv("qty")),
+            "avg_price": _opt_f(_hv("avg_price")),
+        }
+        risk_pct = _opt_f(_hv("risk_pct"), positive=True)
+        if risk_pct is not None and risk_pct <= 100.0:
+            holding_out["risk_pct"] = risk_pct
+        ed = _hv("entry_date")
+        if ed not in (None, ""):
+            holding_out["entry_date"] = str(ed)
+        sp = _hv("stop_price")
+        if sp is not None and sp != "":
+            holding_out["stop_price"] = sp
+        tid = str(_hv("thesis_id") or "").strip()
+        if tid:
+            holding_out["thesis_id"] = tid
+        grp_raw = str(_hv("correlation_group") or "").strip()
+        if grp_raw:
+            grp = re.sub(r"\s+", " ", re.sub(r"[^A-Za-z0-9 _-]+", "", grp_raw).strip().upper())[:32]
+            if grp:
+                holding_out["correlation_group"] = grp
+        existing_h = existing_by_tk.get(tk, {})
+        unknown_holding = {k: v for k, v in existing_h.items() if k not in known_holding_keys}
+        clean_holdings.append({**unknown_holding, **holding_out})
 
-    payload = {
-        "total_capital_inr": req.total_capital_inr,
-        "cash_pct": req.cash_pct,
-        "current_drawdown_pct": req.current_drawdown_pct,
-        "risk_per_trade_pct": req.risk_per_trade_pct,
-        "max_single_weight_pct": req.max_single_weight_pct,
-        "max_sector_weight_pct": req.max_sector_weight_pct,
-        "max_positions": req.max_positions,
-        "min_cash_pct": req.min_cash_pct,
+    def _eff(name: str, default: Any = None) -> Any:
+        if name in req.model_fields_set:
+            return getattr(req, name)
+        if name in existing_raw:
+            return existing_raw.get(name)
+        return getattr(req, name) if hasattr(req, name) else default
+
+    # Preserve unknown top-level keys already in the user's file.
+    payload: dict[str, Any] = dict(existing_raw)
+    payload.update({
+        "total_capital_inr": _eff("total_capital_inr"),
+        "cash_pct": _eff("cash_pct"),
+        "current_drawdown_pct": _eff("current_drawdown_pct"),
+        "risk_per_trade_pct": _eff("risk_per_trade_pct"),
+        "max_single_weight_pct": _eff("max_single_weight_pct"),
+        "max_sector_weight_pct": _eff("max_sector_weight_pct"),
+        "max_positions": _eff("max_positions"),
+        "min_cash_pct": _eff("min_cash_pct"),
         "holdings": clean_holdings,
-    }
-    fp = portfolio_mod.DEFAULT_PORTFOLIO_PATH
-    fp.parent.mkdir(parents=True, exist_ok=True)
-    tmp = fp.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    os.replace(tmp, fp)
-    loaded = portfolio_mod.load_portfolio(fp)
-    return _safe_json({**loaded, "summary": portfolio_mod.format_portfolio_summary(loaded)})
+    })
+    for cap_name in ("max_correlation_cluster_pct", "max_portfolio_heat_pct"):
+        cap_val = _eff(cap_name)
+        if cap_val is not None:
+            payload[cap_name] = cap_val
+    loaded = portfolio_mod.save_portfolio(payload, path=fp)
+    return _safe_json({**loaded, "summary": portfolio_mod.format_portfolio_summary(loaded), "warnings": warnings})
+
+
+@app.post("/api/portfolio/holdings/{ticker}")
+def api_patch_portfolio_holding(ticker: str, req: PortfolioHoldingPatchRequest):
+    """Confirm-gated narrow patch of optional holding metadata (preserves unknown JSON keys)."""
+    if not req.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required (confirm=true).")
+    tk = re.sub(r"[^A-Z0-9._-]+", "", str(ticker or "").strip().upper())
+    if not tk:
+        raise HTTPException(status_code=400, detail="Valid ticker required.")
+    fields: dict[str, Any] = {}
+    for name in ("entry_date", "stop_price", "thesis_id", "correlation_group"):
+        if name in req.model_fields_set:
+            fields[name] = getattr(req, name)
+    if not fields:
+        raise HTTPException(status_code=400, detail="No optional fields provided")
+    warnings: list[str] = []
+    tid = fields.get("thesis_id")
+    if tid not in (None, ""):
+        has_theses_table = False
+        if JOURNAL_DB.is_file():
+            try:
+                with open_db_ro(JOURNAL_DB) as conn:
+                    has_theses_table = bool(
+                        conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='theses'").fetchone()
+                    )
+            except Exception as exc:
+                logger.warning("Portfolio patch thesis verification failed: %s", exc)
+                raise HTTPException(status_code=503, detail="journal.db is unreadable; cannot verify thesis_id")
+        if has_theses_table:
+            try:
+                from tl_tools.core.thesis import ThesisStore
+
+                thesis = ThesisStore(JOURNAL_DB, ensure_schema=False).get_thesis(str(tid))
+            except Exception as exc:
+                logger.warning("Thesis lookup failed for portfolio patch: %s", exc)
+                raise HTTPException(status_code=503, detail="Thesis lookup failed; cannot verify thesis_id")
+            if thesis is None:
+                raise HTTPException(status_code=400, detail="Unknown thesis_id")
+            other_tk = str(thesis.get("ticker") or "").strip().upper()
+            if other_tk and other_tk != tk:
+                raise HTTPException(status_code=400, detail=f"thesis_id belongs to {other_tk}")
+        else:
+            warnings.append("thesis_not_verified")
+    try:
+        with _PORTFOLIO_WRITE_LOCK:
+            loaded = portfolio_mod.update_holding_optional_fields(tk, fields, path=portfolio_mod.DEFAULT_PORTFOLIO_PATH)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="portfolio.json is not configured")
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc).strip("'"))
+    except ValueError as exc:
+        msg = str(exc)
+        if "corrupt" in msg.lower():
+            raise HTTPException(status_code=409, detail="portfolio.json is corrupt; refusing to modify")
+        raise HTTPException(status_code=400, detail=msg)
+    holding = (loaded.get("holdings_by_ticker") or {}).get(tk)
+    return _safe_json({
+        "updated": True,
+        "ticker": tk,
+        "holding": holding,
+        "portfolio": loaded,
+        "warnings": warnings,
+        "errors": list(loaded.get("errors") or []),
+    })
 
 
 @app.post("/api/upstox/check")
@@ -3138,7 +3467,7 @@ def api_get_atlas():
         try:
             from tl_tools.core.evidence import get_evidence_summary
 
-            evidence_summary = get_evidence_summary(JOURNAL_DB)
+            evidence_summary = get_evidence_summary(JOURNAL_DB, ensure_schema=False)
             if evidence_summary.get("errors"):
                 errors.extend(str(e) for e in evidence_summary["errors"])
         except Exception as exc:
@@ -3217,9 +3546,9 @@ def api_get_discovery(
     latest: dict[str, Any] | None = None
     scans: list[dict[str, Any]] = []
     candidates: list[dict[str, Any]] = []
-    if JOURNAL_DB.is_file():
+    if JOURNAL_DB.is_file() and _journal_has_table("evidence_runs"):
         try:
-            store = EvidenceStore(JOURNAL_DB)
+            store = EvidenceStore(JOURNAL_DB, ensure_schema=False)
             latest = store.get_scan(scan_id) if scan_id else store.latest_scan()
             scans = store.list_scans(limit=20)
             sid = scan_id or (latest.get("scan_id") if latest else None)
@@ -3234,7 +3563,7 @@ def api_get_discovery(
     }
     if JOURNAL_DB.is_file():
         try:
-            summary = get_evidence_summary(JOURNAL_DB)
+            summary = get_evidence_summary(JOURNAL_DB, ensure_schema=False)
             if summary.get("errors"):
                 errors.extend(str(e) for e in summary["errors"])
         except Exception as exc:

@@ -6,6 +6,7 @@ import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
+from urllib.parse import quote
 
 
 @contextmanager
@@ -55,7 +56,8 @@ def open_db_ro(
     # immutable=1 prevents SQLite from creating -wal/-shm sidecar files on reads.
     # If a live WAL already exists, use normal read-only mode so we see its contents.
     wal_exists = p.with_name(p.name + "-wal").is_file()
-    uri = f"file:{p.as_posix()}?mode=ro" if wal_exists else f"file:{p.as_posix()}?mode=ro&immutable=1"
+    qpath = quote(p.as_posix(), safe="/:")
+    uri = f"file:{qpath}?mode=ro" if wal_exists else f"file:{qpath}?mode=ro&immutable=1"
     conn = sqlite3.connect(uri, uri=True, timeout=timeout)
     if row_factory:
         conn.row_factory = sqlite3.Row

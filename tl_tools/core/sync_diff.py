@@ -184,7 +184,9 @@ def load_active_bench_tickers(journal_db: Path | str | None = None) -> list[str]
     if not db.is_file():
         return []
     try:
-        with open_db(db, row_factory=False) as conn:
+        from tl_tools.core.db import open_db_ro
+
+        with open_db_ro(db, row_factory=False) as conn:
             tbl = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tracked_positions'"
             ).fetchone()

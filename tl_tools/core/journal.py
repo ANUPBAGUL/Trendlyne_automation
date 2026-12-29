@@ -10,7 +10,7 @@ from typing import Any
 
 import config
 
-from tl_tools.core.db import open_db
+from tl_tools.core.db import open_db, open_db_ro
 
 DEFAULT_JOURNAL_DB = config.DATA_DIR / "journal.db"
 
@@ -18,13 +18,17 @@ DEFAULT_JOURNAL_DB = config.DATA_DIR / "journal.db"
 class ResearchJournal:
     """Tracks every analyzed call, user decision, revisit trigger, and multi-horizon review."""
 
-    def __init__(self, db_path: Path | str | None = None) -> None:
+    def __init__(self, db_path: Path | str | None = None, *, ensure_schema: bool = True) -> None:
         self.db_path = Path(db_path) if db_path is not None else DEFAULT_JOURNAL_DB
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._ensure_schema()
+        if ensure_schema:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._ensure_schema()
 
     def _connect(self):
         return open_db(self.db_path)
+
+    def _connect_ro(self):
+        return open_db_ro(self.db_path)
 
     def _ensure_schema(self) -> None:
         with self._connect() as conn:
@@ -194,7 +198,9 @@ class ResearchJournal:
             conn.commit()
 
     def list_scan_quality(self, limit: int = 20) -> list[dict[str, Any]]:
-        with self._connect() as conn:
+        if not self.db_path.is_file():
+            return []
+        with self._connect_ro() as conn:
             rows = conn.execute(
                 "SELECT * FROM scan_quality ORDER BY id DESC LIMIT ?",
                 (int(limit),),
@@ -309,7 +315,9 @@ class ResearchJournal:
 
     def get_open_radar_triggers(self, limit: int = 10) -> list[dict[str, Any]]:
         """Return tickers whose LATEST journal verdict is TRACK_WAIT_FOR_ENTRY / VERIFY_GAP with a trigger."""
-        with self._connect() as conn:
+        if not self.db_path.is_file():
+            return []
+        with self._connect_ro() as conn:
             rows = conn.execute(
                 """
                 SELECT j.ticker, j.stock_name, j.track, j.action, j.revisit_trigger, j.trigger_rule_json, j.run_date

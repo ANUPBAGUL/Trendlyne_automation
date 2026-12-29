@@ -601,6 +601,96 @@ def evaluate_position_state(
     }
 
 
+def read_bench_book(
+    db_path: Path | str | None = None,
+    *,
+    tickers: list[str] | set[str] | None = None,
+    fills_limit: int = 5000,
+) -> dict[str, Any]:
+    """Read tracked positions + fills via immutable read-only SQLite (never migrates/writes)."""
+    path = Path(db_path) if db_path is not None else DEFAULT_JOURNAL_DB
+    out: dict[str, Any] = {
+        "ok": False,
+        "db_exists": path.is_file(),
+        "positions": [],
+        "fills": [],
+        "fills_truncated": False,
+        "tables": {"tracked_positions": False, "position_fills": False},
+        "errors": [],
+    }
+    if not path.is_file():
+        out["ok"] = True
+        return out
+    try:
+        with open_db_ro(path, timeout=15.0) as conn:
+            tables = {
+                r[0]
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            out["tables"]["tracked_positions"] = "tracked_positions" in tables
+            out["tables"]["position_fills"] = "position_fills" in tables
+            tick_list = sorted({str(t).strip().upper() for t in (tickers or []) if str(t).strip()})
+            if len(tick_list) > 500:
+                out["errors"].append("bench_read: ticker_filter_truncated_500")
+                tick_list = tick_list[:500]
+            if "tracked_positions" in tables:
+                params: list[Any] = []
+                sql = "SELECT * FROM tracked_positions"
+                if tick_list:
+                    placeholders = ",".join("?" for _ in tick_list)
+                    sql += f" WHERE ticker IN ({placeholders})"
+                    params.extend(tick_list)
+                sql += " ORDER BY bench_state ASC, ticker ASC"
+                rows = conn.execute(sql, params).fetchall()
+                for r in rows:
+                    d = dict(r)
+                    for src, dst in (("flags_json", "flags"), ("thesis_flags_json", "thesis_flags")):
+                        try:
+                            parsed = json.loads(d.get(src) or "[]")
+                            d[dst] = parsed if isinstance(parsed, list) else []
+                        except Exception:
+                            d[dst] = []
+                            out["errors"].append(f"{d.get('ticker', '?')}: corrupt {src}")
+                    if not d.get("track_mode"):
+                        d["track_mode"] = "paper"
+                    out["positions"].append(d)
+            if "position_fills" in tables:
+                lim = max(1, int(fills_limit or 5000))
+                fill_where = ""
+                fill_params: list[Any] = []
+                if tick_list:
+                    fill_where = f" WHERE ticker IN ({','.join('?' for _ in tick_list)})"
+                    fill_params = list(tick_list)
+                measures = 0
+                try:
+                    measures = int(conn.execute(
+                        f"SELECT COUNT(*) FROM position_fills{fill_where}", fill_params
+                    ).fetchone()[0] or 0)
+                except Exception as exc:
+                    out["errors"].append(f"bench_read: fills_count_failed:{type(exc).__name__}")
+                try:
+                    rows = conn.execute(
+                        f"SELECT * FROM position_fills{fill_where} ORDER BY trade_date ASC, created_at ASC, fill_id ASC LIMIT ?",
+                        fill_params + [lim],
+                    ).fetchall()
+                except Exception:
+                    try:
+                        rows = conn.execute(
+                            f"SELECT * FROM position_fills{fill_where} ORDER BY fill_id ASC LIMIT ?",
+                            fill_params + [lim],
+                        ).fetchall()
+                    except Exception as exc:
+                        out["errors"].append(f"bench_read: fills_read_failed:{type(exc).__name__}")
+                        out["tables"]["position_fills"] = False
+                        rows = []
+                out["fills"] = [dict(r) for r in rows]
+                out["fills_truncated"] = measures > lim
+        out["ok"] = True
+    except Exception as exc:
+        out["errors"].append(f"bench_read: {type(exc).__name__}")
+    return out
+
+
 class BenchTracker:
     """SQLite-backed Persistent Stock Lifecycle Tracker sharing data/journal.db."""
 
@@ -991,8 +1081,8 @@ class BenchTracker:
             raise ValueError("side must be BUY or SELL")
         q = _safe_float(qty)
         px = _safe_float(price)
-        if q is None or q <= 0:
-            raise ValueError("qty must be a finite number > 0")
+        if q is None or q < 1e-6:
+            raise ValueError("qty must be a finite number >= 1e-6")
         if px is None or px <= 0:
             raise ValueError("price must be a finite number > 0")
         td = str(trade_date or date.today().isoformat())[:10]

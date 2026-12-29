@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import config
-from tl_tools.core.db import open_db
+from tl_tools.core.db import open_db, open_db_ro
 
 DEFAULT_EVIDENCE_DB = config.DATA_DIR / "journal.db"
 SCHEMA_VERSION = 1
@@ -516,13 +516,17 @@ def _bounded_json(obj: dict[str, Any]) -> tuple[str, str]:
 class EvidenceStore:
     """SQLite Evidence Lake in data/journal.db (additive tables)."""
 
-    def __init__(self, db_path: Path | str | None = None) -> None:
+    def __init__(self, db_path: Path | str | None = None, *, ensure_schema: bool = True) -> None:
         self.db_path = Path(db_path) if db_path is not None else DEFAULT_EVIDENCE_DB
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._ensure_schema()
+        if ensure_schema:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._ensure_schema()
 
     def _connect(self):
         return open_db(self.db_path)
+
+    def _connect_ro(self):
+        return open_db_ro(self.db_path)
 
     def _ensure_schema(self) -> None:
         with self._connect() as conn:
@@ -656,18 +660,33 @@ class EvidenceStore:
         return {"runs_upserted": 1, "candidates_inserted": inserted}
 
     def get_scan(self, scan_id: str) -> dict[str, Any] | None:
-        with self._connect() as conn:
-            row = conn.execute("SELECT * FROM evidence_runs WHERE scan_id = ?", (str(scan_id),)).fetchone()
+        if not self.db_path.is_file():
+            return None
+        try:
+            with self._connect_ro() as conn:
+                row = conn.execute("SELECT * FROM evidence_runs WHERE scan_id = ?", (str(scan_id),)).fetchone()
+        except Exception:
+            return None
         return self._run_row(row) if row else None
 
     def latest_scan(self) -> dict[str, Any] | None:
-        with self._connect() as conn:
-            row = conn.execute("SELECT * FROM evidence_runs ORDER BY knowledge_time DESC, scan_id DESC LIMIT 1").fetchone()
+        if not self.db_path.is_file():
+            return None
+        try:
+            with self._connect_ro() as conn:
+                row = conn.execute("SELECT * FROM evidence_runs ORDER BY knowledge_time DESC, scan_id DESC LIMIT 1").fetchone()
+        except Exception:
+            return None
         return self._run_row(row) if row else None
 
     def list_scans(self, limit: int = 20) -> list[dict[str, Any]]:
-        with self._connect() as conn:
-            rows = conn.execute("SELECT * FROM evidence_runs ORDER BY knowledge_time DESC, scan_id DESC LIMIT ?", (int(limit),)).fetchall()
+        if not self.db_path.is_file():
+            return []
+        try:
+            with self._connect_ro() as conn:
+                rows = conn.execute("SELECT * FROM evidence_runs ORDER BY knowledge_time DESC, scan_id DESC LIMIT ?", (int(limit),)).fetchall()
+        except Exception:
+            return []
         return [self._run_row(r) for r in rows]
 
     def list_candidates(
@@ -693,8 +712,13 @@ class EvidenceStore:
             params.append(f"%,{str(lens)},%")
         sql += " ORDER BY rank_score IS NULL, rank_score DESC, ticker ASC LIMIT ?"
         params.append(int(limit))
-        with self._connect() as conn:
-            rows = conn.execute(sql, params).fetchall()
+        if not self.db_path.is_file():
+            return []
+        try:
+            with self._connect_ro() as conn:
+                rows = conn.execute(sql, params).fetchall()
+        except Exception:
+            return []
         out = []
         for r in rows:
             out.append(self._candidate_row(r))
@@ -711,13 +735,20 @@ class EvidenceStore:
             params.append(str(as_of))
         sql += " ORDER BY valid_time DESC, knowledge_time DESC, id DESC LIMIT ?"
         params.append(int(limit))
-        with self._connect() as conn:
-            rows = conn.execute(sql, params).fetchall()
+        if not self.db_path.is_file():
+            return []
+        try:
+            with self._connect_ro() as conn:
+                rows = conn.execute(sql, params).fetchall()
+        except Exception:
+            return []
         return [self._candidate_row(r) for r in rows]
 
     def get_summary(self) -> dict[str, Any]:
         try:
-            with self._connect() as conn:
+            if not self.db_path.is_file():
+                return {"scans": 0, "candidates": 0, "unique_tickers": 0, "latest_scan": None, "errors": []}
+            with self._connect_ro() as conn:
                 scans = conn.execute("SELECT COUNT(*) FROM evidence_runs").fetchone()[0]
                 cands = conn.execute("SELECT COUNT(*) FROM candidate_evidence").fetchone()[0]
                 tickers = conn.execute("SELECT COUNT(DISTINCT ticker) FROM candidate_evidence").fetchone()[0]
@@ -855,8 +886,8 @@ def persist_evidence_from_state(
     return store.replace_scan(str(scan_id), run, candidates)
 
 
-def get_evidence_summary(db_path: Path | str | None = None) -> dict[str, Any]:
+def get_evidence_summary(db_path: Path | str | None = None, *, ensure_schema: bool = False) -> dict[str, Any]:
     try:
-        return EvidenceStore(db_path).get_summary()
+        return EvidenceStore(db_path, ensure_schema=ensure_schema).get_summary()
     except Exception as exc:
         return {"scans": 0, "candidates": 0, "unique_tickers": 0, "latest_scan": None, "errors": [f"{type(exc).__name__}: {exc}"]}

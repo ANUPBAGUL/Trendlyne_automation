@@ -11,13 +11,18 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import os
 import re
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
 log = logging.getLogger(__name__)
 
 DEFAULT_PORTFOLIO_PATH = Path(__file__).resolve().parents[2] / "data" / "portfolio.json"
+SCHEMA_VERSION = 2
+_THESIS_ID_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
 
 DEFAULT_RISK_PER_TRADE_PCT = 0.75
 DEFAULT_MAX_SINGLE_WEIGHT_PCT = 10.0
@@ -189,12 +194,128 @@ def _opt_float(val: Any) -> float | None:
         out = float(val)
     except (TypeError, ValueError):
         return None
-    return out if out == out else None  # reject NaN
+    return out if math.isfinite(out) else None
 
 
 def _opt_int(val: Any) -> int | None:
     f = _opt_float(val)
-    return int(f) if f is not None else None
+    if f is None:
+        return None
+    try:
+        return int(f)
+    except (OverflowError, ValueError):
+        return None
+
+
+def validate_optional_holding_fields(
+    item: dict[str, Any],
+    *,
+    ticker: str = "",
+    sector: str = "",
+    today: date | None = None,
+) -> tuple[dict[str, Any], list[str]]:
+    """Validate optional Phase 6 holding metadata without fabricating absent values."""
+    errs: list[str] = []
+    tk = str(ticker or item.get("ticker") or "").strip().upper()
+    sec = str(sector or item.get("sector") or "").strip().upper()
+    day = today or date.today()
+
+    raw_ed = item.get("entry_date")
+    entry_date: str | None = None
+    if raw_ed not in (None, ""):
+        s = str(raw_ed).strip()
+        parsed = None
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+            try:
+                parsed = date.fromisoformat(s)
+            except ValueError:
+                parsed = None
+        if parsed is None or parsed < date(1990, 1, 1) or parsed > day + timedelta(days=1):
+            errs.append(f"holding {tk}: entry_date must be YYYY-MM-DD between 1990-01-01 and today")
+        else:
+            entry_date = parsed.isoformat()
+
+    raw_stop = item.get("stop_price")
+    stop_price: float | None = None
+    if raw_stop not in (None, ""):
+        if isinstance(raw_stop, bool):
+            errs.append(f"holding {tk}: stop_price must be a finite number in (0, 1e9]")
+        else:
+            try:
+                f = float(raw_stop)
+            except (TypeError, ValueError):
+                f = float("nan")
+            if not math.isfinite(f) or not (0.0 < f <= 1_000_000_000.0):
+                errs.append(f"holding {tk}: stop_price must be a finite number in (0, 1e9]")
+            else:
+                stop_price = f
+
+    raw_tid = item.get("thesis_id")
+    thesis_id = ""
+    if raw_tid not in (None, ""):
+        s = str(raw_tid).strip()
+        if len(s) > 64 or not _THESIS_ID_RE.match(s):
+            errs.append(f"holding {tk}: thesis_id must match ^[A-Za-z0-9._:-]+$ (<=64 chars)")
+        else:
+            thesis_id = s
+
+    derived = sector_cluster(sec)
+    raw_group = item.get("correlation_group")
+    manual = False
+    if raw_group is None or str(raw_group).strip() == "":
+        cluster = derived
+    else:
+        cleaned = re.sub(r"[^A-Z0-9 _-]+", "", str(raw_group).strip().upper())
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()[:32]
+        if not cleaned:
+            errs.append(f"holding {tk}: correlation_group invalid; using sector cluster")
+            cluster = derived
+        else:
+            if cleaned != str(raw_group).strip().upper() or len(str(raw_group).strip()) > 32:
+                errs.append(f"holding {tk}: correlation_group sanitized")
+            cluster = cleaned
+            manual = True
+    return {
+        "entry_date": entry_date,
+        "stop_price": stop_price,
+        "thesis_id": thesis_id,
+        "correlation_group": cluster,
+        "correlation_group_is_manual": manual,
+    }, errs
+
+
+def _max_gross_raw(
+    portfolio: dict[str, Any] | None,
+    regime: dict[str, Any] | None = None,
+    market_pulse: dict[str, Any] | None = None,
+) -> float:
+    p = portfolio if isinstance(portfolio, dict) else {}
+    sub = str((regime or {}).get("sub_regime") or "").strip().upper()
+    stance = str((regime or {}).get("stance") or "NEUTRAL").strip().upper()
+    gross_base = {
+        "BULL_EXPANSION": 95.0,
+        "BULL_PULLBACK": 80.0,
+        "EARLY_RECOVERY": 70.0,
+        "SIDEWAYS_CHOP": 70.0,
+        "BEAR_DEFENSIVE": 40.0,
+        "UNKNOWN": 60.0,
+    }.get(sub, 90.0)
+    min_cash = float(p.get("min_cash_pct") or DEFAULT_MIN_CASH_PCT)
+    max_gross = min(100.0 - min_cash, gross_base)
+    if stance == "RISK_OFF":
+        max_gross = min(max_gross, 55.0)
+    if evaluate_portfolio_kill_switch(p, regime, market_pulse)["level"] == "RED":
+        max_gross = 0.0
+    return max_gross
+
+
+def max_gross_exposure_pct(
+    portfolio: dict[str, Any] | None,
+    regime: dict[str, Any] | None = None,
+    market_pulse: dict[str, Any] | None = None,
+) -> float:
+    """Deterministic max gross exposure cap under the current regime/kill switch."""
+    return round(_max_gross_raw(portfolio, regime, market_pulse), 1)
 
 
 def _empty_portfolio(path: Path, errors: list[str] | None = None) -> dict[str, Any]:
@@ -213,7 +334,11 @@ def _empty_portfolio(path: Path, errors: list[str] | None = None) -> dict[str, A
         "min_cash_pct": DEFAULT_MIN_CASH_PCT,
         "max_correlation_cluster_pct": DEFAULT_MAX_CLUSTER_WEIGHT_PCT,
         "max_portfolio_heat_pct": DEFAULT_MAX_PORTFOLIO_HEAT_PCT,
+        "schema_version": None,
         "holdings": [],
+        "holdings_by_ticker": {},
+        "thesis_ids": [],
+        "correlation_groups": {},
         "held_count": 0,
         "held_tickers": [],
         "holding_weights_pct": {},
@@ -283,6 +408,7 @@ def load_portfolio(path: Path | str | None = None) -> dict[str, Any]:
         raw_holdings = []
 
     holdings: list[dict[str, Any]] = []
+    holdings_by_ticker: dict[str, dict[str, Any]] = {}
     holding_weights: dict[str, float] = {}
     sector_weights: dict[str, float] = {}
     cluster_weights: dict[str, float] = {}
@@ -300,13 +426,15 @@ def load_portfolio(path: Path | str | None = None) -> dict[str, Any]:
         if not tk:
             continue
         sec = str(item.get("sector") or "").strip().upper()
-        cluster = str(item.get("correlation_group") or "").strip().upper() or sector_cluster(sec)
+        opt, opt_errs = validate_optional_holding_fields(item, ticker=tk, sector=sec)
+        errors.extend(opt_errs)
+        cluster = opt["correlation_group"]
         wt = _opt_float(item.get("weight_pct"))
         val_inr = _opt_float(item.get("value_inr"))
         if wt is None and val_inr is not None and total_cap is not None and total_cap > 0:
             wt = round((val_inr / total_cap) * 100.0, 2)
         avg_price = _opt_float(item.get("avg_price"))
-        stop_price = _opt_float(item.get("stop_price"))
+        stop_price = opt["stop_price"]
         risk_h = _opt_float(item.get("risk_pct"))
         if risk_h is None and avg_price and stop_price and 0 < stop_price < avg_price:
             risk_h = ((avg_price - stop_price) / avg_price) * 100.0
@@ -327,20 +455,58 @@ def load_portfolio(path: Path | str | None = None) -> dict[str, Any]:
             all_weights_known = False
         if tk not in held_tickers:
             held_tickers.append(tk)
-        holdings.append(
-            {
-                "ticker": tk,
-                "sector": sec,
-                "correlation_group": cluster,
-                "weight_pct": round(wt, 2) if wt is not None else None,
-                "avg_price": avg_price,
-                "qty": _opt_float(item.get("qty")),
-                "value_inr": val_inr,
-                "risk_pct": round(risk_h, 3) if risk_h is not None else None,
-            }
-        )
+        holding_row = {
+            "ticker": tk,
+            "sector": sec,
+            "correlation_group": cluster,
+            "correlation_group_is_manual": opt["correlation_group_is_manual"],
+            "weight_pct": round(wt, 2) if wt is not None else None,
+            "avg_price": avg_price,
+            "qty": _opt_float(item.get("qty")),
+            "value_inr": val_inr,
+            "risk_pct": round(risk_h, 3) if risk_h is not None else None,
+            "entry_date": opt["entry_date"],
+            "stop_price": stop_price,
+            "thesis_id": opt["thesis_id"],
+        }
+        holdings.append(holding_row)
+        prev_h = holdings_by_ticker.get(tk)
+        if prev_h is None:
+            holdings_by_ticker[tk] = dict(holding_row)
+        else:
+            if prev_h.get("weight_pct") is not None and holding_row["weight_pct"] is not None:
+                prev_h["weight_pct"] = round(prev_h["weight_pct"] + holding_row["weight_pct"], 2)
+            elif prev_h.get("weight_pct") is None:
+                prev_h["weight_pct"] = holding_row["weight_pct"]
+            for key in ("entry_date", "stop_price", "thesis_id"):
+                old_v = prev_h.get(key)
+                new_v = holding_row.get(key)
+                old_empty = old_v in (None, "")
+                new_empty = new_v in (None, "")
+                if old_empty and not new_empty:
+                    prev_h[key] = new_v
+                elif not old_empty and not new_empty and old_v != new_v:
+                    errors.append(f"holding {tk}: conflicting duplicate {key}; keeping first")
+            if holding_row.get("correlation_group_is_manual") and not prev_h.get("correlation_group_is_manual"):
+                prev_h["correlation_group"] = holding_row["correlation_group"]
+                prev_h["correlation_group_is_manual"] = True
+            for key in ("avg_price", "qty", "value_inr", "risk_pct"):
+                if prev_h.get(key) is None and holding_row.get(key) is not None:
+                    prev_h[key] = holding_row[key]
     open_heat = round(heat_sum, 2) if (positive_weight_holdings > 0 and heat_complete) else None
     heat_incomplete = positive_weight_holdings > 0 and not heat_complete
+
+    thesis_ids: list[str] = []
+    correlation_groups: dict[str, list[str]] = {}
+    for h in holdings:
+        tid = h.get("thesis_id") or ""
+        if tid and tid not in thesis_ids:
+            thesis_ids.append(tid)
+        grp = h.get("correlation_group") or "UNKNOWN"
+        correlation_groups.setdefault(grp, [])
+        if h["ticker"] not in correlation_groups[grp]:
+            correlation_groups[grp].append(h["ticker"])
+    schema_ver = _opt_int(raw.get("schema_version")) or 1
 
     invested_pct: float | None = None
     if holdings and all_weights_known:
@@ -375,7 +541,11 @@ def load_portfolio(path: Path | str | None = None) -> dict[str, Any]:
         "min_cash_pct": min_cash,
         "max_correlation_cluster_pct": max_cluster,
         "max_portfolio_heat_pct": max_heat,
+        "schema_version": schema_ver,
         "holdings": holdings,
+        "holdings_by_ticker": holdings_by_ticker,
+        "thesis_ids": thesis_ids,
+        "correlation_groups": correlation_groups,
         "held_count": len(held_tickers),
         "held_tickers": held_tickers,
         "holding_weights_pct": holding_weights,
@@ -411,7 +581,9 @@ def get_ticker_portfolio_context(
         sec_wt = round(float((p.get("sector_weights_pct") or {}).get(sec, 0.0)), 2)
         sec_room = round(max(0.0, max_sec - sec_wt), 2)
 
-    cluster = sector_cluster(sec) if sec else "UNKNOWN"
+    held_meta = (p.get("holdings_by_ticker") or {}).get(tk) or {}
+    manual_cluster = str(held_meta.get("correlation_group") or "").strip().upper()
+    cluster = manual_cluster or (sector_cluster(sec) if sec else "UNKNOWN")
     max_cluster = float(p.get("max_correlation_cluster_pct") or DEFAULT_MAX_CLUSTER_WEIGHT_PCT)
     cluster_wt: float | None = None
     cluster_room: float | None = None
@@ -421,23 +593,9 @@ def get_ticker_portfolio_context(
 
     dd = p.get("current_drawdown_pct")
     invested = p.get("invested_pct")
-    sub = str((regime or {}).get("sub_regime") or "").strip().upper()
-    stance = str((regime or {}).get("stance") or "NEUTRAL").strip().upper()
-    gross_base = {
-        "BULL_EXPANSION": 95.0,
-        "BULL_PULLBACK": 80.0,
-        "EARLY_RECOVERY": 70.0,
-        "SIDEWAYS_CHOP": 70.0,
-        "BEAR_DEFENSIVE": 40.0,
-        "UNKNOWN": 60.0,
-    }.get(sub, 90.0)
     min_cash = float(p.get("min_cash_pct") or DEFAULT_MIN_CASH_PCT)
-    max_gross = min(100.0 - min_cash, gross_base)
-    if stance == "RISK_OFF":
-        max_gross = min(max_gross, 55.0)
+    max_gross = _max_gross_raw(p, regime, market_pulse)
     ks = evaluate_portfolio_kill_switch(p, regime, market_pulse)
-    if ks["level"] == "RED":
-        max_gross = 0.0
     gross_room: float | None = None
     if configured and isinstance(invested, (int, float)) and invested is not None:
         gross_room = round(max(0.0, max_gross - float(invested)), 2)
@@ -478,6 +636,95 @@ def get_ticker_portfolio_context(
         "heat_incomplete": heat_incomplete,
         "kill_switch": ks,
     }
+
+
+def save_portfolio(payload: dict[str, Any], path: Path | str | None = None) -> dict[str, Any]:
+    """Atomically persist a canonical portfolio.json (schema_version=2)."""
+    fp = Path(path) if path is not None else DEFAULT_PORTFOLIO_PATH
+    raw = dict(payload or {})
+    raw["schema_version"] = SCHEMA_VERSION
+    holdings_in = raw.get("holdings")
+    if not isinstance(holdings_in, list):
+        raise ValueError("holdings must be a list")
+    raw["holdings"] = list(holdings_in)
+    fp.parent.mkdir(parents=True, exist_ok=True)
+    tmp = fp.with_name(f"{fp.name}.tmp")
+    try:
+        tmp.write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, fp)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    return load_portfolio(fp)
+
+
+def update_holding_optional_fields(
+    ticker: str,
+    fields: dict[str, Any],
+    *,
+    path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Patch only optional Phase 6 fields on one holding, preserving unknown JSON keys."""
+    fp = Path(path) if path is not None else DEFAULT_PORTFOLIO_PATH
+    if not fp.is_file():
+        raise FileNotFoundError(str(fp))
+    try:
+        raw = json.loads(fp.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ValueError(f"portfolio.json is corrupt: {type(exc).__name__}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError("portfolio.json must contain a JSON object")
+    holdings = raw.get("holdings")
+    if not isinstance(holdings, list):
+        raise KeyError(f"Holding not found: {ticker}")
+    tk = str(ticker or "").strip().upper()
+    target = None
+    for item in holdings:
+        if isinstance(item, dict) and str(item.get("ticker") or "").strip().upper() == tk:
+            target = item
+            break
+    if target is None:
+        raise KeyError(f"Holding not found: {tk}")
+    allowed = {"entry_date", "stop_price", "thesis_id", "correlation_group"}
+    if not isinstance(fields, dict):
+        raise ValueError("fields must be a dict")
+    if not fields:
+        raise ValueError("No optional fields provided")
+    unsupported = [k for k in fields if k not in allowed]
+    if unsupported:
+        raise ValueError(f"Unsupported optional fields: {', '.join(sorted(unsupported))}")
+    sec = str(target.get("sector") or "").strip().upper()
+    clean, errs = validate_optional_holding_fields(fields, ticker=tk, sector=sec)
+    # Only validate keys actually supplied; validate_optional_holding_fields defaults absent fields safely.
+    if errs:
+        raise ValueError("; ".join(errs))
+    for key in fields:
+        if key == "correlation_group":
+            raw_val = fields.get(key)
+            if raw_val is None or str(raw_val).strip() == "":
+                target.pop("correlation_group", None)
+            else:
+                target["correlation_group"] = clean["correlation_group"]
+        elif key == "entry_date":
+            target["entry_date"] = clean["entry_date"]
+        elif key == "stop_price":
+            target["stop_price"] = clean["stop_price"]
+        elif key == "thesis_id":
+            target["thesis_id"] = clean["thesis_id"]
+    tmp = fp.with_name(f"{fp.name}.tmp")
+    try:
+        tmp.write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, fp)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    return load_portfolio(fp)
 
 
 def format_portfolio_summary(portfolio: dict[str, Any] | None = None) -> str:

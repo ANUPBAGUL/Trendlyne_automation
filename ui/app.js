@@ -95,6 +95,17 @@ function renderErrorBanner(errors, prefix = "Data Error") {
   ]);
 }
 
+function fmtInr(v) {
+  if (v === null || v === undefined || !Number.isFinite(Number(v))) return "—";
+  return `₹${Number(v).toLocaleString("en-IN", { maximumFractionDigits: 2 })}`;
+}
+
+function fmtPctSigned(v) {
+  if (v === null || v === undefined || !Number.isFinite(Number(v))) return "—";
+  const n = Number(v);
+  return `${n >= 0 ? "+" : ""}${n.toFixed(2)}%`;
+}
+
 function setPill(id, ok, okLabel = "READY", offLabel = "OFF", warn = false) {
   const node = document.getElementById(id);
   if (!node) return;
@@ -829,6 +840,80 @@ async function loadDossier(sym) {
     makeStat("Portfolio Book", pf.portfolio_configured ? (pf.already_held ? `HELD ${pf.current_weight_pct ?? "?"}%` : "NOT HELD") : "NOT SET", pf.portfolio_configured && pf.sector_room_pct != null ? `Sector room ${pf.sector_room_pct}% · Cash ${pf.deployable_cash_pct ?? "?"}%` : "Copy portfolio.example.json -> data/portfolio.json"),
   ]));
 
+  const dpa = d.portfolio_analytics || {};
+  const dpos = dpa.position;
+  const dthesis = dpa.thesis;
+  if (dpos || (dpa.portfolio && dpa.portfolio.in_portfolio)) {
+    const pos = dpos || {};
+    const thr = dthesis || {};
+    const bm = dpa.benchmark || {};
+    const trackedQty = Number(pos.qty || 0);
+    const trimDossierBtn = trackedQty > 0 ? el("button", {
+      class: "ghost-btn",
+      style: "padding:4px 8px;font-size:11px;",
+      title: "Paper ledger only — no broker order",
+      text: "Trim",
+      onclick: async () => {
+        const rawPct = window.prompt(`Trim percent for ${d.ticker}:`, "25");
+        if (rawPct === null) return;
+        const pct = Number(rawPct);
+        if (!Number.isFinite(pct) || pct <= 0 || pct > 100) return toast("Invalid trim percent", "err");
+        const rawPx = window.prompt(`Trim price for ${d.ticker}:`, String(pos.last_ltp ?? ""));
+        if (rawPx === null) return;
+        const px = Number(rawPx);
+        if (!Number.isFinite(px) || px <= 0) return toast("Invalid price", "err");
+        try {
+          await api(`/api/bench/${encodeURIComponent(d.ticker)}/action`, {
+            method: "POST",
+            body: JSON.stringify({ action: "trim", trim_pct: pct, price: px, rule_key: "manual_trim", confirm: true }),
+          });
+          toast(`Trimmed ${d.ticker}`, "ok");
+          loadDossier(d.ticker);
+        } catch (e) { toast(e.message, "err"); }
+      },
+    }) : null;
+    const exitDossierBtn = trackedQty > 0 ? el("button", {
+      class: "danger-btn",
+      style: "padding:4px 8px;font-size:11px;",
+      title: "Paper ledger only — no broker order",
+      text: "Exit",
+      onclick: async () => {
+        const rawPx = window.prompt(`Exit price for ${d.ticker}:`, String(pos.last_ltp ?? ""));
+        if (rawPx === null) return;
+        const px = Number(rawPx);
+        if (!Number.isFinite(px) || px <= 0) return toast("Invalid price", "err");
+        try {
+          await api(`/api/bench/${encodeURIComponent(d.ticker)}/action`, {
+            method: "POST",
+            body: JSON.stringify({ action: "sell", price: px, confirm: true }),
+          });
+          toast(`Exited ${d.ticker}`, "ok");
+          loadDossier(d.ticker);
+        } catch (e) { toast(e.message, "err"); }
+      },
+    }) : null;
+    host.appendChild(el("div", { class: "card", style: "margin-top:12px;" }, [
+      el("div", { class: "between" }, [
+        el("strong", { text: "Portfolio Position & Thesis P&L" }),
+        el("div", { class: "row" }, [
+          dpos && dpos.track_mode === "real" ? el("span", { class: "badge amber", text: "REAL" }) : el("span", { class: "badge", text: dpos ? "PAPER" : "PORTFOLIO ONLY" }),
+          trimDossierBtn,
+          exitDossierBtn,
+        ].filter(Boolean)),
+      ]),
+      el("div", { class: "grid-4", style: "margin-top:8px;" }, [
+        makeStat("Qty / Avg Cost", `${pos.qty ?? "—"} / ${pos.avg_cost != null ? `₹${pos.avg_cost}` : "—"}`, `LTP ${pos.last_ltp != null ? `₹${pos.last_ltp}` : "—"} (${pos.ltp_source || "missing"})`),
+        makeStat("Unrealized / Realized", `${fmtInr(pos.unrealized_pnl_inr)} / ${fmtInr(pos.realized_pnl_inr)}`, `basis ${pos.pnl_basis || "—"}`),
+        makeStat("Return vs NIFTY 500 proxy", fmtPctSigned(pos.pnl_pct), `proxy ${fmtPctSigned(pos.benchmark_ret_pct)} · α ${fmtPctSigned(pos.alpha_vs_nifty500_proxy_pct)}`),
+        makeStat("Thesis / EV", thr.thesis_status || pos.thesis_status || "—", thr.ev_status === "OK" ? `${fmtPctSigned(thr.expected_return_pct)} (${thr.ev_confidence || "EV"})` : (thr.ev_status || "INCOMPLETE")),
+      ]),
+      el("div", { class: "muted", style: "font-size:11.5px;margin-top:6px;", text: `${bm.warning || "NIFTY 500 price-index proxy; not official TRI."}${dpa.as_of ? ` · as of ${dpa.as_of}` : ""}` }),
+      (pos.flags || []).length ? el("div", { class: "badges-row", style: "margin-top:6px;" }, (pos.flags || []).map((f) => el("span", { class: "badge amber", text: String(f) }))) : null,
+    ].filter(Boolean)));
+  } else {
+    host.appendChild(el("div", { class: "card", style: "margin-top:12px;" }, el("div", { class: "muted", text: "Not in paper book or portfolio.json (no P&L shown)." })));
+  }
+
   if ((d.candles || []).length >= 5) {
     host.appendChild(buildSparklineCard(d.ticker, d.candles));
   }
@@ -1011,6 +1096,8 @@ async function renderBenchView() {
     makeStat("Pullback / Wait", `${counts.PULLBACK_ZONE || 0} / ${counts.WAIT_FOR_ENTRY || 0}`, "near 50DMA / awaiting setup"),
     makeStat("Data Issues", String(data.issue_count || 0), `Holding ${counts.HOLDING || 0} · Exit Rev ${counts.EXIT_REVIEW || 0}`, data.issue_count > 0 ? Math.min(100, Math.round((data.issue_count / Math.max(1, data.total_active || 1)) * 100)) : 0, data.issue_count > 0 ? "warn" : "good"),
   ]));
+  const benchErr = renderErrorBanner(data.errors, "Bench Error");
+  if (benchErr) host.appendChild(benchErr);
   if ((data.issue_count || 0) > 0 || (data.custom_triggers_fired || 0) > 0) {
     const notes = [];
     if (data.issue_count > 0) notes.push(`${data.issue_count} ticker(s) have non-OK data status (unmapped NSE symbol or BSE-only numeric code).`);
@@ -1019,6 +1106,70 @@ async function renderBenchView() {
       el("strong", { text: "Bench Alerts: " }),
       document.createTextNode(notes.join(" · ")),
     ]));
+  }
+
+  const pa = data.portfolio_analytics || null;
+  if (pa && pa.paper_book) {
+    const pb = pa.paper_book || {};
+    const pm = pa.portfolio || {};
+    const bm = pa.benchmark || {};
+    const equityTxt = pb.pricing_complete === false ? "INCOMPLETE" : fmtInr(pb.open_market_value_inr);
+    const eqSub = pb.pricing_complete === false
+      ? `Missing price: ${(pb.unpriced_tickers || []).join(", ") || "unknown"}`
+      : `Cost basis ${fmtInr(pb.open_cost_basis_inr)} · ${pb.open_positions || 0} open`;
+    const retTxt = pb.alpha_pct == null ? "INCOMPLETE" : fmtPctSigned(pb.alpha_pct);
+    const retSub = pb.return_pct == null ? (bm.source === "unavailable" ? "Benchmark unavailable" : "Missing price/cost") : `Book ${fmtPctSigned(pb.return_pct)} vs proxy ${fmtPctSigned(pb.bench_ret_pct)}`;
+    const heatTxt = pm.open_heat_pct == null ? "INCOMPLETE" : `${pm.open_heat_pct}% / ${pm.max_portfolio_heat_pct ?? "-"}%`;
+    const heatSub = `Scenario heat: ${pm.scenario_heat_pct != null ? `${pm.scenario_heat_pct}%` : (pm.scenario_heat_status || "INCOMPLETE")} · Expected return: ${pm.expected_return_status === "OK" ? fmtPctSigned(pm.expected_return_pct) : (pm.expected_return_status || "INCOMPLETE")}`;
+    const paKids = [
+      el("div", { class: "between" }, [
+        el("strong", { text: "Paper Portfolio (tracked ledger)" }),
+        el("span", { class: "badge", text: `${pa.status || "INCOMPLETE"} · paper only` }),
+      ]),
+      el("div", { class: "grid-4", style: "margin-top:8px;" }, [
+        makeStat("Paper Book Equity", equityTxt, eqSub),
+        makeStat("Unrealized / Realized", `${fmtInr(pb.unrealized_pnl_inr)} / ${fmtInr(pb.realized_pnl_inr)}`, `basis: ${pb.realized_basis || "-"}`),
+        makeStat("Return vs NIFTY 500 proxy", retTxt, retSub),
+        makeStat("Heat & Expected Return", heatTxt, heatSub),
+      ]),
+      el("div", { class: "muted", style: "font-size:11.5px;margin-top:6px;", text: bm.warning || "NIFTY 500 price-index proxy; not official TRI." }),
+    ];
+    if ((pa.real_book_excluded || {}).positions_count > 0) {
+      paKids.push(el("div", { class: "badge amber", style: "margin-top:6px;", text: `${pa.real_book_excluded.positions_count} real-book position(s) excluded from paper totals` }));
+    }
+    if (bm.source === "unavailable") {
+      paKids.push(el("div", { class: "badge amber", style: "margin-top:6px;", text: "BENCHMARK UNAVAILABLE" }));
+    }
+    if ((pm.cap_breaches || []).length) {
+      paKids.push(el("div", { class: "badges-row", style: "margin-top:6px;" }, pm.cap_breaches.slice(0, 8).map((b) => el("span", { class: "badge rose", text: `${b.kind} ${b.key}: ${b.value}% > ${b.cap}%` }))));
+    }
+    if ((pb.flags || []).length) {
+      paKids.push(el("div", { class: "badges-row", style: "margin-top:6px;" }, pb.flags.slice(0, 10).map((f) => el("span", { class: "badge amber", text: String(f) }))));
+    }
+    host.appendChild(el("div", { class: "card", style: "margin-top:12px;" }, paKids));
+
+    const thRows = pa.theses || [];
+    if (thRows.length) {
+      const thTb = el("tbody");
+      for (const tr of thRows) {
+        thTb.appendChild(el("tr", {}, [
+          el("td", { class: "mono nowrap", text: String(tr.thesis_id || "").slice(0, 18) }),
+          el("td", { class: "mono", text: (tr.tickers || []).join(", ") }),
+          el("td", {}, el("span", { class: `badge ${badgeClassForThesisStatus(tr.thesis_status)}`, text: tr.thesis_status || "UNKNOWN" })),
+          el("td", { class: "mono", text: tr.weight_pct != null ? `${tr.weight_pct}%` : "—" }),
+          el("td", { class: "mono", text: `${fmtInr(tr.unrealized_pnl_inr)} / ${fmtInr(tr.realized_pnl_inr)}` }),
+          el("td", { class: "mono", text: `${fmtPctSigned(tr.return_pct)} / ${fmtPctSigned(tr.alpha_vs_nifty500_proxy_pct)}` }),
+          el("td", { class: "mono", text: tr.ev_status === "OK" ? fmtPctSigned(tr.expected_return_pct) : (tr.ev_status || "INCOMPLETE") }),
+        ]));
+      }
+      host.appendChild(el("div", { class: "card", style: "margin-top:12px;" }, [
+        el("strong", { text: "Theses in Paper Book" }),
+        el("div", { class: "table-wrap", style: "margin-top:6px;" }, el("table", {}, [
+          el("thead", {}, el("tr", {}, ["Thesis", "Tickers", "Status", "Weight", "Unreal / Realized", "Return / Alpha vs Proxy", "Scenario EV"].map((h) => el("th", { text: h })))),
+          thTb,
+        ])),
+      ]));
+    }
   }
 
   const syncBtn = el("button", {
@@ -1292,11 +1443,20 @@ async function renderBenchView() {
       el("td", { class: "mono", text: p.rsi_14 != null ? Number(p.rsi_14).toFixed(1) : "—" }),
       el("td", { class: "mono", text: retCall }),
       el("td", {}, flagsBox),
+      el("td", { class: "mono nowrap", text: `${p.thesis_weight_pct != null ? `${p.thesis_weight_pct}%` : "—"} · ${p.track_mode || "paper"}` }),
+      el("td", {}, [
+        el("div", { class: "mono", text: `α ${fmtPctSigned(p.alpha_vs_nifty500_proxy_pct)}` }),
+        el("div", { class: "muted", style: "font-size:10.5px;", text: `ret ${fmtPctSigned(p.pnl_pct)} · EV ${p.thesis_ev_status === "OK" ? fmtPctSigned(p.thesis_expected_return_pct) : (p.thesis_ev_status || "n/a")}` }),
+      ]),
+      el("td", {}, [
+        el("div", { class: "mono", text: `${fmtInr(p.unrealized_pnl_inr)} / ${fmtInr(p.realized_pnl_inr)}` }),
+        (p.analytics_flags || []).length ? el("div", { class: "muted", style: "font-size:10px;", text: (p.analytics_flags || []).slice(0, 2).join(", ") }) : null,
+      ]),
       el("td", {}, el("div", { class: "row", style: "gap:4px;" }, [resBtn, buyBtn, sellBtn, trimBtn, ackBtn, auditBtn, noteBtn, hzSel, archBtn, histBtn].filter(Boolean))),
     ]));
   }
   host.appendChild(el("div", { class: "table-wrap", style: "margin-top:14px;" }, el("table", {}, [
-    el("thead", {}, el("tr", {}, ["Ticker", "State", "Grade/Hz", "LTP", "RSI", "vs Call", "Flags", "Actions"].map((h) => el("th", { text: h })))),
+    el("thead", {}, el("tr", {}, ["Ticker", "State", "Grade/Hz", "LTP", "RSI", "vs Call", "Flags", "Wt/Track", "Thesis α vs NIFTY500", "Unreal / Real", "Actions"].map((h) => el("th", { text: h })))),
     tb,
   ])));
 }
@@ -2752,6 +2912,8 @@ async function renderPortfolioView() {
     host.appendChild(el("div", { class: "card empty", text: `Failed loading Portfolio & Reports: ${err.message}` }));
     return;
   }
+  let pfAna = null;
+  try { pfAna = await api("/api/portfolio/analytics"); } catch (e) { pfAna = null; }
   const pErr = renderErrorBanner(pf.errors, "portfolio.json Error");
   if (pErr) host.appendChild(pErr);
 
@@ -2761,6 +2923,24 @@ async function renderPortfolioView() {
     makeStat("Cash / Deployable", pf.cash_pct != null ? `${pf.cash_pct}%` : "—", pf.deployable_cash_pct != null ? `Deployable ${pf.deployable_cash_pct}% (floor ${pf.min_cash_pct}%)` : "Enter real cash %"),
     makeStat("Drawdown", pf.current_drawdown_pct != null ? `${pf.current_drawdown_pct}%` : "—", `Risk/trade ${pf.risk_per_trade_pct}% · Max sec ${pf.max_sector_weight_pct}%`),
   ]));
+
+  if (pfAna && pfAna.paper_book) {
+    const pb = pfAna.paper_book;
+    const pm = pfAna.portfolio || {};
+    host.appendChild(el("div", { class: "card", style: "margin-top:12px;" }, [
+      el("div", { class: "between" }, [
+        el("strong", { text: "Paper Portfolio Overview" }),
+        el("span", { class: "badge", text: `${pfAna.status || "INCOMPLETE"} · paper only` }),
+      ]),
+      el("div", { class: "grid-4", style: "margin-top:8px;" }, [
+        makeStat("Paper Book Equity", pb.pricing_complete === false ? "INCOMPLETE" : fmtInr(pb.open_market_value_inr), `Cost ${fmtInr(pb.open_cost_basis_inr)}`),
+        makeStat("Unrealized / Realized", `${fmtInr(pb.unrealized_pnl_inr)} / ${fmtInr(pb.realized_pnl_inr)}`, `basis ${pb.realized_basis || "—"}`),
+        makeStat("Return vs NIFTY 500 proxy", fmtPctSigned(pb.return_pct), `proxy ${fmtPctSigned(pb.bench_ret_pct)} · α ${fmtPctSigned(pb.alpha_pct)}`),
+        makeStat("Expected Return / Heat", pm.expected_return_status === "OK" ? fmtPctSigned(pm.expected_return_pct) : (pm.expected_return_status || "INCOMPLETE"), `Scenario heat ${pm.scenario_heat_pct != null ? `${pm.scenario_heat_pct}%` : (pm.scenario_heat_status || "INCOMPLETE")} · Open heat ${pm.open_heat_pct != null ? `${pm.open_heat_pct}%` : "—"}`),
+      ]),
+      el("div", { class: "muted", style: "font-size:11.5px;margin-top:6px;", text: (pfAna.benchmark || {}).warning || "NIFTY 500 price-index proxy; not official TRI." }),
+    ]));
+  }
 
   // Editable holdings state
   const holdingsDraft = (pf.holdings || []).map((h) => ({ ...h }));
@@ -2773,6 +2953,8 @@ async function renderPortfolioView() {
   const maxSecInp = el("input", { type: "number", step: "1", value: numVal(pf.max_sector_weight_pct ?? 25) });
   const maxPosInp = el("input", { type: "number", step: "1", value: numVal(pf.max_positions ?? 15) });
   const minCashInp = el("input", { type: "number", step: "0.5", value: numVal(pf.min_cash_pct ?? 10) });
+  const maxClusterInp = el("input", { type: "number", step: "1", value: numVal(pf.max_correlation_cluster_pct ?? 35) });
+  const maxHeatInp = el("input", { type: "number", step: "0.5", value: numVal(pf.max_portfolio_heat_pct ?? 4) });
 
   const hBox = el("div", { class: "stack", style: "gap:6px;" });
   const drawHoldings = () => {
@@ -2787,6 +2969,12 @@ async function renderPortfolioView() {
         el("input", { type: "text", placeholder: "SECTOR", value: h.sector || "", style: "width:140px;", onchange: (e) => { h.sector = e.target.value.toUpperCase(); } }),
         el("input", { type: "number", step: "0.1", placeholder: "Weight %", value: numVal(h.weight_pct), style: "width:95px;", onchange: (e) => { h.weight_pct = e.target.value === "" ? null : Number(e.target.value); } }),
         el("input", { type: "number", placeholder: "Value ₹", value: numVal(h.value_inr), style: "width:120px;", onchange: (e) => { h.value_inr = e.target.value === "" ? null : Number(e.target.value); } }),
+        el("input", { type: "number", step: "0.1", placeholder: "Qty", value: numVal(h.qty), style: "width:80px;", onchange: (e) => { h.qty = e.target.value === "" ? null : Number(e.target.value); } }),
+        el("input", { type: "number", step: "0.1", placeholder: "Avg ₹", value: numVal(h.avg_price), style: "width:95px;", onchange: (e) => { h.avg_price = e.target.value === "" ? null : Number(e.target.value); } }),
+        el("input", { type: "date", title: "Entry date", value: h.entry_date || "", onchange: (e) => { h.entry_date = e.target.value || null; } }),
+        el("input", { type: "number", step: "0.1", placeholder: "Stop ₹", value: numVal(h.stop_price), style: "width:95px;", onchange: (e) => { h.stop_price = e.target.value === "" ? null : Number(e.target.value); } }),
+        el("input", { type: "text", placeholder: "Thesis ID", value: h.thesis_id || "", maxlength: "64", style: "width:150px;", onchange: (e) => { h.thesis_id = e.target.value.trim(); } }),
+        el("input", { type: "text", placeholder: "Corr group (auto)", value: h.correlation_group_is_manual ? (h.correlation_group || "") : "", maxlength: "32", style: "width:150px;", onchange: (e) => { const v = e.target.value.trim(); h.correlation_group = v || null; h.correlation_group_is_manual = !!v; } }),
         el("button", { class: "danger-btn", style: "padding:4px 8px;font-size:11px;", text: "Remove", onclick: () => { holdingsDraft.splice(idx, 1); drawHoldings(); } }),
       ]));
     });
@@ -2794,11 +2982,26 @@ async function renderPortfolioView() {
   drawHoldings();
 
   const optN = (inp) => (inp.value.trim() === "" ? null : Number(inp.value));
+  const toHoldingPayload = (h) => {
+    const out = {
+      ticker: h.ticker || "",
+      sector: h.sector || "",
+      weight_pct: h.weight_pct ?? null,
+      value_inr: h.value_inr ?? null,
+      qty: h.qty ?? null,
+      avg_price: h.avg_price ?? null,
+      entry_date: h.entry_date || null,
+      stop_price: h.stop_price ?? null,
+      thesis_id: h.thesis_id || null,
+    };
+    if (h.correlation_group_is_manual && h.correlation_group) out.correlation_group = h.correlation_group;
+    return out;
+  };
   host.appendChild(el("div", { class: "card stack", style: "margin-top:14px;" }, [
     el("div", { class: "between" }, [
       el("h3", { style: "margin:0;font-size:14px;", text: "Edit Real Portfolio (data/portfolio.json · Gitignored)" }),
       el("div", { class: "row" }, [
-        el("button", { class: "ghost-btn", text: "+ Add Holding", onclick: () => { holdingsDraft.push({ ticker: "", sector: "", weight_pct: null, value_inr: null }); drawHoldings(); } }),
+        el("button", { class: "ghost-btn", text: "+ Add Holding", onclick: () => { holdingsDraft.push({ ticker: "", sector: "", weight_pct: null, value_inr: null, qty: null, avg_price: null, entry_date: null, stop_price: null, thesis_id: null }); drawHoldings(); } }),
         el("button", {
           class: "ok-btn",
           text: "Save Portfolio",
@@ -2815,7 +3018,9 @@ async function renderPortfolioView() {
                   max_sector_weight_pct: Number(maxSecInp.value || 25),
                   max_positions: Number(maxPosInp.value || 15),
                   min_cash_pct: Number(minCashInp.value || 10),
-                  holdings: holdingsDraft,
+                  max_correlation_cluster_pct: optN(maxClusterInp),
+                  max_portfolio_heat_pct: optN(maxHeatInp),
+                  holdings: holdingsDraft.map(toHoldingPayload),
                   confirm: true,
                 }),
               });
@@ -2836,6 +3041,8 @@ async function renderPortfolioView() {
       el("label", { class: "stack", style: "gap:3px;font-size:11.5px;" }, ["Max Sector %", maxSecInp]),
       el("label", { class: "stack", style: "gap:3px;font-size:11.5px;" }, ["Max Positions", maxPosInp]),
       el("label", { class: "stack", style: "gap:3px;font-size:11.5px;" }, ["Min Cash Floor %", minCashInp]),
+      el("label", { class: "stack", style: "gap:3px;font-size:11.5px;" }, ["Max Correlation Cluster %", maxClusterInp]),
+      el("label", { class: "stack", style: "gap:3px;font-size:11.5px;" }, ["Max Portfolio Heat %", maxHeatInp]),
     ]),
     hBox,
   ]));

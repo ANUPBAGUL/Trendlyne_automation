@@ -20,6 +20,10 @@ DEFAULT_BENCHMARK_CACHE = config.DATA_DIR / "nifty500_benchmark.json"
 DEFAULT_BENCHMARK_CAGR_PCT = 13.5
 DEFAULT_DIVIDEND_YIELD_PCT = 1.1
 CACHE_TTL_HOURS = 24.0
+NIFTY500_PROXY_WARNING = (
+    "NIFTY 500 price-index proxy from cached Upstox daily candles "
+    "(price only, no dividend add-back for point-to-point returns; not official TRI)."
+)
 
 
 def _parse_date(raw: Any) -> datetime | None:
@@ -144,6 +148,77 @@ def resolve_nifty500_benchmark(
     }
 
 
+def read_nifty500_proxy_close(
+    as_of_date: str | None = None,
+    *,
+    cache_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Read the cached NIFTY 500 price-index close on/before ``as_of_date`` (no network/write)."""
+    base = {
+        "symbol": "NIFTY500_PROXY",
+        "is_tri": False,
+        "basis": "upstox_nifty500_price_index_cached",
+        "price": None,
+        "date": "",
+        "source": "unavailable",
+        "cache_age_hours": None,
+        "stale": False,
+        "warning": NIFTY500_PROXY_WARNING,
+        "errors": [],
+    }
+    raw = _read_cache(cache_path)
+    if not raw or not isinstance(raw.get("candles"), list):
+        base["errors"] = ["BENCHMARK_CACHE_UNAVAILABLE"]
+        return base
+    candles = [c for c in raw.get("candles") or [] if isinstance(c, dict)]
+    parsed: list[tuple[datetime, str, float]] = []
+    for c in candles:
+        dt = _parse_date(c.get("date"))
+        try:
+            close = float(c.get("close"))
+        except (TypeError, ValueError):
+            continue
+        if dt is None or not math.isfinite(close) or close <= 0:
+            continue
+        parsed.append((dt, dt.date().isoformat(), close))
+    if not parsed:
+        base["errors"] = ["BENCHMARK_CACHE_EMPTY"]
+        return base
+    parsed.sort(key=lambda x: x[0])
+    target_dt = _parse_date(as_of_date) if as_of_date else parsed[-1][0]
+    if target_dt is None:
+        base["errors"] = ["INVALID_AS_OF_DATE"]
+        return base
+    prior = [p for p in parsed if p[0] <= target_dt]
+    if not prior:
+        base["errors"] = ["BENCHMARK_PROXY_CLOSE_UNAVAILABLE"]
+        return base
+    _, actual_date, close = prior[-1]
+    age_h: float | None = None
+    fetched_warning = ""
+    if raw.get("fetched_at"):
+        try:
+            fetched = datetime.fromisoformat(str(raw["fetched_at"]).replace("Z", "+00:00"))
+            now = datetime.now(fetched.tzinfo) if fetched.tzinfo is not None else datetime.now()
+            age_h = (now - fetched).total_seconds() / 3600.0
+        except (ValueError, TypeError):
+            age_h = None
+            fetched_warning = " Cache fetched_at is unparseable; age unknown."
+    stale = bool(age_h is not None and age_h > CACHE_TTL_HOURS)
+    base.update({
+        "price": round(close, 2),
+        "date": actual_date,
+        "source": "cache",
+        "cache_age_hours": round(age_h, 2) if age_h is not None else None,
+        "stale": stale,
+    })
+    if stale:
+        base["warning"] = f"{NIFTY500_PROXY_WARNING} Cache is {age_h:.1f}h old (> 24h TTL)."
+    if fetched_warning:
+        base["warning"] = f"{base['warning']}{fetched_warning}"
+    return base
+
+
 def refresh_nifty500_benchmark(
     *,
     candle_fetcher: Callable[[], tuple[list[dict[str, Any]], str]] | None = None,
@@ -209,8 +284,10 @@ def get_nifty500_benchmark(
     age_h: float | None = None
     if raw and raw.get("fetched_at"):
         try:
-            age_h = (datetime.now() - datetime.fromisoformat(str(raw["fetched_at"]))).total_seconds() / 3600.0
-        except ValueError:
+            fetched = datetime.fromisoformat(str(raw["fetched_at"]).replace("Z", "+00:00"))
+            now = datetime.now(fetched.tzinfo) if fetched.tzinfo is not None else datetime.now()
+            age_h = (now - fetched).total_seconds() / 3600.0
+        except (ValueError, TypeError):
             age_h = None
 
     needs_refresh = (raw is None) or (age_h is not None and age_h > CACHE_TTL_HOURS)
