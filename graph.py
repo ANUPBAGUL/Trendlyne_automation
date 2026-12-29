@@ -1861,6 +1861,8 @@ def format_markdown_report(state: ResearchState, execution_logs: list[str] | Non
                     _ts_bits.append(f"Consensus Ref {item['consensus_reference']}{_cg_txt} [expectations only]")
                 if item.get("business_sector_note"):
                     _ts_bits.append(f"[{item['business_sector_note']}]")
+                if item.get("accumulation_hint"):
+                    _ts_bits.append(f"`{item['accumulation_hint']}`")
                 lines.append("- **Two-Score**: " + " | ".join(_ts_bits))
                 if _mb.get("candidate"):
                     lines.append(
@@ -4222,10 +4224,12 @@ def build_graph(
                         "upcoming_events (binary results/board meetings), sector_rotation, book_context (bench crowding), and red_flags. "
                         "Attack valuation assumptions (PAT/PE proxy, exit multiples, implied growth vs reality) and any forensic warnings first. "
                         "Check for value traps, cyclical peaks, falling knives, annual-vs-quarterly deceleration, and earnings-quality divergence. "
-                        "Keep every field concise. Return CONFIRM when the evidence genuinely supports the thesis and entry timing is clean "
-                        "(do NOT invent flaws, blanket-downgrade on routine RSI fluctuations, or downgrade solely for optional unexported fields). "
-                        "Return DOWNGRADE_TO_WAIT only when a specific observed timing/valuation/data issue warrants patience. "
-                        "Return REJECT only when a specific observed structural/accounting/governance flaw breaks the thesis or indicates a value trap. "
+                        "Keep every field concise. CALIBRATION RULE: Do NOT default to DOWNGRADE_TO_WAIT on generic macro fear, "
+                        "routine sector-crowding warnings, or missing optional unexported fields (e.g. Sloan/Altman when absent). "
+                        "Return CONFIRM when fundamentals are clean, valuation upside is positive, and no material stock-level blocker exists. "
+                        "Return DOWNGRADE_TO_WAIT strictly for specific stock-level timing/entry issues (extended/breached entry, broken trend, "
+                        "weak near-term trigger, binary results <=7d). "
+                        "Return REJECT strictly for specific observed structural/accounting/governance flaws, value traps, or negative expected upside. "
                         f"{format_semantic_prompt_rules('critic')}"
                     )
                 )

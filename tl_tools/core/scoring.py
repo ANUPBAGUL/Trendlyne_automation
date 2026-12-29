@@ -1326,6 +1326,23 @@ def apply_quant_layer(
     if eff_bucket == "ACT_NOW" and str((item.get("entry_discipline") or {}).get("status") or "").upper() == "WAIT_ENTRY_ZONE_BREACHED":
         eff_bucket = "CORE_WATCH"
     item["two_score_bucket"] = eff_bucket
+    val_obj = bundle.get("valuation") if isinstance(bundle.get("valuation"), dict) else {}
+    val_up = _to_float(val_obj.get("expected_upside_pct"))
+    val_ok = (str(val_obj.get("verdict") or "").upper() == "UNDERVALUED") or (val_up is not None and val_up >= 15.0)
+    red_codes = {str(f.get("code") or "") for f in (bundle.get("red_flags") or []) if isinstance(f, dict)}
+    item["accumulation_hint"] = (
+        "STARTER_TRANCHE_ELIGIBLE"
+        if (
+            eff_bucket == "CORE_WATCH"
+            and int(q["business_score"]) >= 75
+            and val_ok
+            and "FALLING_KNIFE" not in red_codes
+            and not q.get("surveillance_cap")
+            and not q.get("corp_action_suspect")
+            and not bool((bundle.get("forensics") or {}).get("has_critical"))
+        )
+        else ""
+    )
     item["consensus_reference"] = plan.get("consensus_reference")
     item["consensus_gap_pct"] = plan.get("consensus_gap_pct")
     item["multibagger_profile"] = assess_multibagger_profile(bundle)

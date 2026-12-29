@@ -133,3 +133,55 @@ def test_business_sector_disagreement_and_timing_entry_consistency():
     out = scoring.apply_quant_layer({"ticker": "PGHL", "entry_zone": "5500-5630"}, b_ready, horizon="long_term")
     assert out["entry_discipline"]["status"] == "WAIT_ENTRY_ZONE_BREACHED"
     assert out["two_score_bucket"] == "CORE_WATCH"
+
+
+def test_verifier_benign_aliases_vs_strict_blocking_and_starter_tranche():
+    import inspect
+
+    import graph
+    from tl_tools.core import verifier
+
+    ev = {
+        "ticker": "TEST",
+        "conviction_score": 8,
+        "recommended_action": "ADD_TO_WATCHLIST",
+        "bull_points": ["Trend healthy above 50 DMA [technical]"],
+        "bear_risks": ["Missing granular history [data_gaps]"],
+        "one_line_verdict": "Clean setup.",
+        "invalidation_price": 90.0,
+    }
+    bundle = {
+        "ticker": "TEST",
+        "metrics": {"Durability Score": 85, "ROE Annual %": 22.0},
+        "snapshot": {"url": "https://trendlyne.com/equity/1/TEST/x/", "snapshot_status": "ok", "upstox_tech": {"ltp": 100.0, "pct_vs_dma50": 4.0}},
+        "red_flags": [],
+        "classification": {"entry_timing": "READY", "track": "long_term"},
+    }
+    _, ver_ok = verifier.verify_evaluation(ev, bundle, {"screener", "snapshot", "upstox"})
+    assert ver_ok["invalid_sources"] == []
+
+    # Without snapshot/upstox, [technical] is still rejected; fabricated tags are always rejected
+    _, ver_no_src = verifier.verify_evaluation(ev, bundle, {"screener"})
+    assert "technical" in ver_no_src["invalid_sources"]
+    ev_fake = {**ev, "bull_points": ["Claim [fake_feed]"]}
+    _, ver_fake = verifier.verify_evaluation(ev_fake, bundle, {"screener", "snapshot", "upstox"})
+    assert "fake_feed" in ver_fake["invalid_sources"]
+
+    # Starter tranche hint set on clean Grade-A CORE_WATCH with positive valuation upside
+    cw = {
+        "metrics": {"Durability Score": 86, "Valuation Score": 68, "PE TTM": 20.0, "ROE Annual %": 24.0, "ROCE Annual %": 26.0, "Rev Growth Ann YoY %": 20.0, "PAT YoY Gr FY%": 26.0, "Piotroski Score": 8.0, "Debt/Equity": 0.1, "Prom Pledge Qtr%": 0.0},
+        "snapshot": {"upstox_tech": {"ltp": 100.0, "pct_vs_dma50": -3.0, "pct_vs_dma200": 4.0, "rsi_14": 46.0, "atr_14_pct": 2.0}},
+        "valuation": {"status": "OK", "verdict": "UNDERVALUED", "expected_upside_pct": 22.0},
+        "forensics": {"status": "OK", "has_critical": False, "flags": []},
+        "classification": {"entry_timing": "WAIT", "track": "long_term"},
+        "red_flags": [],
+    }
+    out_cw = scoring.apply_quant_layer({"ticker": "TEST"}, cw, horizon="long_term")
+    assert out_cw["two_score_bucket"] == "CORE_WATCH"
+    assert out_cw["accumulation_hint"] == "STARTER_TRANCHE_ELIGIBLE"
+
+    # Suppressed on FALLING_KNIFE
+    cw_fk = {**cw, "red_flags": [{"code": "FALLING_KNIFE", "severity": "warning"}]}
+    assert scoring.apply_quant_layer({"ticker": "TEST"}, cw_fk, horizon="long_term")["accumulation_hint"] == ""
+
+    assert "CALIBRATION RULE:" in inspect.getsource(graph)

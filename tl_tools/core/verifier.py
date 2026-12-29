@@ -288,15 +288,24 @@ def verify_evaluation(
                 unverified_nums.append(num)
     unverified_nums = list(dict.fromkeys(unverified_nums))
 
-    # 2. Source-tag verification
+    # 2. Source-tag verification (strict allowlist; allow benign shorthand aliases only when underlying source ran)
     allowed_sources = {s.lower() for s in executed_sources}
+    _ALIAS_MAP = {
+        "technical": ("upstox", "snapshot"),
+        "technicals": ("upstox", "snapshot"),
+    }
+    _META_NOTE_TAGS = {"data_gaps", "data_gap"}
     invalid_sources: list[str] = []
     for match in _SOURCE_TAG_RE.finditer(combined_text):
         tag = match.group(1).lower()
-        if tag in _RESERVED_TAGS:
+        if tag in _RESERVED_TAGS or tag in _META_NOTE_TAGS:
             continue
-        if tag not in allowed_sources:
-            invalid_sources.append(tag)
+        if tag in allowed_sources:
+            continue
+        alias_targets = _ALIAS_MAP.get(tag)
+        if alias_targets and any(t in allowed_sources for t in alias_targets):
+            continue
+        invalid_sources.append(tag)
     invalid_sources = list(dict.fromkeys(invalid_sources))
 
     # 3. Per-line deterministic contradiction, Trendlyne semantic & unit-scale checks
