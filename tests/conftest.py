@@ -23,7 +23,7 @@ import tool_promoter
 import tool_smith
 import ui_server
 from tl_tools.approved import upstox_data
-from tl_tools.core import atlas, attribution, benchmark, cache, journal, memory, pit, portfolio, sync_diff, validation
+from tl_tools.core import atlas, attribution, benchmark, cache, events, evidence, journal, memory, pit, portfolio, sync_diff, validation
 
 FIXTURE_DATA_DIR = Path(__file__).resolve().parent / "fixtures" / "catalogs"
 FIXTURE_FILES = (
@@ -109,6 +109,8 @@ def _isolate_default_runtime_and_fixture_paths(monkeypatch, tmp_path):
     monkeypatch.setattr(benchmark, "DEFAULT_BENCHMARK_CACHE", tmp_data / "nifty500_benchmark.json")
     monkeypatch.setattr(validation, "DEFAULT_REVIEWS_PATH", tmp_data / "journal_reviews.json")
     monkeypatch.setattr(journal_review, "DEFAULT_REVIEWS_JSON", tmp_data / "journal_reviews.json")
+    monkeypatch.setattr(evidence, "DEFAULT_EVIDENCE_DB", tmp_data / "journal.db")
+    monkeypatch.setattr(events, "DEFAULT_EVENTS_DB", tmp_data / "journal.db")
     monkeypatch.setattr(upstox_data, "DEFAULT_INSTRUMENT_MAP_PATH", FIXTURE_DATA_DIR / "upstox_nse_map.json")
 
     monkeypatch.setattr(tool_promoter, "STAGING_DIR", tmp_staging)

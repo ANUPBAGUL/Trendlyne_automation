@@ -429,7 +429,18 @@ def filter_screener_csv_with_meta(
         "all_nan_columns": [],
         "filter_wipeout": False,
         "csv_path": str(csv_path),
+        "raw_rows": [],
+        "filtered_count": 0,
     }
+    # Preserve raw exported rows (bounded) for pool-wide discovery/evidence, never sent to LLM.
+    raw_rows: list[dict[str, Any]] = []
+    for raw in df.head(50).to_dict(orient="records"):
+        clean_raw = {
+            str(k): (None if pd.isna(v) else (v.item() if hasattr(v, "item") else v))
+            for k, v in raw.items()
+        }
+        raw_rows.append(clean_raw)
+    meta["raw_rows"] = raw_rows
 
     if df.empty:
         return [], meta
@@ -462,6 +473,7 @@ def filter_screener_csv_with_meta(
         applied_numeric_cols.append(col_name)
         meta["applied_filters"][key] = threshold
 
+    meta["filtered_count"] = int(len(filtered))
     if filtered.empty:
         if meta["raw_row_count"] > 0:
             meta["filter_wipeout"] = True
@@ -482,6 +494,7 @@ def filter_screener_csv_with_meta(
         filtered = filtered.sort_values(first_col, ascending=False, na_position="last")
 
     top_df = filtered.head(limit)
+    meta["filtered_count"] = int(len(filtered))
     rows: list[dict[str, Any]] = []
     for raw in top_df.to_dict(orient="records"):
         clean_row = {

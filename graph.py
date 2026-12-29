@@ -95,6 +95,10 @@ class ResearchState(TypedDict, total=False):
     plugin_consensus: dict[str, list[str]]
     filtered_candidates: list[dict[str, Any]]
     all_candidates: list[dict[str, Any]]
+    raw_candidates: list[dict[str, Any]]
+    prefilter_tech: dict[str, dict[str, Any]]
+    discovery_pool: dict[str, Any]
+    evidence_scorecard: dict[str, Any]
     scan_diff_summary: dict[str, Any]
     deep_snapshots: list[dict[str, Any]]
     all_snapshots: list[dict[str, Any]]
@@ -440,6 +444,9 @@ def persist_journal_from_state(
                 "verifier_downgraded": bool(ver.get("action_downgraded") or e.get("verifier_downgraded")),
                 "gate_reasons": list(ver.get("gate_reasons") or []),
                 "red_flags": red_flags_payload,
+                "lenses": list(e.get("lenses") or []),
+                "scorecard_axes": e.get("scorecard_axes") or {},
+                "evidence_confidence": str(e.get("evidence_confidence") or ""),
             }
         )
     count = journal.log_entries(thread_id, entries)
@@ -495,6 +502,25 @@ def persist_journal_from_state(
         )
     except Exception as exc:
         print(f"[pit] warning: failed to record PIT snapshots: {exc}")
+    try:
+        from tl_tools.core.evidence import persist_evidence_from_state
+
+        persist_evidence_from_state(
+            state_vals,
+            scan_id=thread_id,
+            db_path=journal.db_path,
+        )
+    except Exception as exc:
+        print(f"[evidence] warning: failed to record evidence lake: {exc}")
+    try:
+        from tl_tools.core.events import persist_events_from_state
+
+        persist_events_from_state(
+            state_vals,
+            db_path=journal.db_path,
+        )
+    except Exception as exc:
+        print(f"[events] warning: failed to record events: {exc}")
     return count
 
 
@@ -2195,6 +2221,7 @@ def build_graph(
             return result, {}
 
         try:
+            raw_rows_primary: list[dict[str, Any]] = []
             try:
                 rows, meta = _run_primary_screener_once()
             except tools.AuthRequiredError:
@@ -2204,6 +2231,7 @@ def build_graph(
                     raise
                 logs.append(f"[screener] retrying after {type(exc).__name__} on '{key}'...")
                 rows, meta = _run_primary_screener_once()
+            raw_rows_all: list[dict[str, Any]] = list(meta.get("raw_rows") or [])
             pages_used += 1
             if "screener" not in sources:
                 sources.append("screener")
@@ -2294,6 +2322,7 @@ def build_graph(
                         sec_rows, sec_meta = tools.export_and_filter_screener_with_meta(
                             sec_url, sec_flt, screener_key=sec_key, max_rows=50
                         )
+                        raw_rows_all = _merge_by_ticker(raw_rows_all, sec_meta.get("raw_rows") or [])
                         pages_used += 1
                         sec_preset = str((getattr(config, "SCREENER_PROFILES", {}).get(sec_key) or {}).get("preset") or "quality")
                         sec_ranked = _rank_with_alpha(sec_rows, sec_preset)
@@ -2398,6 +2427,7 @@ def build_graph(
             return {
                 "filtered_candidates": ranked,
                 "all_candidates": _merge_by_ticker(state.get("all_candidates") or [], ranked),
+                "raw_candidates": _merge_by_ticker(state.get("raw_candidates") or [], raw_rows_all),
                 "scan_diff_summary": diff_summary,
                 "approved_plugins_used": plugins_used,
                 "plugin_consensus": consensus_map,

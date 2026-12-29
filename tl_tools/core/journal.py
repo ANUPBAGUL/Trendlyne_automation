@@ -73,6 +73,9 @@ class ResearchJournal:
                 "verifier_downgraded": "INTEGER DEFAULT 0",
                 "gate_reasons_json": "TEXT DEFAULT '[]'",
                 "red_flags_json": "TEXT DEFAULT '[]'",
+                "lens_tags_json": "TEXT DEFAULT '[]'",
+                "scorecard_json": "TEXT DEFAULT '{}'",
+                "evidence_confidence": "TEXT DEFAULT ''",
             }
             for col_name, col_def in extra_cols.items():
                 if col_name not in cols:
@@ -233,8 +236,9 @@ class ResearchJournal:
                         screener, entry_zone, invalidation_price, target_price, risk_pct,
                         reward_pct, rr_ratio, quant_score, quant_action, size_tier,
                         suggested_weight_pct, llm_action, verifier_downgraded,
-                        gate_reasons_json, red_flags_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        gate_reasons_json, red_flags_json, lens_tags_json,
+                        scorecard_json, evidence_confidence
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         thread_id,
@@ -272,6 +276,9 @@ class ResearchJournal:
                         1 if e.get("verifier_downgraded") else 0,
                         _json_field(e.get("gate_reasons"), "[]") if not isinstance(e.get("gate_reasons_json"), str) or not e.get("gate_reasons_json") else str(e.get("gate_reasons_json")),
                         _json_field(e.get("red_flags"), "[]") if not isinstance(e.get("red_flags_json"), str) or not e.get("red_flags_json") else str(e.get("red_flags_json")),
+                        _json_field(e.get("lenses") or e.get("lens_tags"), "[]") if not isinstance(e.get("lens_tags_json"), str) or not e.get("lens_tags_json") else str(e.get("lens_tags_json")),
+                        _json_field(e.get("scorecard_axes") or e.get("scorecard"), "{}") if not isinstance(e.get("scorecard_json"), str) or not e.get("scorecard_json") else str(e.get("scorecard_json")),
+                        str(e.get("evidence_confidence", "")),
                     ),
                 )
             conn.commit()
