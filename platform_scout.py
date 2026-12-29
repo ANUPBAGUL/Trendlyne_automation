@@ -20,8 +20,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import tempfile
 import re
 import sqlite3
 import sys
@@ -51,6 +53,7 @@ RESEARCH_LIBRARY_PATH = config.DATA_DIR / "research_library.json"
 DEFAULT_CACHE_DB = config.DATA_DIR / "cache.db"
 DEFAULT_JOURNAL_DB = config.DATA_DIR / "journal.db"
 DEFAULT_REVIEWS_PATH = config.DATA_DIR / "journal_reviews.json"
+PROPOSALS_PATH = config.DATA_DIR / "calibration_proposals.json"
 
 _NULL_TRAP_RE = re.compile(r"\b(?:GSM\s+stage|ASM\s+Long\s+term\s+stage|ASM\s+Short\s+term\s+stage)\s*(?:==|=)\s*0\b", re.I)
 
@@ -885,6 +888,20 @@ def run_scout(
         )
         json_path = str(jp)
 
+    prop_summary: dict[str, Any] = {"written": 0, "updated": 0, "preserved": 0, "total": 0, "errors": []}
+    try:
+        from tl_tools.core import pool_calibration as _pc
+        from tl_tools.core import thesis_calibration as _tc
+
+        pool_card = _pc.compute_pool_calibration_scorecard(
+            db_path=journal_db or DEFAULT_JOURNAL_DB, ensure_schema=False
+        )
+        calibration = _tc.load_calibration()
+        props = build_calibration_proposals_from_state(pool_card=pool_card, calibration=calibration)
+        prop_summary = write_calibration_proposals(props)
+    except Exception as exc:
+        prop_summary = {"written": 0, "updated": 0, "preserved": 0, "total": 0, "errors": [f"calibration_proposals: {type(exc).__name__}"]}
+
     return {
         "audit": audit_bundle,
         "errors": audit_errors,
@@ -894,7 +911,189 @@ def run_scout(
         "staged": staged_results,
         "memo_path": memo_path,
         "json_path": json_path,
+        "calibration_proposals": prop_summary,
     }
+
+
+def _bounded_proposal_dict(raw: Any, limit: int = 4000) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    try:
+        encoded = json.dumps(raw, ensure_ascii=False, default=str)
+    except Exception:
+        return {}
+    if len(encoded) <= limit:
+        return dict(raw)
+    return {"truncated": True, "preview": encoded[: max(0, limit - 40)]}
+
+
+def load_calibration_proposals(path: Path | str | None = None) -> tuple[list[dict[str, Any]], list[str]]:
+    fp = Path(path) if path is not None else PROPOSALS_PATH
+    if not fp.is_file():
+        return [], []
+    try:
+        if fp.stat().st_size > 1_000_000:
+            return [], ["calibration_proposals.json: file too large (>1MB)"]
+        raw = json.loads(fp.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return [], [f"calibration_proposals.json: invalid JSON ({type(exc).__name__})"]
+    items = raw.get("proposals") if isinstance(raw, dict) else raw
+    if not isinstance(items, list):
+        return [], ["calibration_proposals.json: proposals must be a list"]
+    out: list[dict[str, Any]] = []
+    for x in items[:200]:
+        if not isinstance(x, dict):
+            continue
+        d = dict(x)
+        for key, cap in (("proposal_id", 80), ("kind", 80), ("scope_key", 120), ("status", 40), ("rationale", 400), ("human_note", 400)):
+            if key in d and d[key] is not None:
+                d[key] = str(d[key])[:cap]
+        if "metrics" in d:
+            d["metrics"] = _bounded_proposal_dict(d.get("metrics"))
+        if "change" in d:
+            d["change"] = _bounded_proposal_dict(d.get("change"))
+        out.append(d)
+    return out, []
+
+
+def write_calibration_proposals(
+    new_proposals: list[dict[str, Any]],
+    *,
+    path: Path | str | None = None,
+    now: str | None = None,
+) -> dict[str, Any]:
+    """Merge review-only calibration proposals; never overwrites human decisions/corrupt file."""
+    fp = Path(path) if path is not None else PROPOSALS_PATH
+    existed = fp.exists()
+    existing, errs = load_calibration_proposals(fp)
+    if errs:
+        return {"written": 0, "updated": 0, "preserved": 0, "total": 0, "errors": errs}
+    ts = str(now or datetime.now().isoformat(timespec="seconds"))
+    by_id: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    key_to_pid: dict[tuple[str, str], str] = {}
+    for p in existing:
+        kind0 = str(p.get("kind") or "").strip()[:80]
+        scope0 = str(p.get("scope_key") or "").strip()[:120]
+        pid = str(p.get("proposal_id") or "")[:80]
+        if not pid:
+            pid = hashlib.sha1(f"{kind0}|{scope0}".encode()).hexdigest()[:12]
+            p["proposal_id"] = pid
+        p["kind"] = kind0
+        p["scope_key"] = scope0
+        by_id[pid] = p
+        order.append(pid)
+        key_to_pid[(kind0, scope0)] = pid
+    written = updated = preserved = 0
+    errors: list[str] = []
+    for raw in new_proposals or []:
+        if not isinstance(raw, dict):
+            continue
+        kind = str(raw.get("kind") or "").strip()[:80]
+        scope = str(raw.get("scope_key") or "").strip()[:120]
+        if not kind and not scope:
+            continue
+        # Derive IDs from kind|scope for new records and reuse existing IDs for the same
+        # key so callers cannot collide with or duplicate audit history.
+        derived_pid = hashlib.sha1(f"{kind}|{scope}".encode()).hexdigest()[:12]
+        pid = key_to_pid.get((kind, scope), derived_pid)
+        cur = by_id.get(pid)
+        if cur is not None:
+            cur_status = str(cur.get("status") or "proposed").strip().lower()
+            if cur_status != "proposed":
+                # Any non-proposed status (accepted/rejected/deferred/dismissed/unknown) is human-owned.
+                preserved += 1
+                continue
+            cur["rationale"] = str(raw.get("rationale") or cur.get("rationale") or "")[:400]
+            if isinstance(raw.get("metrics"), dict):
+                cur["metrics"] = _bounded_proposal_dict(raw["metrics"])
+            if isinstance(raw.get("change"), dict):
+                cur["change"] = _bounded_proposal_dict(raw["change"])
+            cur["requires_human"] = True
+            cur["applied"] = False
+            cur["updated_at"] = ts
+            updated += 1
+            continue
+        if len(by_id) >= 200:
+            errors.append("proposal_limit_reached:200")
+            break
+        rec = {
+            "proposal_id": pid,
+            "kind": kind,
+            "scope_key": scope,
+            "status": "proposed",
+            "rationale": str(raw.get("rationale") or "")[:400],
+            "metrics": _bounded_proposal_dict(raw.get("metrics") if isinstance(raw.get("metrics"), dict) else {}),
+            "change": _bounded_proposal_dict(raw.get("change") if isinstance(raw.get("change"), dict) else {}),
+            "requires_human": True,
+            "applied": False,
+            "applied_at": None,
+            "created_at": ts,
+            "updated_at": ts,
+        }
+        by_id[pid] = rec
+        order.append(pid)
+        key_to_pid[(kind, scope)] = pid
+        written += 1
+    proposals = [by_id[pid] for pid in list(dict.fromkeys(order)) if pid in by_id]
+    if not proposals and not existed:
+        return {"written": 0, "updated": 0, "preserved": 0, "total": 0, "errors": errors}
+    if written == 0 and updated == 0 and existed:
+        return {"written": 0, "updated": 0, "preserved": preserved, "total": len(proposals), "errors": errors}
+    fp.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name = ""
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=f"{fp.name}.", suffix=".tmp", dir=str(fp.parent))
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"schema_version": 1, "proposals": proposals}, indent=2, ensure_ascii=False))
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_name, fp)
+        tmp_name = ""
+    except Exception as exc:
+        if tmp_name and os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+        return {"written": 0, "updated": 0, "preserved": preserved, "total": len(proposals), "errors": [f"proposal_write: {type(exc).__name__}"]}
+    return {"written": written, "updated": updated, "preserved": preserved, "total": len(proposals), "errors": errors}
+
+
+def build_calibration_proposals_from_state(
+    *,
+    pool_card: dict[str, Any] | None = None,
+    calibration: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    pool = pool_card if isinstance(pool_card, dict) else {}
+    if str(pool.get("status") or "") == "OK":
+        for axis in (pool.get("by_axis") or [])[:4]:
+            if isinstance(axis, dict) and axis.get("spearman_ic") is not None and abs(float(axis.get("spearman_ic") or 0)) < 0.05:
+                out.append({
+                    "kind": "axis_ic_note", "scope_key": str(axis.get("axis")),
+                    "rationale": f"Pooled axis IC near zero ({axis.get('spearman_ic')}); monitor before relying on this axis.",
+                    "metrics": {"ic": axis.get("spearman_ic"), "n": axis.get("n")},
+                })
+        for lens in (pool.get("by_lens") or [])[:4]:
+            if isinstance(lens, dict) and lens.get("status") == "OK" and lens.get("excess_lift_pp") is not None and float(lens.get("excess_lift_pp") or 0) < 0:
+                out.append({
+                    "kind": "lens_retire_candidate", "scope_key": str(lens.get("lens")),
+                    "rationale": f"Negative pool excess lift ({lens.get('excess_lift_pp')} pp); human review only.",
+                    "metrics": {"n": lens.get("n"), "excess_lift_pp": lens.get("excess_lift_pp")},
+                })
+    cal = calibration if isinstance(calibration, dict) else {}
+    gate = cal.get("paper_gate") if isinstance(cal.get("paper_gate"), dict) else {}
+    if gate.get("status"):
+        out.append({
+            "kind": "gate_status", "scope_key": "thesis_paper_gate",
+            "rationale": f"Observed gate status={gate.get('status')}; flags remain human-controlled.",
+            "metrics": {"status": gate.get("status"), "blocking_reasons": gate.get("blocking_reasons") or []},
+        })
+    return out[:10]
 
 
 def _render_memo_markdown(

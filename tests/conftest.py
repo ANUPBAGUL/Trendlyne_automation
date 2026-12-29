@@ -19,11 +19,12 @@ import page_profiler
 import platform_scout
 import screener_builder
 import shadow_runner
+import thesis_review
 import tool_promoter
 import tool_smith
 import ui_server
 from tl_tools.approved import upstox_data
-from tl_tools.core import atlas, attribution, benchmark, cache, event_extraction, events, evidence, journal, memory, pit, portfolio, sync_diff, thesis, validation
+from tl_tools.core import atlas, attribution, benchmark, cache, event_extraction, events, evidence, journal, memory, pit, pool_calibration, portfolio, sync_diff, thesis, thesis_calibration, validation
 
 FIXTURE_DATA_DIR = Path(__file__).resolve().parent / "fixtures" / "catalogs"
 FIXTURE_FILES = (
@@ -115,6 +116,13 @@ def _isolate_default_runtime_and_fixture_paths(monkeypatch, tmp_path):
     monkeypatch.setattr(thesis, "DEFAULT_THESIS_LLM_LEDGER", tmp_data / "thesis_llm_ledger.json")
     monkeypatch.setattr(event_extraction, "DEFAULT_EVENT_LLM_LEDGER", tmp_data / "event_llm_ledger.json")
     monkeypatch.setattr(config, "EVENT_EXTRACTION_ENABLED", False)
+    monkeypatch.setattr(pool_calibration, "DEFAULT_JOURNAL_DB", tmp_data / "journal.db")
+    monkeypatch.setattr(thesis_calibration, "DEFAULT_JOURNAL_DB", tmp_data / "journal.db")
+    monkeypatch.setattr(thesis_calibration, "DEFAULT_CALIBRATION_PATH", tmp_data / "calibration.json")
+    monkeypatch.setattr(thesis_calibration, "DEFAULT_REVIEWS_PATH", tmp_data / "journal_reviews.json")
+    monkeypatch.setattr(thesis_review, "DEFAULT_CALIBRATION_PATH", tmp_data / "calibration.json")
+    monkeypatch.setattr(platform_scout, "PROPOSALS_PATH", tmp_data / "calibration_proposals.json")
+    monkeypatch.setattr(config, "ENABLE_CALIBRATED_PROBABILITIES", False)
     monkeypatch.setattr(upstox_data, "DEFAULT_INSTRUMENT_MAP_PATH", FIXTURE_DATA_DIR / "upstox_nse_map.json")
 
     monkeypatch.setattr(tool_promoter, "STAGING_DIR", tmp_staging)
@@ -147,3 +155,5 @@ def _isolate_default_runtime_and_fixture_paths(monkeypatch, tmp_path):
     monkeypatch.setattr(ui_server, "BACKLOG_PATH", tmp_data / "curiosity_backlog.json")
     monkeypatch.setattr(ui_server, "RESEARCH_LIBRARY_PATH", FIXTURE_DATA_DIR / "research_library.json")
     monkeypatch.setattr(ui_server, "REVIEWS_JSON_PATH", tmp_data / "journal_reviews.json")
+    monkeypatch.setattr(ui_server, "CALIBRATION_PATH", tmp_data / "calibration.json")
+    monkeypatch.setattr(ui_server, "PROPOSALS_PATH", tmp_data / "calibration_proposals.json")

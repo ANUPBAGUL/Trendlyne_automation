@@ -11,6 +11,7 @@ import json
 import math
 import statistics
 from collections import defaultdict
+from datetime import date as _date
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +39,225 @@ def _safe_mean(vals: list[float]) -> float | None:
 
 def _parse_date(raw: Any) -> str:
     return str(raw or "")[:10]
+
+
+def close_on_or_after(
+    candles: list[dict[str, Any]] | None,
+    target_date: str,
+    *,
+    max_gap_days: int | None = 7,
+) -> float | None:
+    """Return first valid daily close on/after target_date within a bounded calendar gap.
+
+    A bounded gap rejects stale/suspended series and prevents using a far-future bar
+    as an entry/exit price. Pass max_gap_days=None only for deliberate unbounded lookups.
+    """
+    def _day(raw: Any) -> _date | None:
+        s = str(raw or "").strip()[:10]
+        if not s:
+            return None
+        try:
+            return _date.fromisoformat(s)
+        except ValueError:
+            return None
+
+    target = _day(target_date)
+    if target is None:
+        return None
+    best: tuple[_date, float] | None = None
+    for c in candles or []:
+        if not isinstance(c, dict):
+            continue
+        d = _day(c.get("date"))
+        px = _finite(c.get("close"))
+        if d is None or px is None or px <= 0:
+            continue
+        if d < target:
+            continue
+        if max_gap_days is not None and (d - target).days > max(0, int(max_gap_days)):
+            continue
+        if best is None or d < best[0]:
+            best = (d, px)
+    return best[1] if best else None
+
+
+def _midranks(vals: list[float]) -> list[float]:
+    order = sorted(range(len(vals)), key=lambda i: vals[i])
+    ranks = [0.0] * len(vals)
+    i = 0
+    while i < len(order):
+        j = i
+        while j + 1 < len(order) and vals[order[j + 1]] == vals[order[i]]:
+            j += 1
+        avg_rank = (i + j) / 2.0 + 1.0
+        for k in range(i, j + 1):
+            ranks[order[k]] = avg_rank
+        i = j + 1
+    return ranks
+
+
+def spearman_rank_ic(
+    xs: list[Any],
+    ys: list[Any],
+    *,
+    min_n: int = 20,
+) -> dict[str, Any]:
+    """Pure-Python Spearman rank IC (midranks, no scipy)."""
+    xv: list[float] = []
+    yv: list[float] = []
+    for x, y in zip(xs or [], ys or []):
+        fx, fy = _finite(x), _finite(y)
+        if fx is None or fy is None:
+            continue
+        xv.append(fx)
+        yv.append(fy)
+    n = len(xv)
+    base = {"n": n, "min_n": int(min_n), "spearman_ic": None, "t_stat": None,
+            "significant_5pct": False, "t_crit_approx": None}
+    if n == 0:
+        return {**base, "status": "NO_DATA"}
+    if n < max(1, int(min_n)):
+        return {**base, "status": "LOW_SAMPLE"}
+    rx, ry = _midranks(xv), _midranks(yv)
+    mx, my = statistics.mean(rx), statistics.mean(ry)
+    vx = sum((r - mx) ** 2 for r in rx)
+    vy = sum((r - my) ** 2 for r in ry)
+    if vx <= 0 or vy <= 0:
+        return {**base, "status": "NO_VARIANCE"}
+    cov = sum((rx[i] - mx) * (ry[i] - my) for i in range(n))
+    ic = max(-1.0, min(1.0, cov / math.sqrt(vx * vy)))
+    t_stat = None
+    if n > 2 and abs(ic) < 1.0:
+        t_stat = ic * math.sqrt((n - 2) / max(1e-12, 1.0 - ic * ic))
+    # Simple df-aware 5% two-sided critical-value approximation (no scipy dependency).
+    t_crit = round(1.96 + 2.4 / max(1, n - 2), 3) if n >= 30 else None
+    return {
+        "status": "OK",
+        "n": n,
+        "min_n": int(min_n),
+        "spearman_ic": round(ic, 4),
+        "t_stat": round(t_stat, 4) if t_stat is not None else None,
+        "t_crit_approx": t_crit,
+        "significant_5pct": bool(t_stat is not None and t_crit is not None and abs(t_stat) >= t_crit),
+    }
+
+
+def compute_probability_scores(
+    pairs: list[tuple[float, int]],
+    *,
+    min_n: int = 30,
+) -> dict[str, Any]:
+    """Brier/log-loss/ECE/reliability for already-probability pairs (p in [0,1], y in {0,1})."""
+    clean: list[tuple[float, int]] = []
+    for item in pairs or []:
+        if not isinstance(item, (tuple, list)) or len(item) != 2:
+            continue
+        p = _finite(item[0])
+        y_raw = item[1]
+        if p is None or isinstance(y_raw, bool) or y_raw not in (0, 1, 0.0, 1.0, "0", "1"):
+            continue
+        if p < 0.0 or p > 1.0:
+            continue
+        clean.append((float(p), 1 if int(float(y_raw)) else 0))
+    n = len(clean)
+    if n < max(1, int(min_n)):
+        return {"status": "INSUFFICIENT", "n": n, "min_n": int(min_n), "min_n_met": False,
+                "brier": None, "log_loss": None, "ece": None, "mce": None, "reliability": []}
+    brier = statistics.mean((p - y) ** 2 for p, y in clean)
+    base_rate = statistics.mean(y for _, y in clean)
+    brier_baseline = statistics.mean((base_rate - y) ** 2 for _, y in clean)
+    p_c = [min(1.0 - 1e-6, max(1e-6, p)) for p, _ in clean]
+    ll = -statistics.mean(y * math.log(p_c[i]) + (1 - y) * math.log(1.0 - p_c[i]) for i, (_, y) in enumerate(clean))
+    bc = min(1.0 - 1e-6, max(1e-6, base_rate))
+    ll_base = -statistics.mean(y * math.log(bc) + (1 - y) * math.log(1.0 - bc) for _, y in clean)
+    edges = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
+    reliability: list[dict[str, Any]] = []
+    ece = 0.0
+    mce = 0.0
+    for i in range(len(edges) - 1):
+        lo, hi = edges[i], edges[i + 1]
+        bucket = [(p, y) for p, y in clean if (lo < p <= hi) or (i == 0 and p == 0.0)]
+        if not bucket:
+            continue
+        avg_p = statistics.mean(p for p, _ in bucket)
+        obs = statistics.mean(y for _, y in bucket)
+        gap = abs(obs - avg_p)
+        w = len(bucket) / n
+        ece += w * gap
+        mce = max(mce, gap)
+        reliability.append({
+            "bin": f"{int(lo * 100)}-{int(hi * 100)}",
+            "n": len(bucket),
+            "avg_p": round(avg_p, 4),
+            "observed_rate": round(obs, 4),
+            "gap": round(gap, 4),
+        })
+    return {
+        "status": "OK",
+        "n": n,
+        "min_n": int(min_n),
+        "min_n_met": True,
+        "base_rate": round(base_rate, 4),
+        "brier": round(brier, 4),
+        "brier_baseline": round(brier_baseline, 4),
+        "brier_skill_score": round(1.0 - brier / brier_baseline, 4) if brier_baseline > 0 else None,
+        "log_loss": round(ll, 4),
+        "log_loss_baseline": round(ll_base, 4),
+        "log_loss_skill_score": round(1.0 - ll / ll_base, 4) if ll_base > 0 else None,
+        "ece": round(ece, 4),
+        "mce": round(mce, 4),
+        "reliability": reliability,
+    }
+
+
+def compute_quantile_ic(
+    xs: list[Any],
+    ys: list[Any],
+    *,
+    quantiles: int = 5,
+    min_n: int = 30,
+) -> dict[str, Any]:
+    """Sort descending by signal x and report per-quantile mean y + top-minus-bottom spread."""
+    pairs: list[tuple[float, float]] = []
+    for x, y in zip(xs or [], ys or []):
+        fx, fy = _finite(x), _finite(y)
+        if fx is not None and fy is not None:
+            pairs.append((fx, fy))
+    n = len(pairs)
+    q = max(2, int(quantiles or 5))
+    if n < max(1, int(min_n)):
+        return {"status": "INSUFFICIENT", "n": n, "quantiles": q, "groups": [], "top_minus_bottom_pct": None, "monotonic": None}
+    pairs.sort(key=lambda t: (-t[0], t[1]))
+    size = max(1, math.ceil(n / q))
+    groups: list[dict[str, Any]] = []
+    for i in range(0, n, size):
+        chunk = pairs[i : i + size]
+        if not chunk:
+            continue
+        mxs = [a for a, _ in chunk]
+        mys = [b for _, b in chunk]
+        groups.append({
+            "bucket": len(groups) + 1,
+            "label": f"Q{len(groups) + 1}",
+            "n": len(chunk),
+            "min_signal": round(min(mxs), 4),
+            "max_signal": round(max(mxs), 4),
+            "mean_signal": round(statistics.mean(mxs), 4),
+            "mean_excess_pct": round(statistics.mean(mys), 4),
+            "hit_rate_pct": round(100.0 * sum(1 for v in mys if v > 0) / len(mys), 2),
+        })
+    top = groups[0]["mean_excess_pct"]
+    bottom = groups[-1]["mean_excess_pct"]
+    means = [g["mean_excess_pct"] for g in groups]
+    monotonic = all(means[i] >= means[i + 1] for i in range(len(means) - 1))
+    return {
+        "status": "OK",
+        "n": n,
+        "quantiles": q,
+        "groups": groups,
+        "top_minus_bottom_pct": round(top - bottom, 4),
+        "monotonic": bool(monotonic),
+    }
 
 
 def compute_mae_mfe(
@@ -627,6 +847,17 @@ def compute_validation_scorecard(
     portfolio = compute_portfolio_metrics(strat_pts, benchmark_points=bench_pts)
     portfolio["method"] = "grouped_horizon_equal_weight_proxy"
     portfolio["note"] = "Provisional cohort-compounded series across review run dates; not daily portfolio NAV. Benchmark is NIFTY 500 price index/proxy, not official TRI."
+    pool_calibration: dict[str, Any] = {"status": "NO_DATA", "errors": []}
+    try:
+        from tl_tools.core.pool_calibration import compute_pool_calibration_scorecard
+
+        pool_calibration = compute_pool_calibration_scorecard(
+            db_path=journal_db, ensure_schema=False,
+        )
+        if pool_calibration.get("errors"):
+            errors.extend(str(e) for e in pool_calibration["errors"])
+    except Exception as exc:
+        pool_calibration = {"status": "NO_DATA", "errors": [f"pool_calibration: {type(exc).__name__}: {exc}"]}
     return {
         "status": status,
         "generated_at": __import__("datetime").datetime.now().isoformat(timespec="seconds"),
@@ -646,5 +877,6 @@ def compute_validation_scorecard(
         "cohorts": compute_cohort_stats(all_matured, min_n=5),
         "by_horizon": by_horizon,
         "journal_db": str(journal_db) if journal_db is not None else str(config.DATA_DIR / "journal.db"),
+        "pool_calibration": pool_calibration,
         "errors": errors,
     }

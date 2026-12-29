@@ -1044,6 +1044,7 @@ class ThesisStore:
     def __init__(self, db_path: Path | str | None = None, *, ensure_schema: bool = True) -> None:
         self.db_path = Path(db_path) if db_path is not None else DEFAULT_THESIS_DB
         self.ensure_schema = bool(ensure_schema)
+        self.last_error: str | None = None
         if self.ensure_schema:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
             self._ensure_schema()
@@ -1177,6 +1178,8 @@ class ThesisStore:
                 )
                 """
             )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_thesis_outcomes_horizon ON thesis_outcomes(horizon_days, matured_at)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_thesis_outcomes_thesis ON thesis_outcomes(thesis_id)")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS position_fills (
@@ -1581,6 +1584,183 @@ class ThesisStore:
                 f"SELECT * FROM position_fills {where} ORDER BY trade_date DESC, created_at DESC LIMIT ?", params
             ).fetchall()
         return [dict(r) for r in rows]
+
+    @staticmethod
+    def _outcome_row(row: Any) -> dict[str, Any]:
+        d = dict(row)
+        try:
+            parsed = json.loads(d.get("data_json") or "{}")
+            d["data"] = parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            d["data"] = {}
+        return d
+
+    def upsert_outcome(self, row: dict[str, Any]) -> dict[str, Any]:
+        """Idempotent matured-thesis outcome upsert keyed by (thesis_id, horizon_days)."""
+        if not isinstance(row, dict):
+            raise ValueError("outcome row must be a dict")
+        tid = str(row.get("thesis_id") or "").strip()
+        if not tid:
+            raise ValueError("thesis_id required")
+        try:
+            h = int(row.get("horizon_days"))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("horizon_days must be an integer") from exc
+        if h not in (30, 90, 180, 365):
+            raise ValueError("horizon_days must be one of 30, 90, 180, 365")
+        data = row.get("data") if isinstance(row.get("data"), dict) else None
+        if data is None:
+            raw_dj = row.get("data_json")
+            if isinstance(raw_dj, dict):
+                data = raw_dj
+            elif isinstance(raw_dj, str) and raw_dj.strip():
+                try:
+                    parsed = json.loads(raw_dj)
+                    data = parsed if isinstance(parsed, dict) else {}
+                except Exception:
+                    data = {}
+            else:
+                data = {}
+        raw_data_json = json.dumps(data, ensure_ascii=False)
+        if len(raw_data_json) > 4000:
+            data_json = json.dumps(
+                {"truncated": True, "preview": raw_data_json[:3940]}, ensure_ascii=False
+            )[:4000]
+        else:
+            data_json = raw_data_json
+        now = datetime.now().isoformat(timespec="seconds")
+        entry_px = _num(row.get("entry_px"))
+        exit_px = _num(row.get("exit_px"))
+        stock_ret = _num(row.get("stock_ret_pct"))
+        excess_ret = _num(row.get("excess_ret_pct"))
+        incoming_status = str(row.get("status") or "").upper()
+        incoming_errors = data.get("errors") if isinstance(data.get("errors"), list) else []
+        incoming_ok = bool(
+            incoming_status in ("", "OK")
+            and entry_px is not None and exit_px is not None
+            and stock_ret is not None and excess_ret is not None
+            and not any(str(e).upper() in ("NO_PRICE", "NO_CANDLES") for e in incoming_errors)
+        )
+
+        def _tri(val: Any) -> int | None:
+            if val is None:
+                return None
+            if isinstance(val, bool):
+                return 1 if val else 0
+            if isinstance(val, (int, float)) and val in (0, 1):
+                return int(val)
+            if isinstance(val, str) and val.strip().lower() in ("0", "1", "true", "false", "yes", "no"):
+                return 1 if val.strip().lower() in ("1", "true", "yes") else 0
+            return None
+
+        vals = (
+            str(row.get("matured_at") or now)[:32],
+            entry_px,
+            exit_px,
+            stock_ret,
+            _num(row.get("benchmark_ret_pct")),
+            excess_ret,
+            str(row.get("realized_scenario") or "")[:40],
+            _tri(row.get("scenario_hit")),
+            _num(row.get("kpi_hit_pct")),
+            _tri(row.get("invalidation_hit")),
+            _num(row.get("max_adverse_excursion_pct")),
+            _num(row.get("max_favorable_excursion_pct")),
+            data_json,
+        )
+        preserved = 0
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT stock_ret_pct, excess_ret_pct, data_json FROM thesis_outcomes WHERE thesis_id=? AND horizon_days=?",
+                (tid, h),
+            ).fetchone()
+            existing_ok = bool(
+                existing is not None
+                and existing["stock_ret_pct"] is not None
+                and existing["excess_ret_pct"] is not None
+                and "NO_PRICE" not in str(existing["data_json"] or "")
+                and "NO_CANDLES" not in str(existing["data_json"] or "")
+            )
+            if existing is not None and existing_ok and not incoming_ok:
+                preserved = 1
+            elif existing is not None:
+                conn.execute(
+                    """UPDATE thesis_outcomes SET matured_at=?, entry_px=?, exit_px=?, stock_ret_pct=?,
+                    benchmark_ret_pct=?, excess_ret_pct=?, realized_scenario=?, scenario_hit=?,
+                    kpi_hit_pct=?, invalidation_hit=?, max_adverse_excursion_pct=?,
+                    max_favorable_excursion_pct=?, data_json=? WHERE thesis_id=? AND horizon_days=?""",
+                    vals + (tid, h),
+                )
+            else:
+                conn.execute(
+                    """INSERT INTO thesis_outcomes (
+                    thesis_id, horizon_days, matured_at, entry_px, exit_px, stock_ret_pct,
+                    benchmark_ret_pct, excess_ret_pct, realized_scenario, scenario_hit, kpi_hit_pct,
+                    invalidation_hit, max_adverse_excursion_pct, max_favorable_excursion_pct,
+                    data_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (tid, h) + vals + (now,),
+                )
+            conn.commit()
+        return {
+            "inserted": 0 if existing is not None else 1,
+            "updated": 1 if (existing is not None and not preserved) else 0,
+            "preserved": preserved,
+            "thesis_id": tid, "horizon_days": h,
+        }
+
+    def list_outcomes(
+        self,
+        *,
+        thesis_id: str | None = None,
+        horizon_days: int | None = None,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        self.last_error = None
+        if not self.db_path.is_file():
+            return []
+        clauses: list[str] = []
+        params: list[Any] = []
+        if thesis_id:
+            clauses.append("thesis_id = ?")
+            params.append(str(thesis_id))
+        if horizon_days is not None:
+            clauses.append("horizon_days = ?")
+            params.append(int(horizon_days))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, min(2000, int(limit or 500))))
+        try:
+            with self._connect_ro() as conn:
+                exists = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='thesis_outcomes'"
+                ).fetchone()
+                if not exists:
+                    return []
+                rows = conn.execute(
+                    f"SELECT * FROM thesis_outcomes {where} ORDER BY matured_at DESC, thesis_id ASC, horizon_days ASC LIMIT ?",
+                    params,
+                ).fetchall()
+        except Exception as exc:
+            self.last_error = f"thesis_outcomes_read:{type(exc).__name__}"
+            return []
+        return [self._outcome_row(r) for r in rows]
+
+    def get_outcomes_for_thesis(self, thesis_id: str) -> list[dict[str, Any]]:
+        return self.list_outcomes(thesis_id=str(thesis_id), limit=50)
+
+    def upsert_outcomes(self, rows: list[dict[str, Any]]) -> dict[str, Any]:
+        """Batch outcome upsert wrapper with the same never-downgrade-OK guard per row."""
+        inserted = updated = preserved = 0
+        errors: list[str] = []
+        for row in rows or []:
+            try:
+                res = self.upsert_outcome(row)
+                inserted += int(res.get("inserted") or 0)
+                updated += int(res.get("updated") or 0)
+                preserved += int(res.get("preserved") or 0)
+            except Exception as exc:
+                errors.append(f"{type(exc).__name__}:{str(exc)[:80]}")
+        return {"inserted": inserted, "updated": updated, "preserved": preserved, "errors": errors}
 
     def list_versions(self, thesis_id: str) -> list[dict[str, Any]]:
         with self._connect_ro() as conn:

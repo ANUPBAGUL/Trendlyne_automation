@@ -41,6 +41,61 @@ def _flat_bench(n: int = 8) -> list[dict]:
     return [{"date": (d0 + timedelta(days=i)).isoformat(), "close": 1000.0, "high": 1000.0, "low": 1000.0, "open": 1000.0, "volume": 0} for i in range(n)]
 
 
+def test_thesis_signals_anchors_recent_truncation_and_ev_tier():
+    base_thesis = {
+        "thesis_id": "TH-1", "ticker": "AAA", "sector": "IT", "run_date": "2026-01-01",
+        "entry_ltp": 100.0, "conviction_score": 8.0,
+        "scenarios": [
+            {"name": "bear", "target": 85.0},
+            {"name": "base", "target": 115.0},
+            {"name": "bull", "target": 140.0},
+        ],
+        "invalidation": [
+            {"kind": "price_below", "level": 95.0},
+            {"kind": "price_above", "level": 120.0},
+        ],
+        "exit_rules": [{"kind": "price_below", "level": 92.0}],
+    }
+    sig = walkforward.build_thesis_signals([base_thesis], {"TH-1": {"ev_confidence": "HIGH"}})
+    assert len(sig) == 1
+    assert sig[0]["target_px"] == 115.0  # base target, not bull max
+    assert sig[0]["stop_px"] == 95.0  # nearest price_below stop only, ignores price_above
+    # Base target below entry is an inconsistent long plan -> skipped.
+    bad = dict(base_thesis, thesis_id="TH-BAD", scenarios=[
+        {"name": "bear", "target": 80.0}, {"name": "base", "target": 95.0}, {"name": "bull", "target": 130.0},
+    ])
+    assert walkforward.build_thesis_signals([bad]) == []
+    # Truncation keeps newest 200, not oldest 200.
+    many = [
+        dict(base_thesis, thesis_id=f"TH-{i:03d}", ticker=f"T{i:03d}",
+             run_date=(date(2026, 1, 1) + timedelta(days=i)).isoformat())
+        for i in range(205)
+    ]
+    kept = walkforward.build_thesis_signals(many)
+    assert len(kept) == 200
+    assert kept[0]["date"] == (date(2026, 1, 1) + timedelta(days=5)).isoformat()
+    # ev_tier excludes LOW confidence signals from trading (not fallback to full size).
+    theses20 = [
+        dict(base_thesis, thesis_id=f"T{i:02d}", ticker=f"T{i:02d}")
+        for i in range(20)
+    ]
+    ev_map = {f"T{i:02d}": {"ev_confidence": "LOW" if i == 0 else "HIGH"} for i in range(20)}
+    res = walkforward.run_thesis_walk_forward(
+        theses20, {}, _flat_bench(), journal_ev_by_thesis=ev_map,
+        weight_mode="ev_tier", threshold_grid=[{"min_conviction": 0.0}],
+    )
+    assert res["status"] == "OK" and res["grid"]
+    assert res["grid"][0]["excluded_low_confidence"] == 1
+    # Zero-weight entries are skipped explicitly, not traded at default size.
+    res_zero = walkforward.run_walk_forward(
+        _signals(2), {f"T{i:02d}": _make_candles(daily_ret_pct=1.0) for i in range(2)},
+        _flat_bench(), horizon_bars=2, in_sample_fraction=0.0,
+        weight_pct_by_signal_key={"2026-01-01|T00": 0.0, "2026-01-01|T01": 5.0},
+    )
+    assert res_zero["skipped_zero_weight"] == 1
+    assert all(t["ticker"] != "T00" for t in res_zero["trades"])
+
+
 def test_walkforward_next_open_fill_costs_and_pass_gate():
     n = 12
     candles = {f"T{i:02d}": _make_candles(daily_ret_pct=3.0, days=8) for i in range(n)}

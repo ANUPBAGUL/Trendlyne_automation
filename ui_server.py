@@ -38,7 +38,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from langgraph.checkpoint.sqlite import SqliteSaver
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 
 import audit_report
 import backtest_lab
@@ -49,12 +49,15 @@ import graph
 import journal_review
 import platform_scout
 import single_stock_research
+import thesis_review
 import tools
 from tl_tools.approved import nse_announcements, stock_section, upstox_data
 from tl_tools.loader import discover_approved_plugins, load_tool_usage_stats
 from tl_tools.core import benchmark as benchmark_mod
+from tl_tools.core import pool_calibration as pool_calibration_mod
 from tl_tools.core import portfolio as portfolio_mod
 from tl_tools.core import portfolio_analytics
+from tl_tools.core import thesis_calibration as thesis_calibration_mod
 from tl_tools.core import validation as validation_mod
 from tl_tools.core.cache import TTLCache
 from tl_tools.core.db import open_db, open_db_ro
@@ -69,11 +72,14 @@ SCOUT_MEMOS_DIR = config.DATA_DIR / "scout_memos"
 BACKLOG_PATH = config.DATA_DIR / "curiosity_backlog.json"
 RESEARCH_LIBRARY_PATH = config.DATA_DIR / "research_library.json"
 REVIEWS_JSON_PATH = config.DATA_DIR / "journal_reviews.json"
+CALIBRATION_PATH = config.DATA_DIR / "calibration.json"
+PROPOSALS_PATH = config.DATA_DIR / "calibration_proposals.json"
 
 logger = logging.getLogger(__name__)
 _RUN_LOCK = threading.Lock()
 _THESIS_WRITE_LOCK = threading.Lock()
 _PORTFOLIO_WRITE_LOCK = threading.Lock()
+_CALIBRATION_WRITE_LOCK = threading.Lock()
 _ACTIVE_STREAMS: dict[str, dict[str, Any]] = {}
 _STREAM_RETENTION_SEC = 30 * 60
 
@@ -2417,6 +2423,15 @@ def api_get_thesis(thesis_id: str):
         history = []
         logger.warning("Thesis status history read failed for %s", tid, exc_info=True)
         errors.append("status_history: THESIS_STORE_ERROR")
+    outcomes: list[dict[str, Any]] = []
+    try:
+        outcomes = store.get_outcomes_for_thesis(tid)
+        if getattr(store, "last_error", None):
+            logger.warning("Thesis outcomes read failed for %s: %s", tid, store.last_error)
+            errors.append(f"outcomes: {store.last_error}")
+    except Exception:
+        logger.warning("Thesis outcomes read failed for %s", tid, exc_info=True)
+        errors.append("outcomes: THESIS_STORE_ERROR")
     return _safe_json({
         "thesis": {
             "thesis_id": thesis.get("thesis_id"),
@@ -2451,6 +2466,8 @@ def api_get_thesis(thesis_id: str):
         "linked_events": linked_events,
         "events_linked_count": len(linked_events),
         "status_history": history,
+        "outcomes": outcomes,
+        "outcome_horizons": _safe_int_list(o.get("horizon_days") for o in outcomes if o.get("horizon_days") is not None),
         "position": summary["position"],
         "suggestions": summary["suggestions"],
         "suggestions_source": summary["suggestions_source"],
@@ -3581,6 +3598,164 @@ def api_get_discovery(
             "errors": errors,
         }
     )
+
+
+def _safe_int_list(values: Any) -> list[int]:
+    out: list[int] = []
+    for raw in values or []:
+        if isinstance(raw, bool):
+            continue
+        try:
+            v = int(str(raw).strip()) if not isinstance(raw, (int, float)) else int(raw)
+        except (TypeError, ValueError):
+            continue
+        if v not in out:
+            out.append(v)
+    return sorted(out)
+
+
+class CalibrationRefreshRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    confirm: StrictBool = False
+    as_of: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    allow_network: StrictBool = False
+
+
+def _calibration_readonly_summary() -> dict[str, Any]:
+    errors: list[str] = []
+    fallback_cal = thesis_calibration_mod._default_calibration([])
+    try:
+        cal = thesis_calibration_mod.load_calibration(CALIBRATION_PATH)
+    except Exception as exc:
+        cal = thesis_calibration_mod._default_calibration([f"calibration.json: {type(exc).__name__}"])
+    present = CALIBRATION_PATH.is_file()
+    errors.extend(str(e) for e in (cal.get("errors") or []))
+    try:
+        pool = pool_calibration_mod.compute_pool_calibration_scorecard(
+            db_path=JOURNAL_DB, ensure_schema=False
+        )
+    except Exception as exc:
+        logger.warning("Calibration pool summary failed: %s", exc)
+        pool = {"status": "NO_DATA", "errors": [f"pool_calibration: {type(exc).__name__}"]}
+        errors.extend(str(e) for e in pool.get("errors") or [])
+    outcomes_by_h: dict[str, int] = {}
+    if JOURNAL_DB.is_file() and _journal_has_table("thesis_outcomes"):
+        try:
+            from tl_tools.core.thesis import ThesisStore
+
+            outcome_store = ThesisStore(JOURNAL_DB, ensure_schema=False)
+            rows = outcome_store.list_outcomes(limit=2000)
+            if getattr(outcome_store, "last_error", None):
+                errors.append(str(outcome_store.last_error))
+            for r in rows:
+                try:
+                    h = str(int(r.get("horizon_days") or 0))
+                except (TypeError, ValueError):
+                    errors.append("thesis_outcomes: invalid horizon_days")
+                    continue
+                outcomes_by_h[h] = outcomes_by_h.get(h, 0) + 1
+        except Exception as exc:
+            logger.warning("Calibration thesis outcomes summary failed: %s", exc)
+            errors.append(f"thesis_outcomes: {type(exc).__name__}")
+    try:
+        gate = thesis_calibration_mod.compute_thesis_paper_gate(
+            cal,
+            {
+                "ev_ic": cal.get("ev_ic") if isinstance(cal.get("ev_ic"), dict) else {},
+                "net_expectancy_after_costs_pct": cal.get("net_expectancy_after_costs_pct"),
+                "net_expectancy": {
+                    "status": cal.get("net_expectancy_status") or "",
+                    "net_expectancy_after_costs_pct": cal.get("net_expectancy_after_costs_pct"),
+                },
+            },
+        )
+    except Exception as exc:
+        logger.warning("Calibration paper gate failed: %s", exc)
+        errors.append(f"paper_gate: {type(exc).__name__}")
+        gate = {
+            "status": "PAPER_ONLY", "paper_only": True, "matured": 0,
+            "min_matured": int(getattr(config, "THESIS_CALIBRATION_MIN_MATURED", 30) or 30),
+            "full_target": int(getattr(config, "THESIS_CALIBRATION_FULL_TARGET", 100) or 100),
+            "criteria": {}, "blocking_reasons": ["PAPER_GATE_ERROR"],
+        }
+    try:
+        proposals, prop_errs = platform_scout.load_calibration_proposals(PROPOSALS_PATH)
+    except Exception as exc:
+        proposals, prop_errs = [], [f"calibration_proposals: {type(exc).__name__}"]
+    errors.extend(prop_errs)
+    pending = sum(1 for p in proposals if str(p.get("status") or "proposed") == "proposed")
+    compact_pool = {
+        "status": pool.get("status"),
+        "horizon_days": pool.get("horizon_days"),
+        "n_scored": pool.get("n_scored", 0),
+        "n_scans": pool.get("n_scans", 0),
+        "n_tickers": pool.get("n_tickers", 0),
+        "by_axis": pool.get("by_axis") or [],
+        "by_lens": pool.get("by_lens") or [],
+        "errors": pool.get("errors") or [],
+    }
+    return {
+        "calibration": cal if isinstance(cal, dict) else fallback_cal,
+        "calibration_present": bool(present and not (cal.get("errors") or [])),
+        "paper_gate": gate,
+        "pool": compact_pool,
+        "thesis_summary": {"outcomes_by_horizon": outcomes_by_h, "total_outcomes": sum(outcomes_by_h.values())},
+        "proposals_pending": pending,
+        "errors": errors,
+    }
+
+
+@app.get("/api/calibration")
+def api_get_calibration():
+    """Read-only calibration.json + paper gate + pool summary (no writes/network)."""
+    return _safe_json(_calibration_readonly_summary())
+
+
+@app.get("/api/calibration/proposals")
+def api_get_calibration_proposals():
+    try:
+        proposals, errs = platform_scout.load_calibration_proposals(PROPOSALS_PATH)
+    except Exception as exc:
+        proposals, errs = [], [f"calibration_proposals: {type(exc).__name__}"]
+    counts: dict[str, int] = {}
+    for p in proposals:
+        st = str(p.get("status") or "proposed")
+        counts[st] = counts.get(st, 0) + 1
+    return _safe_json({
+        "present": bool(PROPOSALS_PATH.is_file() and not errs),
+        "proposals": proposals,
+        "counts_by_status": counts,
+        "errors": errs,
+    })
+
+
+@app.post("/api/calibration/refresh")
+def api_refresh_calibration(req: CalibrationRefreshRequest):
+    """Confirm-gated deterministic calibration refresh (zero LLM; local-only unless allow_network=true)."""
+    if not req.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation required (confirm=true).")
+    as_of = req.as_of or date.today().isoformat()
+    try:
+        thesis_review._validate_as_of(as_of)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    try:
+        with _CALIBRATION_WRITE_LOCK:
+            res = thesis_review.run_thesis_review(
+                as_of=as_of,
+                journal_db=JOURNAL_DB,
+                calibration_path=CALIBRATION_PATH,
+                save=True,
+                offline=not bool(req.allow_network),
+            )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        logger.warning("Calibration refresh failed: %s", exc)
+        raise HTTPException(status_code=500, detail=f"Calibration refresh failed: {type(exc).__name__}")
+    res["errors"] = list(res.get("errors") or [])
+    return _safe_json(res)
 
 
 @app.get("/api/validation")

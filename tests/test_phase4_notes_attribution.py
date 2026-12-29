@@ -99,6 +99,35 @@ def test_attribution_honest_immature_vs_matured_edge(tmp_path: Path):
     }
 
 
+def test_attribution_additive_thesis_and_rule_summaries(tmp_path: Path):
+    jdb = tmp_path / "journal.db"
+    with sqlite3.connect(str(jdb)) as conn:
+        conn.execute("CREATE TABLE thesis_outcomes (thesis_id TEXT, horizon_days INTEGER, matured_at TEXT, excess_ret_pct REAL, data_json TEXT)")
+        conn.execute("CREATE TABLE theses (thesis_id TEXT, lens TEXT)")
+        conn.executemany("INSERT INTO thesis_outcomes VALUES (?, ?, ?, ?, ?)", [
+            ("TH-1", 30, "2026-12-01", 4.0, "{}"),
+            ("TH-1", 90, "2027-02-01", 7.0, "{}"),
+            ("TH-2", 30, "2026-12-01", None, '{"errors":["NO_PRICE"]}'),
+        ])
+        conn.executemany("INSERT INTO theses VALUES (?, ?)", [("TH-1", "quality_compounder"), ("TH-2", "quality_compounder")])
+        conn.execute("CREATE TABLE position_events (event_type TEXT, rule_key TEXT)")
+        conn.executemany("INSERT INTO position_events VALUES (?, ?)", [
+            ("THESIS_ACTION_TRIM", "plan_tp1"), ("THESIS_EXIT", "hard_stop"),
+        ])
+        conn.commit()
+    rpath = tmp_path / "reviews.json"
+    res = compute_attribution_scorecard(
+        journal_db=jdb, reviews_path=rpath, shadow_log=tmp_path / "shadow.jsonl",
+        min_required_for_edge=2,
+    )
+    tm = res["thesis_maturity"]
+    # Only valid 30d distinct theses count; NO_PRICE/90d duplicates do not inflate maturity.
+    assert tm["matured_primary_theses"] == 1 and tm["primary_horizon_days"] == 30
+    assert tm["status"] == "INSUFFICIENT_MATURED_DATA" and res["thesis_edge_by_lens"] == []
+    assert res["rule_attribution"]["status"] == "OK"
+    assert {r["rule_key"] for r in res["rule_attribution"]["by_rule"]} == {"plan_tp1", "hard_stop"}
+
+
 def test_api_attribution_endpoint():
     client = TestClient(ui_server.app, base_url="http://127.0.0.1:8765")
     r = client.get("/api/attribution")

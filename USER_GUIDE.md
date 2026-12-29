@@ -4,6 +4,12 @@
 
 ---
 
+## Calibration Review (Phase 7, Zero LLM Tokens)
+
+- **CLI**: default is offline/local-only: `python thesis_review.py --horizons 30 90 180 365 --as-of YYYY-MM-DD` (optional `--pool-only`, `--theses-only`, `--no-save` compute-only with zero DB/calibration/report writes, `--propose`, `--json`). To opt in to bounded read-only Upstox candle fetching with a configured token, pass `--online` (capped at `CALIBRATION_MAX_FETCH_TICKERS=100` distinct tickers per run, TTL cache, T+0 instrument map + CSV ISIN fallback; skipped tickers reported). Writes `candidate_outcomes`/`thesis_outcomes` only for OK matured rows (never downgrades existing OK rows with null/error rows), `data/calibration.json`, and `exports/thesis_review_<timestamp>.md`; never applies proposals or edits config. Future `as_of` dates are rejected.
+- **UI**: **Journal & Edge** shows **Discovery Calibration** (axis IC / lens expectancy) and **Thesis Calibration & Promotion Gate** (Brier/ECE/EV IC/net expectancy, criteria, blocking reasons, stale/warnings, reliability/quantile summaries, outcomes by horizon, review-only proposals, and thesis-detail matured outcomes). The refresh button asks for confirmation and runs **local-only** by default (no network); `POST /api/calibration/refresh` accepts `allow_network=true` as explicit opt-in. Proposals never auto-apply.
+- **Paper mode**: `calibration.json` stays `PRIOR_ONLY` until >=30 matured theses with Brier beating baseline and ECE <=0.10; the paper gate requires >=30 minimum and 100 full target plus all statistical criteria for `PROMOTABLE`. Flags (`ENABLE_EV_SIZING`, `DECISION_POLICY`, `ENABLE_CALIBRATED_PROBABILITIES`) are human-only edits after `PROMOTABLE` and remain OFF/legacy by default. NIFTY 500 benchmark is a price-index proxy (not official TRI).
+
 ## 1. Pre-Flight Check (Run Before Every Session)
 
 > **1-Click Option (Recommended)**: Double-click **`setup_system.bat`** — it checks Python, `.env`, required packages, launches Trendlyne debug Chrome (`127.0.0.1:9222`), validates/refreshes your daily Upstox token via masked prompt (`upstox_auth.py`), syncs `Tracking Bench`, starts the local UI (`http://127.0.0.1:8765`), and prints a live health summary.

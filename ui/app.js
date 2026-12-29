@@ -1624,6 +1624,30 @@ async function renderThesesView() {
         el("div", { class: "table-wrap" }, el("table", {}, hb)),
       ]));
     }
+    const outs = d.outcomes || [];
+    if (outs.length) {
+      const ob = el("tbody");
+      for (const o of outs.slice(0, 12)) {
+        const ft = o.data && o.data.first_touch ? o.data.first_touch.scenario : "-";
+        ob.appendChild(el("tr", {}, [
+          el("td", { class: "mono", text: `${o.horizon_days ?? "-"}d` }),
+          el("td", { class: "mono", text: o.matured_at || "" }),
+          el("td", { class: "mono", text: o.entry_px == null ? "-" : String(o.entry_px) }),
+          el("td", { class: "mono", text: o.exit_px == null ? "-" : String(o.exit_px) }),
+          el("td", { class: "mono", text: o.stock_ret_pct == null ? "-" : `${o.stock_ret_pct}%` }),
+          el("td", { class: "mono", text: o.excess_ret_pct == null ? "-" : `${o.excess_ret_pct}%` }),
+          el("td", { class: "mono", text: `${o.realized_scenario || "-"} (${ft})` }),
+          el("td", { class: "mono", text: o.kpi_hit_pct == null ? "-" : `${o.kpi_hit_pct}%` }),
+        ]));
+      }
+      kids.push(el("div", { style: "margin-top:8px;" }, [
+        el("strong", { text: `Matured Outcomes (${outs.length})` }),
+        el("div", { class: "table-wrap" }, el("table", {}, [
+          el("thead", {}, el("tr", {}, ["Horizon", "Matured", "Entry", "Exit", "Stock %", "Excess %", "Scenario (FT)", "KPI %"].map((h) => el("th", { text: h })))),
+          ob,
+        ])),
+      ]));
+    }
     const evs = d.events || [];
     if (evs.length) {
       const evHost = el("div", { style: "margin-top:10px;" }, [
@@ -3311,6 +3335,154 @@ async function renderJournalView() {
   }).catch((e) => {
     clear(valCard);
     valCard.appendChild(el("div", { class: "muted", style: "font-size:12px;", text: `Validation unavailable: ${e.message}` }));
+  });
+
+  const fastCard = el("div", { class: "card stack", style: "margin-top:14px;" }, [
+    el("div", { class: "muted", style: "font-size:12px;", text: "Loading Discovery Calibration (fast loop)..." }),
+  ]);
+  host.appendChild(fastCard);
+  const slowCard = el("div", { class: "card stack", style: "margin-top:14px;" }, [
+    el("div", { class: "muted", style: "font-size:12px;", text: "Loading Thesis Calibration (slow loop)..." }),
+  ]);
+  host.appendChild(slowCard);
+
+  const renderSlowCalibration = async () => {
+    clear(slowCard);
+    let calData;
+    try {
+      calData = await api("/api/calibration");
+    } catch (e) {
+      slowCard.appendChild(el("div", { class: "muted", style: "font-size:12px;", text: `Thesis calibration unavailable: ${e.message}` }));
+      return;
+    }
+    const cal = calData.calibration || {};
+    const gate = calData.paper_gate || {};
+    const poolG = gate.criteria || {};
+    slowCard.appendChild(el("div", { class: "between", style: "flex-wrap:wrap;gap:8px;" }, [
+      el("div", { style: "font-weight:700;font-size:14px;", text: "Thesis Calibration & Promotion Gate (Slow Loop)" }),
+      el("span", { class: `badge ${gate.status === "PROMOTABLE" ? "green" : "amber"}`, text: `${gate.status || "PAPER_ONLY"} · ${cal.status || "PRIOR_ONLY"}` }),
+    ]));
+    slowCard.appendChild(el("div", { class: "badges-row", style: "margin-top:4px;" }, [
+      el("span", { class: "badge", text: `Matured ${gate.matured ?? 0}/${gate.min_matured ?? 30} (full ${gate.full_target ?? 100})` }),
+      el("span", { class: "badge", text: `Brier ${cal.scenario_calibration?.brier ?? "n/a"} vs base ${cal.scenario_calibration?.brier_baseline ?? "n/a"}` }),
+      el("span", { class: "badge", text: `ECE ${cal.scenario_calibration?.ece ?? "n/a"}` }),
+      el("span", { class: "badge", text: `EV rank IC ${cal.ev_ic?.ev_rank_ic ?? "n/a"}` }),
+      el("span", { class: "badge", text: `Net exp after costs ${cal.net_expectancy_after_costs_pct ?? "n/a"}%` }),
+    ]));
+    slowCard.appendChild(el("div", { class: "badges-row", style: "margin-top:4px;" }, [
+      el("span", { class: `badge ${poolG.brier_beats_base ? "green" : "amber"}`, text: `Brier beats base: ${poolG.brier_beats_base ? "YES" : "NO"}` }),
+      el("span", { class: `badge ${poolG.ece_le_0_1 ? "green" : "amber"}`, text: `ECE <= 0.10: ${poolG.ece_le_0_1 ? "YES" : "NO"}` }),
+      el("span", { class: `badge ${poolG.ev_rank_ic_positive ? "green" : "amber"}`, text: `EV IC > 0: ${poolG.ev_rank_ic_positive ? "YES" : "NO"}` }),
+      el("span", { class: `badge ${poolG.net_expectancy_after_costs_positive ? "green" : "amber"}`, text: `Net expectancy > 0: ${poolG.net_expectancy_after_costs_positive ? "YES" : "NO"}` }),
+    ]));
+    if ((gate.blocking_reasons || []).length) {
+      slowCard.appendChild(el("div", { class: "muted", style: "font-size:12px;", text: `Blocking: ${(gate.blocking_reasons || []).join(", ")}` }));
+    }
+    if (gate.config_precedence_warning) {
+      slowCard.appendChild(el("div", { class: "badge rose", text: gate.config_precedence_warning }));
+    }
+    if (cal.stale) {
+      slowCard.appendChild(el("div", { class: "badge amber", text: "CALIBRATION STALE" }));
+    }
+    const horizons = calData.thesis_summary?.outcomes_by_horizon || {};
+    const horizonBadges = el("div", { class: "badges-row", style: "margin-top:4px;" },
+      Object.entries(horizons).map(([h, n]) => el("span", { class: "badge", text: `${h}d outcomes: ${n}` })));
+    if (Object.keys(horizons).length) slowCard.appendChild(horizonBadges);
+    const rel = (cal.scenario_calibration?.reliability || []);
+    if (rel.length) {
+      slowCard.appendChild(el("div", { class: "muted", style: "font-size:11.5px;margin-top:4px;", text: `Reliability bins: ${rel.map((r) => `${r.bin}: n=${r.n} p=${r.avg_p} obs=${r.observed_rate}`).join(" | ")}` }));
+    }
+    const quants = (cal.ev_ic?.quantiles || []);
+    if (quants.length) {
+      slowCard.appendChild(el("div", { class: "muted", style: "font-size:11.5px;margin-top:4px;", text: `EV quantiles: ${quants.map((q) => `${q.label}: n=${q.n} excess=${q.mean_excess_pct}%`).join(" | ")}` }));
+    }
+    if ((cal.warnings || []).length) {
+      slowCard.appendChild(el("div", { class: "muted", style: "font-size:11.5px;color:#b45309;", text: `Calibration warnings: ${(cal.warnings || []).join(" | ")}` }));
+    }
+    slowCard.appendChild(el("div", { class: "muted", style: "font-size:11.5px;", text: "PAPER_ONLY until >=30 matured minimum and 100 full target with Brier beats base, EV rank IC > 0, net expectancy > 0 after costs, ECE <= 0.10. NIFTY 500 proxy is not official TRI." }));
+    let props = [];
+    try {
+      const pr = await api("/api/calibration/proposals");
+      props = pr.proposals || [];
+    } catch (e) { props = []; }
+    slowCard.appendChild(el("div", { class: "between", style: "margin-top:8px;" }, [
+      el("span", { class: "muted", style: "font-size:12px;", text: `Pending proposals (review-only, never auto-applied): ${props.filter((p) => (p.status || "proposed") === "proposed").length}` }),
+      el("button", {
+        class: "ghost-btn",
+        text: "Refresh Calibration (confirm)",
+        onclick: async () => {
+          if (!window.confirm("Run deterministic calibration refresh? Proposals remain review-only; config flags never change.")) return;
+          try {
+            const res = await api("/api/calibration/refresh", { method: "POST", body: JSON.stringify({ confirm: true }) });
+            toast(`Calibration refresh: theses ${res.theses?.written ?? 0}, pool ${res.pool?.written ?? 0}, status ${res.calibration_status || "?"}`, "ok");
+            renderSlowCalibration();
+          } catch (e) { toast(`Calibration refresh failed: ${e.message}`, "err"); }
+        },
+      }),
+    ]));
+    if (props.length) {
+      for (const p of props.slice(0, 20)) {
+        const st = String(p.status || "proposed");
+        slowCard.appendChild(el("div", { class: "muted", style: "font-size:11.5px;margin-top:2px;" }, [
+          el("span", { class: `badge ${st === "proposed" ? "amber" : st === "accepted" || st === "applied" ? "green" : "rose"}`, text: st }),
+          el("span", { text: ` ${p.kind || ""} / ${p.scope_key || ""} - ${p.rationale || ""}` }),
+        ]));
+      }
+    }
+    if ((calData.errors || []).length) {
+      slowCard.appendChild(el("div", { class: "muted", style: "font-size:12px;color:#b45309;", text: `Calibration errors: ${(calData.errors || []).join(" | ")}` }));
+    }
+  };
+  renderSlowCalibration();
+
+  api("/api/validation").then((v) => {
+    clear(fastCard);
+    const pc = v.pool_calibration || {};
+    fastCard.appendChild(el("div", { class: "between", style: "flex-wrap:wrap;gap:8px;" }, [
+      el("div", { style: "font-weight:700;font-size:14px;", text: "Discovery Calibration - Fast Loop (30d Pool Observations)" }),
+      el("span", { class: `badge ${pc.status === "OK" ? "green" : "amber"}`, text: `${pc.status || "NO_DATA"} · ${pc.n_scored ?? 0} scored · ${pc.n_scans ?? 0} scans · ${pc.n_tickers ?? 0} tickers` }),
+    ]));
+    const axisTb = el("tbody");
+    for (const a of (pc.by_axis || [])) {
+      axisTb.appendChild(el("tr", {}, [
+        el("td", { class: "mono", text: a.axis || "" }),
+        el("td", { class: "mono", text: String(a.n ?? 0) }),
+        el("td", { class: "mono", text: a.spearman_ic == null ? "n/a" : String(a.spearman_ic) }),
+        el("td", { class: "mono", text: a.t_stat == null ? "n/a" : String(a.t_stat) }),
+        el("td", { class: "mono", text: a.top_minus_bottom_quartile_spread_pct == null ? "n/a" : `${a.top_minus_bottom_quartile_spread_pct}%` }),
+        el("td", {}, el("span", { class: `badge ${a.status === "OK" ? "green" : "amber"}`, text: a.status || "LOW_SAMPLE" })),
+      ]));
+    }
+    if ((pc.by_axis || []).length) {
+      fastCard.appendChild(el("div", { class: "table-wrap", style: "margin-top:6px;" }, el("table", {}, [
+        el("thead", {}, el("tr", {}, ["Axis", "n", "Spearman IC", "t", "Top-Bottom Spread", "Status"].map((h) => el("th", { text: h })))),
+        axisTb,
+      ])));
+    }
+    const lensTb = el("tbody");
+    for (const l of (pc.by_lens || []).slice(0, 10)) {
+      lensTb.appendChild(el("tr", {}, [
+        el("td", { class: "mono", text: l.lens || "" }),
+        el("td", { class: "mono", text: String(l.n ?? 0) }),
+        el("td", { class: "mono", text: l.hit_rate_pct == null ? "n/a" : `${l.hit_rate_pct}%` }),
+        el("td", { class: "mono", text: l.mean_excess_pct == null ? "n/a" : `${l.mean_excess_pct}%` }),
+        el("td", { class: "mono", text: l.hit_lift_pp == null ? "n/a" : `${l.hit_lift_pp}pp` }),
+        el("td", {}, el("span", { class: `badge ${l.status === "OK" ? "green" : "amber"}`, text: l.status || "LOW_SAMPLE" })),
+      ]));
+    }
+    if ((pc.by_lens || []).length) {
+      fastCard.appendChild(el("div", { class: "table-wrap", style: "margin-top:6px;" }, el("table", {}, [
+        el("thead", {}, el("tr", {}, ["Lens", "n", "Hit %", "Mean Excess %", "Hit Lift", "Status"].map((h) => el("th", { text: h })))),
+        lensTb,
+      ])));
+    }
+    fastCard.appendChild(el("div", { class: "muted", style: "font-size:11.5px;", text: (pc.caveats || []).join(" ") || "Observational only; wait for >=30 scored pool observations across >=3 scans." }));
+    if ((pc.errors || []).length) {
+      fastCard.appendChild(el("div", { class: "muted", style: "font-size:12px;color:#b45309;", text: `Pool calibration errors: ${(pc.errors || []).join(" | ")}` }));
+    }
+  }).catch((e) => {
+    clear(fastCard);
+    fastCard.appendChild(el("div", { class: "muted", style: "font-size:12px;", text: `Discovery calibration unavailable: ${e.message}` }));
   });
 
   const sqRows = data.scan_quality || [];

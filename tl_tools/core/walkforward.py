@@ -14,9 +14,9 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
-from datetime import datetime
 from typing import Any
 
+import config
 from tl_tools.core import costs, validation
 from tl_tools.core.portfolio import sector_cluster
 
@@ -237,6 +237,7 @@ def run_walk_forward(
     min_adv_cr: float = 2.0,
     n_windows: int = 3,
     gate_config: dict[str, Any] | None = None,
+    weight_pct_by_signal_key: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Simulate fixed-rule OOS portfolio with full costs and rejection gates."""
     lim = dict(DEFAULT_LIMITS)
@@ -310,6 +311,7 @@ def run_walk_forward(
     executed: list[dict[str, Any]] = []
     skipped_limits = 0
     skipped_cash = 0
+    skipped_zero_weight = 0
     target_wt_pct = min(
         float(lim["max_single_weight_pct"]),
         max(1.0, (100.0 - float(lim["min_cash_pct"])) / max(1, int(lim["max_positions"]))),
@@ -391,7 +393,19 @@ def run_walk_forward(
             if cash_avail <= 0:
                 skipped_cash += 1
                 continue
-            desired = equity * target_wt_pct / 100.0
+            desired_wt = target_wt_pct
+            if isinstance(weight_pct_by_signal_key, dict):
+                w_key = f"{cand.get('signal_date')}|{tk}"
+                raw_w = weight_pct_by_signal_key.get(w_key)
+                if raw_w is not None:
+                    try:
+                        desired_wt = max(0.0, min(float(lim["max_single_weight_pct"]), float(raw_w)))
+                    except (TypeError, ValueError):
+                        desired_wt = target_wt_pct
+            if desired_wt <= 0:
+                skipped_zero_weight += 1
+                continue
+            desired = equity * desired_wt / 100.0
             sec_room_val = max(0.0, equity * float(lim["max_sector_weight_pct"]) / 100.0 - sector_used) if cand["sector"] else desired
             clus_room_val = max(0.0, equity * float(lim["max_cluster_weight_pct"]) / 100.0 - cluster_used)
             adv_cr = cand["adv_cr"]
@@ -563,6 +577,7 @@ def run_walk_forward(
         "windows": windows,
         "skipped_limits": skipped_limits,
         "skipped_cash": skipped_cash,
+        "skipped_zero_weight": skipped_zero_weight,
         "assumptions": {
             "fill_model": "next_trading_day_open + adverse slippage; stop/target intrabar with gap-open handling; stop wins if both hit same bar",
             "walk_forward": "fixed-rule: earlier signals excluded as in-sample warm-up; no parameter fitting; OOS signals dated >= oos_start_date",
@@ -573,5 +588,214 @@ def run_walk_forward(
             "survivorship": "requires explicit universe_meta {is_point_in_time:true, includes_delisted:true} else UNVERIFIED",
             "benchmark": "NIFTY 500 price index/proxy; not official TRI",
         },
+        "errors": [],
+    }
+
+
+def build_thesis_signals(
+    theses: list[dict[str, Any]],
+    journal_ev_by_thesis: dict[str, Any] | None = None,
+    *,
+    min_conviction: float | None = None,
+    min_ev_excess_pct: float | None = None,
+    min_ev_per_unit_risk: float | None = None,
+    min_confidence: str = "LOW",
+) -> list[dict[str, Any]]:
+    """Convert thesis records into walk-forward signals using precommitted stop/target anchors."""
+    conf_rank = {"LOW": 0, "MEDIUM": 1, "HIGH": 2}
+    min_conf_u = str(min_confidence or "LOW").upper()
+    min_conf_v = conf_rank.get(min_conf_u, 0)
+    ev_map = journal_ev_by_thesis if isinstance(journal_ev_by_thesis, dict) else {}
+    signals: list[dict[str, Any]] = []
+    for th in theses or []:
+        if not isinstance(th, dict):
+            continue
+        tid = str(th.get("thesis_id") or "")
+        tk = str(th.get("ticker") or "").strip().upper()
+        dt = str(th.get("run_date") or th.get("created_at") or th.get("valid_time") or "")[:10]
+        if not tid or not tk or not dt:
+            continue
+        ev_entry = ev_map.get(tid)
+        if isinstance(ev_entry, list):
+            ev_entry = ev_entry[-1] if ev_entry else None
+        ev_entry = ev_entry if isinstance(ev_entry, dict) else {}
+        ev_excess = _f(ev_entry.get("ev_excess_pct"))
+        ev_per_risk = _f(ev_entry.get("ev_per_unit_risk"))
+        ev_conf = str(ev_entry.get("ev_confidence") or "LOW").upper()
+        conv = _f(th.get("conviction_score"))
+        if min_conviction is not None and (conv is None or conv < float(min_conviction)):
+            continue
+        if min_ev_excess_pct is not None and (ev_excess is None or ev_excess < float(min_ev_excess_pct)):
+            continue
+        if min_ev_per_unit_risk is not None and (ev_per_risk is None or ev_per_risk < float(min_ev_per_unit_risk)):
+            continue
+        if conf_rank.get(ev_conf, 0) < min_conf_v:
+            continue
+        scenarios = [s for s in (th.get("scenarios") or []) if isinstance(s, dict)]
+        entry_ref = _f(th.get("entry_ltp"))
+        if entry_ref is None or entry_ref <= 0:
+            continue
+        named_targets: dict[str, float | None] = {}
+        for s in scenarios:
+            nm = str(s.get("name") or "").strip().lower()
+            t = _f(s.get("target"))
+            if nm:
+                named_targets[nm] = t if (t is not None and t > 0) else None
+        if "base" in named_targets:
+            base_t = named_targets.get("base")
+            if base_t is None or base_t <= entry_ref:
+                continue
+            target_px = base_t
+        else:
+            above = [t for t in named_targets.values() if t is not None and t > entry_ref]
+            if not above:
+                continue
+            target_px = min(above)
+        stop_candidates: list[float] = []
+        for item in (th.get("invalidations") or th.get("invalidation") or []):
+            if isinstance(item, dict) and str(item.get("kind") or "") == "price_below":
+                lvl = _f(item.get("level"))
+                if lvl is not None and 0 < lvl < entry_ref:
+                    stop_candidates.append(lvl)
+        for rule in (th.get("exit_rules") or []):
+            if isinstance(rule, dict) and str(rule.get("kind") or "") == "price_below":
+                lvl = _f(rule.get("level"))
+                if lvl is not None and 0 < lvl < entry_ref:
+                    stop_candidates.append(lvl)
+        stop_px = max(stop_candidates) if stop_candidates else None
+        if stop_px is not None and target_px <= stop_px:
+            continue
+        kelly_cap = _f(ev_entry.get("kelly_cap_weight_pct"))
+        signals.append({
+            "thesis_id": tid,
+            "date": dt,
+            "ticker": tk,
+            "sector": str(th.get("sector") or "").strip().upper(),
+            "score": conv if conv is not None else 0.0,
+            "conviction_score": conv,
+            "stop_px": stop_px,
+            "target_px": target_px,
+            "ev_excess_pct": ev_excess,
+            "ev_per_unit_risk": ev_per_risk,
+            "kelly_cap_weight_pct": kelly_cap,
+            "ev_confidence": ev_conf,
+        })
+    # Keep the most recent 200 signals (never silently bias OOS to the oldest theses).
+    ordered = sorted(signals, key=lambda s: (s["date"], float(s["score"] or 0.0), s["ticker"]))
+    newest = ordered[-200:]
+    return sorted(newest, key=lambda s: (s["date"], -float(s["score"] or 0.0), s["ticker"]))
+
+
+def run_thesis_walk_forward(
+    theses: list[dict[str, Any]],
+    candles_by_ticker: dict[str, list[dict[str, Any]]],
+    benchmark_candles: list[dict[str, Any]],
+    *,
+    journal_ev_by_thesis: dict[str, Any] | None = None,
+    weight_mode: str = "ev_kelly",
+    threshold_grid: list[dict[str, Any]] | None = None,
+    universe_meta: dict[str, Any] | None = None,
+    initial_capital: float = 1_000_000.0,
+    limits: dict[str, Any] | None = None,
+    horizon_bars: int = 90,
+    cost_model: dict[str, Any] | None = None,
+    gate_config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Optional OOS thesis walk-forward/EV threshold grid; proposals only, never mutates config."""
+    if not isinstance(theses, list) or len(theses) < 20:
+        return {
+            "status": "INSUFFICIENT",
+            "reason": "fewer_than_20_theses",
+            "grid": [],
+            "proposals": [],
+            "errors": [],
+        }
+    grid = list(threshold_grid or [])
+    if not grid:
+        for ev_ex in (0.0, 2.0, 5.0):
+            for ev_r in (0.15, 0.30):
+                for conv in (6.0, 7.0):
+                    grid.append({"min_ev_excess_pct": ev_ex, "min_ev_per_unit_risk": ev_r, "min_conviction": conv})
+    max_grid = max(1, min(24, int(getattr(config, "CALIBRATION_WALKFORWARD_MAX_GRID", 12) or 12)))
+    grid = grid[:max_grid]
+    lim = dict(DEFAULT_LIMITS)
+    if limits:
+        lim.update(limits)
+    results: list[dict[str, Any]] = []
+    proposals: list[dict[str, Any]] = []
+    mode = str(weight_mode or "ev_kelly")
+    for gp in grid:
+        signals = build_thesis_signals(
+            theses,
+            journal_ev_by_thesis,
+            min_conviction=gp.get("min_conviction"),
+            min_ev_excess_pct=gp.get("min_ev_excess_pct"),
+            min_ev_per_unit_risk=gp.get("min_ev_per_unit_risk"),
+            min_confidence=str(gp.get("min_confidence") or "LOW"),
+        )
+        weights: dict[str, float] | None = None
+        excluded_low = 0
+        if mode == "ev_kelly":
+            weights = {}
+            max_single = float(lim.get("max_single_weight_pct", 10.0))
+            for s in signals:
+                cap = s.get("kelly_cap_weight_pct")
+                wt = max(1.0, min(max_single, float(cap))) if cap is not None else max_single
+                weights[f"{s['date']}|{s['ticker']}"] = round(wt, 2)
+        elif mode == "ev_tier":
+            max_single = float(lim.get("max_single_weight_pct", 10.0))
+            kept = [s for s in signals if str(s.get("ev_confidence") or "LOW").upper() != "LOW"]
+            excluded_low = len(signals) - len(kept)
+            signals = kept
+            weights = {
+                f"{s['date']}|{s['ticker']}": round(
+                    max_single if str(s.get("ev_confidence") or "").upper() == "HIGH" else max_single * 0.5, 2
+                )
+                for s in signals
+            }
+        res = run_walk_forward(
+            signals,
+            candles_by_ticker,
+            benchmark_candles,
+            initial_capital=initial_capital,
+            limits=limits,
+            horizon_bars=horizon_bars,
+            cost_model=cost_model,
+            universe_meta=universe_meta,
+            gate_config=gate_config,
+            weight_pct_by_signal_key=weights,
+        )
+        metrics = res.get("metrics") or {}
+        row = {
+            "grid_point": gp,
+            "verdict": res.get("verdict"),
+            "accepted": bool(res.get("accepted")),
+            "trade_count": res.get("trade_count", 0),
+            "excluded_low_confidence": excluded_low,
+            "metrics": {
+                "cagr_pct": metrics.get("cagr_pct"),
+                "excess_cagr_pct": metrics.get("excess_cagr_pct"),
+                "max_drawdown_pct": metrics.get("max_drawdown_pct"),
+            },
+            "gates": res.get("gates") or {},
+            "windows": res.get("windows") or [],
+        }
+        results.append(row)
+        if str(res.get("verdict") or "").upper() == "PASS":
+            proposals.append({
+                "kind": "walkforward_threshold_grid",
+                "scope_key": f"ev_excess>={gp.get('min_ev_excess_pct')}|ev_risk>={gp.get('min_ev_per_unit_risk')}|conv>={gp.get('min_conviction')}",
+                "rationale": "OOS thesis walk-forward threshold grid passed rejection gates; review-only, never auto-applied.",
+                "metrics": row["metrics"],
+                "change": {"weight_mode": mode, "grid_point": gp},
+                "requires_human": True,
+                "applied": False,
+            })
+    return {
+        "status": "OK" if results else "INSUFFICIENT",
+        "weight_mode": mode,
+        "grid": results,
+        "proposals": proposals,
+        "disclaimer": "In-sample fitting risk; rejection gates (ex-top5, liquidity, survivorship, lagged benchmark) still apply. Benchmark is NIFTY 500 price proxy, not TRI.",
         "errors": [],
     }

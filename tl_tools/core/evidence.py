@@ -724,6 +724,86 @@ class EvidenceStore:
             out.append(self._candidate_row(r))
         return out
 
+    def iter_pool_observations(
+        self,
+        *,
+        since: str | None = None,
+        until: str | None = None,
+        limit: int = 5000,
+    ) -> list[dict[str, Any]]:
+        """Read-only union-pool observations for calibration (frozen lens/axis evidence)."""
+        if not self.db_path.is_file():
+            return []
+        try:
+            with self._connect_ro() as conn:
+                tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                if "candidate_evidence" not in tables or "evidence_runs" not in tables:
+                    return []
+                clauses: list[str] = []
+                params: list[Any] = []
+                if since:
+                    clauses.append("c.scan_date >= ?")
+                    params.append(str(since)[:10])
+                if until:
+                    clauses.append("c.scan_date <= ?")
+                    params.append(str(until)[:10])
+                where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+                sql = (
+                    "SELECT c.*, r.regime AS run_regime, r.sub_regime AS run_sub_regime, "
+                    "r.screener AS run_screener, r.attempt AS run_attempt, r.scan_date AS run_scan_date "
+                    f"FROM candidate_evidence c LEFT JOIN evidence_runs r ON r.scan_id = c.scan_id {where} "
+                    "ORDER BY c.scan_date ASC, c.ticker ASC, c.id ASC LIMIT ?"
+                )
+                params.append(max(1, min(20000, int(limit or 5000))))
+                rows = conn.execute(sql, params).fetchall()
+        except Exception:
+            return []
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            try:
+                lenses = json.loads(d.get("lenses_json") or "[]")
+                if not isinstance(lenses, list):
+                    lenses = []
+            except Exception:
+                lenses = [x.strip() for x in str(d.get("lens_membership") or "").split(",") if x.strip()]
+            try:
+                axes_raw = json.loads(d.get("axes_json") or "{}")
+                axes = axes_raw if isinstance(axes_raw, dict) else {}
+            except Exception:
+                axes = {}
+            try:
+                ev = json.loads(d.get("evidence_json") or "{}")
+                evidence = ev if isinstance(ev, dict) else {}
+            except Exception:
+                evidence = {}
+            features = evidence.get("features") if isinstance(evidence.get("features"), dict) else {}
+            out.append({
+                "scan_id": d.get("scan_id"),
+                "scan_date": d.get("scan_date") or d.get("run_scan_date") or str(d.get("knowledge_time") or "")[:10],
+                "knowledge_time": d.get("knowledge_time") or "",
+                "valid_time": d.get("valid_time") or "",
+                "ticker": str(d.get("ticker") or "").strip().upper(),
+                "stock_name": d.get("stock_name") or "",
+                "sector": d.get("sector") or "",
+                "industry": d.get("industry") or "",
+                "eligible": bool(d.get("eligible", 1)),
+                "lenses": [str(x) for x in lenses],
+                "lens_membership": [x.strip() for x in str(d.get("lens_membership") or "").split(",") if x.strip()] or [str(x) for x in lenses],
+                "axes": axes,
+                "confidence": d.get("confidence") or "",
+                "coverage_pct": d.get("coverage_pct"),
+                "rank_score": d.get("rank_score"),
+                "evidence_hash": d.get("content_hash") or "",
+                "features": features,
+                "evidence": evidence,
+                "regime": d.get("run_regime") or "",
+                "sub_regime": d.get("run_sub_regime") or "",
+                "screener": d.get("run_screener") or "",
+                "attempt": d.get("run_attempt") or 0,
+            })
+        return out
+
     def get_ticker_history(self, ticker: str, *, as_of: str | None = None, limit: int = 60) -> list[dict[str, Any]]:
         tk = str(ticker or "").strip().upper()
         if not tk:

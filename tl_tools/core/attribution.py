@@ -8,13 +8,12 @@ from __future__ import annotations
 
 import json
 import math
-import sqlite3
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
 import config
-from tl_tools.core.db import open_db
+from tl_tools.core.db import open_db_ro
 
 DEFAULT_JOURNAL_DB = config.DATA_DIR / "journal.db"
 DEFAULT_REVIEWS_PATH = config.DATA_DIR / "journal_reviews.json"
@@ -120,10 +119,15 @@ def compute_attribution_scorecard(
     by_regime_counts: Counter[str] = Counter()
     ablation = {"total_scans": 0, "agreed_count": 0, "diverged_count": 0, "unknown_count": 0, "recent_divergences": []}
     total_journal_entries = 0
+    primary_thesis_horizon = int(getattr(config, "THESIS_CALIBRATION_PRIMARY_HORIZON", 30) or 30)
+    thesis_outcomes_by_horizon: dict[str, int] = {}
+    thesis_primary_matured_theses = 0
+    thesis_edge_by_lens: list[dict[str, Any]] = []
+    rule_attribution_compact: dict[str, Any] = {"status": "INSUFFICIENT_DATA", "by_rule": []}
 
     if jdb.is_file():
         try:
-            with open_db(jdb) as conn:
+            with open_db_ro(jdb) as conn:
                 tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
                 if "journal_entries" in tables:
                     rows = conn.execute("SELECT action, regime FROM journal_entries").fetchall()
@@ -156,6 +160,48 @@ def compute_attribution_scorecard(
                                         "playbook": pb,
                                         "commander": cmd,
                                     })
+                if "thesis_outcomes" in tables:
+                    rows = conn.execute(
+                        "SELECT horizon_days, COUNT(*) AS n FROM thesis_outcomes GROUP BY horizon_days"
+                    ).fetchall()
+                    thesis_outcomes_by_horizon = {str(int(r["horizon_days"])): int(r["n"]) for r in rows}
+                if "thesis_outcomes" in tables:
+                    row = conn.execute(
+                        "SELECT COUNT(DISTINCT thesis_id) AS n FROM thesis_outcomes "
+                        "WHERE horizon_days = ? AND excess_ret_pct IS NOT NULL AND COALESCE(data_json, '') NOT LIKE '%NO_PRICE%'",
+                        (primary_thesis_horizon,),
+                    ).fetchone()
+                    thesis_primary_matured_theses = int(row["n"] or 0) if row else 0
+                if "thesis_outcomes" in tables and "theses" in tables:
+                    rows = conn.execute(
+                        "SELECT t.lens AS lens, o.excess_ret_pct AS ex FROM thesis_outcomes o JOIN theses t ON t.thesis_id = o.thesis_id "
+                        "WHERE o.horizon_days = ? AND o.excess_ret_pct IS NOT NULL",
+                        (primary_thesis_horizon,),
+                    ).fetchall()
+                    buckets: dict[str, list[float]] = defaultdict(list)
+                    for r in rows:
+                        buckets[str(r["lens"] or "UNKNOWN")].append(float(r["ex"]))
+                    for k, vals in sorted(buckets.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+                        thesis_edge_by_lens.append({
+                            "lens": k, "count": len(vals),
+                            "win_rate_pct": round(100.0 * sum(1 for v in vals if v > 0) / len(vals), 1),
+                            "mean_excess_pct": round(sum(vals) / len(vals), 2),
+                        })
+                if "position_events" in tables:
+                    try:
+                        ev_cols = {r[1] for r in conn.execute("PRAGMA table_info(position_events)").fetchall()}
+                        if {"event_type", "rule_key"}.issubset(ev_cols):
+                            rows = conn.execute(
+                                "SELECT rule_key, COUNT(*) AS n FROM position_events WHERE event_type LIKE 'THESIS_%' GROUP BY rule_key ORDER BY n DESC LIMIT 10"
+                            ).fetchall()
+                            rule_attr_rows = [{"rule_key": str(r["rule_key"] or "unknown"), "triggers": int(r["n"])} for r in rows]
+                            rule_attribution_compact = {
+                                "status": "OK" if rule_attr_rows else "INSUFFICIENT_DATA",
+                                "by_rule": rule_attr_rows,
+                                "note": "Trigger counts only here; forward excess/recovery is in /api/calibration (thesis_review.py).",
+                            }
+                    except Exception as exc:
+                        errors.append(f"position_events: {type(exc).__name__}")
         except Exception as exc:
             errors.append(f"{jdb.name}: {type(exc).__name__}: {exc}")
 
@@ -206,4 +252,14 @@ def compute_attribution_scorecard(
         "edge_by_screener": _bucket_stats(lambda r: r.get("screener")) if matured else [],
         "edge_by_regime": _bucket_stats(lambda r: r.get("regime")) if matured else [],
         "edge_by_archetype": _bucket_stats(lambda r: r.get("archetype")) if matured else [],
+        "thesis_maturity": {
+            "status": "READY" if thesis_primary_matured_theses >= min_required_for_edge else "INSUFFICIENT_MATURED_DATA",
+            "primary_horizon_days": primary_thesis_horizon,
+            "matured_primary_theses": thesis_primary_matured_theses,
+            "outcomes_by_horizon": thesis_outcomes_by_horizon,
+            "total_matured_outcomes": sum(thesis_outcomes_by_horizon.values()),
+            "min_required_for_edge": min_required_for_edge,
+        },
+        "thesis_edge_by_lens": thesis_edge_by_lens if thesis_primary_matured_theses >= min_required_for_edge else [],
+        "rule_attribution": rule_attribution_compact,
     }
