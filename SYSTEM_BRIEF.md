@@ -1,6 +1,6 @@
 # System Brief — Trendlyne Zero-Cost Multi-Agent Stock Researcher
 
-> **Snapshot**: `2026-12-29` — **`672 passed, 2 warnings`** offline `pytest` (workspace + clean clone); historical + 2026-12-29 live read-only dry-run verified<br>
+> **Snapshot**: `2026-12-30` — **`721 passed, 2 warnings`** offline `pytest`; live CDP scan `scan_20261230_012818_261685` + direct Groq Pre-Mortem Critic verified<br>
 > **Disclaimer**: Personal research automation only — not financial advice, no broker/order APIs, every watchlist mutation requires explicit human `y/n` approval, and paper mode keeps executor writes dry-run while forward validation is `PAPER_ONLY`.
 
 ---
@@ -51,7 +51,7 @@ flowchart TD
 | --- | --- | --- |
 | **1. Data & Browser (Deterministic)** | `config.py`, `tools.py`, `tl_tools/approved/` | Real signed-in Chrome CDP (`127.0.0.1:9222`), single temp tab, `2–3s` polite delays, fail-fast auth/CAPTCHA pause. Exports CSVs (11 configured screeners, up to 50 rows), extracts DVM/snapshots, fetches Upstox V3 candles, public macro/sentiment, BSE/NSE filings/events/corporate actions, and read-only Trendlyne alpha/section pages. |
 | **2. Zero-Token Brain** | `tl_tools/core/` (`cache`, `rules`, `scoring`, `valuation`, `maturation`, `verifier`, `journal`, `evidence_scorecard`, `thesis`, etc.) | SQLite TTL cache, 5-regime playbook/hysteresis, `rank_candidates`, `scan_diff`, red flags, deterministic vol/drawdown sizing, valuation/forensics, source-tag scoped verifier grounding + hard caps, and persistent `data/journal.db`/`data/pit_snapshots.db`. |
-| **3. Bounded LLM Orchestration** | `graph.py`, `tl_tools/registry.py`, `tl_tools/core/signal_card.py` | Compact 1-line tool registry (~250 tokens, zero `bind_tools` bloat). **Commander** (`gemini-3.1-flash-lite`) picks screener/filters/plugins under hard bounds, **Analyst** (`gemini-3.1-flash-lite` → `gpt-oss-120b` fallback) scores grounded Signal Cards, **Critic** (`gemini-3.1-flash-lite` → fallback) red-teams finalists. Persisted in `data/checkpoints.db`. |
+| **3. Bounded LLM Orchestration** | `graph.py`, `tl_tools/registry.py`, `tl_tools/core/signal_card.py` | Compact 1-line tool registry (~250 tokens, zero `bind_tools` bloat). **Commander** (`gemini-3.1-flash-lite`) picks screener/filters/plugins under hard bounds, un-anchored **Analyst** (`gemini-3.1-flash-lite` → `gpt-oss-120b` fallback, writes `analysis_memo` first) scores grounded Signal Cards, cross-provider **Critic** (`openai/gpt-oss-120b` Groq primary → Gemini fallback) runs Pre-Mortem red-teaming on finalists. Persisted in `data/checkpoints.db`. |
 | **4. Offline Maturation, Calibration & Tool Factory** | `run_maturation.py`/`.ps1`, `thesis_review.py`, `journal_review.py`, `platform_scout.py`, `screener_builder.py`, `tool_smith.py`, `page_profiler.py`, `tool_promoter.py` | Runs outside daily scans. Matures outcomes, writes `calibration.json`/`journal_reviews.json`/`maturation_status.json`, audits artifacts, and drafts novel read-only tools strictly in `tl_tools/staging/`. Promotion to `approved/` requires AST + `py_compile` + `pytest` + explicit human `y/n`. |
 
 ---
@@ -160,7 +160,7 @@ python tool_promoter.py --list
 python tool_promoter.py --check <tool_name>
 python tool_promoter.py --promote <tool_name>
 
-# Run full offline test suite (workspace + clean clone baseline: 672 passed, 2 warnings)
+# Run full offline test suite (baseline: 721 passed, 2 warnings)
 python -m pytest -q
 ```
 
@@ -168,8 +168,8 @@ python -m pytest -q
 
 ## 7. Honest Current Status
 
-- **Verified Offline (`2026-12-29`)**: `672 passed, 2 warnings` in workspace and clean clone; `py_compile` + `node --check ui/app.js` + `git diff --check` clean; Phase 8/9 regression tests cover source-scoped grounding/timestamp rejection, cap precedence, single-stock parity, bounded journal review/as_of/budget, strict JSON/non-finite guards, and scheduler allowlist/flag parity.
-- **Verified Live Read-Only (`2026-12-29`)**: Chrome CDP (`9222`), UI `/api/health`, `/api/scheduler`, `/api/calibration`, `/api/stocks/SUPREMEIND`, and full dry-run pipeline `POST /api/pipeline/run-full` (thread `scan_20261229_154306_180901`, report `exports/report_20261229_154528.md`, 18 SSE events, 0 errors, 4 evaluations, action counts `{buy:0, radar:0, alert:1, skip:3}`). Report rendered `- **Valuation**:` and `- **Forensics**:` lines with method/caveat/missing and `NO ACTIVE ORDER` for watch-only picks; no invalid source tags. Historical live checks verified CDP tools, Upstox V3, BSE/NSE filings, Trendlyne feeds/sections, alpha feeds, HITL pause, and `ALREADY_PRESENT` watchlist guard.
+- **Verified Offline (`2026-12-30`)**: `721 passed, 2 warnings` across `tests/` and `tl_tools/approved/` (commit `89dc1cd`), covering Two-Score separation, multibagger seeds, tax-aware sleeve hurdles, expectations-first anchors, horizon-matched stops, 14d hard-block cooldowns, cross-provider Pre-Mortem Critic, López de Prado validation math (`deflated_sharpe_ratio`, `purged_embargoed_splits`, `probability_of_backtest_overfitting`), Tool Lifecycle Manager, and STCG backtest fix.
+- **Verified Live (`2026-12-30`)**: Full live CDP dry-run scan `scan_20261230_012818_261685` (`exports/report_20261230_013018.md`, `18/18` pages, `100%` Forensics coverage across all 5 finalists, `group_insider` `deduped=7` / `immaterial_filtered=8`, horizon-matched `long_term` stops `-8.0%` to `-17.14%`, `verifier.py` downgrades on `[technical]` & `FORENSIC_ACCRUAL_RISK`, `0` retries/timeouts/fallbacks). Also verified live Upstox NIFTY50 (`0.53s`), Global Macro (`3.79s`), Gemini Analyst `analysis_memo` (`3.61s`), and direct Groq Pre-Mortem Critic (`1.46s`).
 - **Registered Scheduler (local machine)**: `TrendlyneBenchTracker` (Mon–Fri 16:00), `TrendlynePlatformScout` (Sundays 10:00), `TrendlyneOutcomeMaturation` (Mon–Fri 16:15) — all visible via `/api/scheduler`; fresh clones must register tasks once (API/scripts require `confirm=true` / explicit `-Register*` flag).
 - **Still Unverified Live / Pending / Honest Limits**:
   - **Forward edge**: `0` matured 30/90/180/365d outcomes as of `2026-12-29`; `calibration.json` is `PRIOR_ONLY` and paper gate is `PAPER_ONLY`; flags remain OFF/legacy. NIFTY 500 is a price-index proxy (`is_tri=false`), not official TRI.

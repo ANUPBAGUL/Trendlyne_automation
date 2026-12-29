@@ -1,6 +1,6 @@
 # Implementation Plan & Roadmap (Current Status + Historical Sprint Reference)
 
-## Current Status (2026-12-29 — `672 passed, 2 warnings` offline pytest)
+## Current Status (2026-12-30 — `721 passed, 2 warnings` offline pytest)
 
 > **Current implemented state** is documented in [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md), [AGENTS.md](AGENTS.md), [DATA_MODEL.md](DATA_MODEL.md), [SCORING_FRAMEWORK.md](SCORING_FRAMEWORK.md), [USER_GUIDE.md](USER_GUIDE.md), and [SYSTEMATIC_RESEARCH_DESK_PLAN.md](SYSTEMATIC_RESEARCH_DESK_PLAN.md). Sprint notes below are historical (2026-12-23 `a5f710d`) unless marked current.
 

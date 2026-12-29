@@ -36,8 +36,8 @@ Or do these **4 quick checks** manually (takes ~60 seconds):
 
 ### Step 2 — `.env` Keys Check
 Verify your local `.env` has (never paste keys into chat or git):
-- `GOOGLE_API_KEY` - Commander + Analyst + Critic primary (`gemini-3.1-flash-lite`)
-- `GROQ_API_KEY` - Analyst/Critic fallback + Tool Smith (`openai/gpt-oss-120b`)
+- `GOOGLE_API_KEY` - Commander + Analyst primary (`gemini-3.1-flash-lite`) + Critic fallback
+- `GROQ_API_KEY` - Cross-provider Pre-Mortem Critic primary + Analyst fallback + Tool Smith (`openai/gpt-oss-120b`)
 - `UPSTOX_ACCESS_TOKEN` — **read-only** daily token *(Upstox tokens expire daily — refresh when you see `auth_expired` in logs)*
 - `TELEGRAM_BOT_TOKEN` & `TELEGRAM_CHAT_ID` — *(optional)* phone alerts
 
@@ -303,7 +303,14 @@ Get-ScheduledTask -TaskName "TrendlynePlatformScout" | Get-ScheduledTaskInfo
 ```powershell
 python -m pytest -q
 ```
-Expected baseline: **`672 passed, 2 warnings`** (covers `tests/` and `tl_tools/approved/`, workspace + clean clone). Follow [TESTING_STRATEGY.md](TESTING_STRATEGY.md) for any coding changes.
+Expected baseline: **`721 passed, 2 warnings`** (covers `tests/` and `tl_tools/approved/`). Follow [TESTING_STRATEGY.md](TESTING_STRATEGY.md) for any coding changes.
+
+### Horizon Modes & Core Universe (2026-12-30)
+- **`auto` (default)** / **`long_term`**: Core LTCG compounder/value screens (`quality_growth`, `ocf_compounders_5y`, `rel_sector_compounders`, `self_pe_reset_compounders`, BFSI `backup_value`), wide stops (`8–25%`), Grade-A pullbacks protected on `CORE_WATCH`.
+- **`multibagger`**: 12–36M+ small/mid-cap seeds (`₹500–20,000 Cr`, `ROCE/ROE >= 18%`, clean forensics, base-rate warning).
+- **`swing_1w`** / **`positional_1m`** *(opt-in)*: Stricter liquidity (`ADV >= ₹10 Cr/d` / `₹5 Cr/d`) and STCG-aware R:R hurdles (`>= 2.5` / `>= 2.0`).
+- **`event_1d`**: Diagnostic Event & Risk Desk only (**no buy calls**).
+- **14-day hard-block cooldowns**: `tl_tools/core/universe.py` deprioritizes recently blocked names (`LOW_LIQUIDITY`, `ASM_GSM_SURVEILLANCE`, `FORENSIC_ACCRUAL_RISK`, `CORP_ACTION_SUSPECT`) from daily snapshot slots.
 
 ### One-Click Full Analysis (`http://127.0.0.1:8765`)
 Click **`Run Full Analysis`** at the top of the left sidebar (visible on every tab) after **`16:00 IST`** on trading days. It runs strictly in safe **`dry_run=True` + `report_only=True`** mode (zero Trendlyne watchlist writes):

@@ -1,6 +1,24 @@
 # Screening & Conviction Scoring Framework
 
-> **Current baseline (2026-12-29)**: **`672 passed, 2 warnings`** offline `pytest` (workspace + clean clone); Phase 8 grounding guards + Phase 9 deterministic valuation/forensics are implemented and wired, while paper-mode flags stay OFF/legacy until calibration gates promote.
+> **Current baseline (2026-12-30)**: **`721 passed, 2 warnings`** offline `pytest` (commit `89dc1cd`). Phase 8 grounding guards, Phase 9 valuation/forensics, Two-Score separation, Multibagger Seeds, tax-aware sleeve hurdles, horizon-matched stops, expectations-first anchors, cross-provider Pre-Mortem Critic, and López de Prado validation math (`DSR`, `Purged/Embargoed CV`, `CSCV PBO`) are implemented; paper-mode flags stay OFF/legacy until forward outcomes mature.
+
+## Two-Score Separation, Multibagger Seeds & Sleeve Hurdles (2026-12-30)
+
+- **`compute_business_score(bundle)` (`0–100`, `scoring.py`)**: Purely fundamental — Durability, ROE/ROCE, YoY growth, valuation vs. own/model value, and forensics (*zero* RSI/MACD/DMA/RS/macro inputs). Critical forensic/governance/surveillance flags apply a `-25` penalty and set `ownable=False`.
+- **`compute_timing_score(bundle, regime=...)` (`0–100`, `scoring.py`)**: Purely tactical — 50/200-DMA trend, Momentum Score, RS vs. Nifty 1M, RSI sweet spot, volume ratio, `news_reaction`, and macro regime (*zero* ROE/ROCE/PE inputs). Labels: `READY`, `WAIT`, `EXTENDED`, `BROKEN`.
+- **Two-Score Action Matrix (`classify_two_score_bucket`)**: `BLOCKED` | `ACT_NOW` | `CORE_WATCH` | `TACTICAL_SWING_ONLY` | `PASS`. Grade-A ownable compounders on pullbacks stay **`CORE_WATCH` → `TRACK_WAIT_FOR_ENTRY`** instead of getting `SKIP`ped.
+- **Multibagger Seed Diagnostic (`assess_multibagger_profile`)**: Checks `₹500–20,000 Cr` market-cap runway, `ROCE/ROE >= 18%`, `Rev YoY >= 15%`, `PAT YoY >= 20%`, `D/E <= 0.5`, `Pledge <= 1%`, reasonable multiple (`PE <= 45` or `UNDERVALUED`), and `ADV >= ₹2 Cr/day`. Hard-disqualifies mega-caps, illiquid, surveillance, and critical forensic flags (`FORENSIC_ACCRUAL_RISK`) and carries an explicit base-rate warning.
+- **Expectations-First Valuation & Target Priority**:
+  - `thesis.py::derive_scenario_anchors()` defaults to `use_consensus_as_base=False` — sell-side consensus is stored strictly as `consensus_reference`.
+  - `scoring.py::_derive_target()` ranks `valuation_base` (earnings-power model when `status="OK"`) → `high_52w` → `swing_high_20d`; `consensus_target` is exposed strictly as `consensus_reference` / `consensus_gap_pct`.
+- **Horizon-Matched Stop Floors (`_volatility_floor_stop`)**: `swing` uses `max(1.5×ATR14%, 3.0%)`; `long_term` uses `min(25.0%, max(2.5×ATR14%, 8.0%))`.
+- **Tax-Aware Sleeve Rules (`config.SLEEVE_RULES` / `evaluate_sleeve_hurdle`)**:
+  - `event_1d`: `diagnostic_only=True` (Event & Risk Desk only — no buy calls).
+  - `swing_1w`: `ADV >= ₹10 Cr/d`, `RISK_ON` only, `R:R >= 2.5` (STCG/churn hurdle).
+  - `positional_1m`: `ADV >= ₹5 Cr/d`, `RISK_ON`/`NEUTRAL`, `R:R >= 2.0`.
+  - `long_term` (default in `auto`): `ADV >= ₹2 Cr/d`, `R:R >= 1.5`, LTCG-advantaged.
+  - `multibagger`: `ADV >= ₹2 Cr/d`, `R:R >= 2.0`, 12–36M+ compounding.
+- **Institutional Validation Math (`tl_tools/core/validation.py`)**: Zero-dependency `deflated_sharpe_ratio()` (wired into `compute_validation_scorecard()`), `purged_embargoed_splits()`, and `probability_of_backtest_overfitting()` (CSCV).
 
 The system splits evaluation into two clean layers:
 1. **Deterministic `pandas` pre-filter** (`config.FILTERS` in `config.py`) — strips ~85% of rows using exact math **before** any LLM call.

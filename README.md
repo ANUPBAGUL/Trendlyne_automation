@@ -31,7 +31,8 @@ A **₹0**, local-first multi-agent system on **Windows 10/11** that autonomousl
 | Browser | Real signed-in Google Chrome (`chrome_profile`) | ₹0 |
 | Orchestration | `langgraph` + `SqliteSaver` (SQLite checkpointing) | ₹0 |
 | Commander LLM | `gemini-3.1-flash-lite` (Google AI Studio free tier) | ₹0 |
-| Analyst/Critic LLM | `gemini-3.1-flash-lite` (Google AI Studio free tier) + `.with_fallbacks([openai/gpt-oss-120b])` | ₹0 |
+| Analyst LLM | `gemini-3.1-flash-lite` + `.with_fallbacks([openai/gpt-oss-120b])` (independent `analysis_memo` before scoring) | ₹0 |
+| Critic LLM (Cross-Provider) | `openai/gpt-oss-120b` (Groq) primary + `.with_fallbacks([gemini-3.1-flash-lite])` (Pre-Mortem framing) | ₹0 |
 | Optional Offline LLM | Ollama (local weights, if zero cloud calls are desired) | ₹0 |
 | Market Data (Read-Only) | Upstox V3 historical candles + BSE/NSE public corporate announcements JSON + public Yahoo/Tickertape/CNN macrosentiment | ₹0 extra |
 | Alerts | Timestamped Markdown reports in `exports/` + optional Telegram Bot API | ₹0 |
@@ -50,7 +51,7 @@ A **₹0**, local-first multi-agent system on **Windows 10/11** that autonomousl
 | [TRENDLYNE_AUTOMATION.md](TRENDLYNE_AUTOMATION.md) | Chrome CDP (`9222`), CSV export workflow, autocomplete ticker lookup, `.dropdown-menu.wldd` watchlist flow, live query gotchas |
 | [DATA_MODEL.md](DATA_MODEL.md) | `ResearchState` fields, CSV/snapshot/filings payloads, `journal.db`, `cache.db`, `SqliteSaver`, calibration/maturation artifacts |
 | [SCORING_FRAMEWORK.md](SCORING_FRAMEWORK.md) | Deterministic filters, `rank_candidates`, `check_red_flags`, `verifier.py`, Critic, 5-state action taxonomy, Phase 7–9 formulas |
-| [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) | Historical Sprint 1–4 plan, v2 roadmap, and remaining manual/optional steps (current offline suite: **672 passed, 2 warnings**) |
+| [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) | Historical Sprint 1–4 plan, v2 roadmap, and remaining manual/optional steps (current offline suite: **721 passed, 2 warnings**) |
 | [TESTING_STRATEGY.md](TESTING_STRATEGY.md) | **5-tier honest testing strategy** for future coding agents (offline, security, live read-only, UI/SSE audit, forward edge) |
 | [SYSTEM_BRIEF.md](SYSTEM_BRIEF.md) | Standalone executive overview, Mermaid diagram, live URLs, and command cheat sheet |
 | [USER_GUIDE.md](USER_GUIDE.md) | **Operator handbook**: pre-flight checks, one-click `Run Full Analysis`, 14 UI tabs, all 11 live screeners, valuation/forensics, maturation, tool promotion, and troubleshooting |
@@ -58,11 +59,12 @@ A **₹0**, local-first multi-agent system on **Windows 10/11** that autonomousl
 
 ---
 
-## Current Status (2026-12-29)
+## Current Status (2026-12-30)
 
 **Workspace**: `d:\Projects\trendlyne_automation_researcher` (`origin/master` at `https://github.com/ANUPBAGUL/Trendlyne_automation.git`; all paths resolve from `BASE_DIR`).
 
-- **Implemented & Verified (`672 passed, 2 warnings` offline `pytest` on workspace + clean clone; live read-only smokes and Playwright/SSE audits)**:
+- **Implemented & Verified (`721 passed, 2 warnings` offline `pytest`; live scan `scan_20261230_012818_261685` + direct Groq Pre-Mortem Critic verified)**:
+  - **2026-12-30 Strategy & Research Upgrades (`17f755b` → `89dc1cd`)**: Two-Score separation (`business_score` vs `timing_score`, protecting Grade-A compounders on `CORE_WATCH`), **Multibagger Seed** diagnostic + `multibagger` & `event_1d` horizon profiles, tax-aware `SLEEVE_RULES` (STCG vs LTCG hurdles), `consensus_target` demoted to diagnostic `consensus_reference` (`valuation_base` → `high_52w` → `swing_high_20d`), horizon-matched stops (`swing` `3%+` vs `long_term` `8–25%`), `tl_tools/core/universe.py` (14d hard-block cooldowns + curated core universe), un-anchored Analyst (`analysis_memo`, valid citation tags) + cross-provider Groq Pre-Mortem Critic, `1,200`-char PDF preservation, `group_insider` dedupe + `₹1.0 Cr` noise filter, `tl_tools/core/tool_lifecycle.py`, and López de Prado validation math (`deflated_sharpe_ratio`, `purged_embargoed_splits`, `probability_of_backtest_overfitting`).
   - **One-Click Full Pipeline & Setup**: Global **`Run Full Analysis`** sidebar button (`POST /api/pipeline/run-full` — pre-flight checks → feed & pulse refresh → 2-screener union + CSV export + scan → report + journal → Bench sync → auto-open Story Replay, strictly dry-run/report-only) + `setup_system.bat` + `upstox_auth.py` (`--check`, masked `--update-token`, `--oauth`).
   - **Local Research Desk Story UI (14 tabs)**: `ui_server.py` (FastAPI loopback `127.0.0.1:8765`, `Cache-Control: no-store`, strict loopback Host/Origin guard, `confirm=true` mutations, SSE streaming, zero-secret-leak APIs, `errors: []`) + zero-build `.innerHTML`-free SPA (`ui/index.html`, `ui/styles.css`, `ui/app.js`): Story Replay (zero-token **Executive Brief** card, full replay, HITL `y/n`), **Discovery Desk** (lens/eligibility funnel + scorecard), **Market Today** (`Alpha Signals` + regime/hysteresis + playbook + macro/sentiment/rotation), Recommended Stocks, Tracking Bench, **Theses & Sell State** (thesis registry/sell-state + read-only Event Timeline), Stock Dossier, Radar & Audit, Backtest Lab, Run Lab (SSE scans + single-stock + read-only sandbox), **Portfolio & Auth** (portfolio editor, Upstox token check/updater, Reports Archive, allowlisted Windows Task Scheduler, cache maintenance), Curiosity & Tools (Atlas/PIT/Sync Diff, staging-only builders), Journal & Edge (scan quality, ablation, Attribution/Shadow Lab, fast/slow calibration), and **Guide & Checklist** (live auto-detected setup checklist).
   - **Core Pipeline & Opportunity Discovery**: `graph.py` (`SqliteSaver`, **5-regime playbook matrix**, 2-session regime hysteresis + `VIX >= 22` crash override, `MMI >= 75` **`0.75x`** sizing multiplier, opt-in `--allow-retry`, `--skip-if-unchanged` holiday gate, **2-screener opportunity union**, **Stage-1 Upstox pre-screen** `ACTIVE_SETUP` vs `REVERSAL_WATCH` + 3-day freshness rotation, per-screener `SCREENER_FILTERS`, `100%` `rank_candidates` alias coverage, non-blocking `BSE_ONLY` tag, `all_candidates`/`all_snapshots` retention, deterministic vol/drawdown sizing, explicit LLM timeout + attempt/token accounting including aggregate provider error types, `NO ACTIVE ORDER` for watch-only/`NONE`-size picks) + `single_stock_research.py` (quant/valuation/forensics/guard parity, guarded bench audit updates).
