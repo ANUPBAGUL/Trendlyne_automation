@@ -125,6 +125,10 @@ def discover_approved_plugins(approved_dir: Path | None = None) -> list[dict[str
         signature_columns = tuple(str(c) for c in sig_cols) if isinstance(sig_cols, (list, tuple)) else ()
         req_cols = getattr(mod, "REQUIRED_COLUMNS", ())
         required_columns = tuple(str(c) for c in req_cols) if isinstance(req_cols, (list, tuple)) else ()
+        raw_scope = str(getattr(mod, "SCOPE", "overlay") or "overlay").strip().lower()
+        scope = raw_scope if raw_scope in ("overlay", "screener_coupled") else "overlay"
+        raw_targets = getattr(mod, "TARGET_SCREENERS", ())
+        target_screeners = tuple(str(t).strip().lower() for t in raw_targets if str(t).strip()) if isinstance(raw_targets, (list, tuple)) else ()
         menu_line = _extract_menu_line(child / "SPEC.md") or (
             f"- {child.name}(rows, top_n) [0pg]: Approved {track} plugin (preset={preset})"
         )
@@ -139,6 +143,8 @@ def discover_approved_plugins(approved_dir: Path | None = None) -> list[dict[str
                 "default_filters": dict(default_filters) if isinstance(default_filters, dict) else {},
                 "signature_columns": signature_columns,
                 "required_columns": required_columns,
+                "scope": scope,
+                "target_screeners": target_screeners,
                 "menu_line": menu_line,
                 "kind": "screener_plugin" if hasattr(mod, "RANK_PRESET") else "custom_plugin",
                 "errors": [],
@@ -169,6 +175,7 @@ def _record_usage(
     consec_missing = int(cur.get("consecutive_missing_columns", 0))
     errors = int(cur.get("error_count", 0))
     circ = int(cur.get("circular_skipped_count", 0))
+    not_app = int(cur.get("not_applicable_count", 0))
     if status == "ok":
         runs += 1
         hits += int(hit_count)
@@ -178,6 +185,8 @@ def _record_usage(
         consec_missing += 1
     elif status == "circular_skipped":
         circ += 1
+    elif status == "not_applicable":
+        not_app += 1
     else:
         errors += 1
     cache.set(
@@ -189,6 +198,7 @@ def _record_usage(
             "consecutive_missing_columns": consec_missing,
             "error_count": errors,
             "circular_skipped_count": circ,
+            "not_applicable_count": not_app,
             "last_status": str(status),
             "last_run_at": datetime.now().isoformat(timespec="seconds"),
         },
@@ -213,6 +223,7 @@ def load_tool_usage_stats(
                 "consecutive_missing_columns": int(val.get("consecutive_missing_columns", 0)),
                 "error_count": int(val.get("error_count", 0)),
                 "circular_skipped_count": int(val.get("circular_skipped_count", 0)),
+                "not_applicable_count": int(val.get("not_applicable_count", 0)),
                 "last_status": str(val.get("last_status") or ""),
                 "last_run_at": str(val.get("last_run_at") or ""),
             }
@@ -224,6 +235,7 @@ def load_tool_usage_stats(
                 "consecutive_missing_columns": 0,
                 "error_count": 0,
                 "circular_skipped_count": 0,
+                "not_applicable_count": 0,
                 "last_status": "",
                 "last_run_at": "",
             }
@@ -358,6 +370,18 @@ def run_matching_approved_plugins(
                     "tool": meta["name"],
                     "status": "circular_skipped",
                     "reason": f"matches source_screener '{meta['name']}'",
+                    "top_tickers": [],
+                }
+            )
+            continue
+        target_scrs = set(meta.get("target_screeners") or ())
+        if src_norms and meta.get("scope") == "screener_coupled" and target_scrs and src_norms.isdisjoint(target_scrs):
+            _record_usage(cache, meta["name"], 0, status="not_applicable")
+            used.append(
+                {
+                    "tool": meta["name"],
+                    "status": "not_applicable",
+                    "reason": f"coupled to {sorted(target_scrs)}",
                     "top_tickers": [],
                 }
             )

@@ -87,11 +87,13 @@ def _list_staging_names(staging_dir: Path) -> list[str]:
 def _classify_tool_status(
     *,
     discovery_status: str,
+    scope: str = "overlay",
     runs: int,
     missing_cols: int,
     consecutive_missing_cols: int = 0,
     errors: int,
     circular_skipped: int,
+    not_applicable: int = 0,
     scored_n: int,
     mean_excess_pct: float | None,
     ic: float | None,
@@ -103,7 +105,8 @@ def _classify_tool_status(
     if discovery_status != "ok":
         return "BLOCKED", "FIX_OR_REMOVE", [f"discovery_status={discovery_status}"]
 
-    if consecutive_missing_cols >= min_runs_for_health:
+    is_coupled = str(scope or "overlay").lower() == "screener_coupled"
+    if not is_coupled and consecutive_missing_cols >= min_runs_for_health:
         reasons.append(f"consecutive_missing_columns={consecutive_missing_cols}")
         return "BROKEN_SCHEMA", "FIX_SCHEMA", reasons
 
@@ -111,7 +114,7 @@ def _classify_tool_status(
     if total_attempts >= min_runs_for_health:
         missing_rate = missing_cols / total_attempts
         error_rate = errors / total_attempts
-        if missing_rate >= 0.50:
+        if not is_coupled and missing_rate >= 0.50:
             reasons.append(f"missing_columns {missing_cols}/{total_attempts} ({missing_rate:.0%})")
             return "BROKEN_SCHEMA", "FIX_SCHEMA", reasons
         if error_rate >= 0.30:
@@ -133,12 +136,14 @@ def _classify_tool_status(
                 reasons.append(f"ic={ic:+.3f}")
             return "ACTIVE_PROVEN", "KEEP", reasons
 
-    if total_attempts == 0 and circular_skipped == 0:
+    if total_attempts == 0 and circular_skipped == 0 and not_applicable == 0:
         return "IDLE", "CHECK_OR_RETIRE", ["0 recorded executions"]
 
     reasons.append(f"scored_n={scored_n}/{min_matured_for_retirement} matured")
     if circular_skipped > 0:
         reasons.append(f"circular_skipped={circular_skipped}")
+    if not_applicable > 0:
+        reasons.append(f"not_applicable={not_applicable}")
     return "PROBATION", "KEEP_PROBATION", reasons
 
 
@@ -308,6 +313,8 @@ def evaluate_tool_lifecycle(
         consec_miss = int(u.get("consecutive_missing_columns", 0))
         err_c = int(u.get("error_count", 0))
         circ_c = int(u.get("circular_skipped_count", 0))
+        na_c = int(u.get("not_applicable_count", 0))
+        scope = str(meta.get("scope") or "overlay")
         fwd = fwd_map.get(name) if isinstance(fwd_map.get(name), dict) else {}
         scored_n = int(fwd.get("scored_n", 0) or 0)
         mean_ex = float(fwd["mean_excess_pct"]) if fwd.get("mean_excess_pct") is not None else None
@@ -315,11 +322,13 @@ def evaluate_tool_lifecycle(
 
         lc_status, rec, reasons = _classify_tool_status(
             discovery_status=str(meta.get("status") or "error"),
+            scope=scope,
             runs=runs,
             missing_cols=miss_c,
             consecutive_missing_cols=consec_miss,
             errors=err_c,
             circular_skipped=circ_c,
+            not_applicable=na_c,
             scored_n=scored_n,
             mean_excess_pct=mean_ex,
             ic=ic_val,
@@ -335,6 +344,7 @@ def evaluate_tool_lifecycle(
             {
                 "name": name,
                 "risk_tier": meta.get("risk_tier", "UNKNOWN"),
+                "scope": scope,
                 "track": meta.get("track", "all"),
                 "lifecycle_status": lc_status,
                 "recommendation": rec,
@@ -345,6 +355,7 @@ def evaluate_tool_lifecycle(
                 "consecutive_missing_columns": consec_miss,
                 "error_count": err_c,
                 "circular_skipped_count": circ_c,
+                "not_applicable_count": na_c,
                 "last_status": str(u.get("last_status") or ""),
                 "last_run_at": str(u.get("last_run_at") or ""),
                 "scored_n": scored_n,

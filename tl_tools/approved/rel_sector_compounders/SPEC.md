@@ -7,6 +7,10 @@ Menu: - rel_sector_compounders(rows, top_n) [0pg]: Industry-beating compounders 
 - **Recommended Page Size**: `50`
 - **Description**: Beats industry on profit growth, ROE, ROCE while cheaper than industry PE
 
+Hypothesis: Companies outgrowing and out-earning their own industry while trading below industry PE re-rate higher over 12M than absolute-ratio screens.
+Target Blind Spot: Sector-level distortion where high-ROE/low-PE industries crowd out genuine leaders inside structurally higher-multiple sectors.
+Kill Criterion: Retire if n >= 30 matured screener outcomes show mean_excess_pct <= 0.0% OR ic <= 0.0, or if the backing screener 904263 stops exporting required industry columns.
+
 ## Trendlyne Custom Screener Query (paste into Create New Screener)
 
 Create URL: https://trendlyne.com/fundamentals/screener/create-screener/1/

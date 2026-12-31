@@ -303,3 +303,75 @@ def test_union_source_screeners_and_consecutive_missing_cols_breaker(tmp_path: P
     assert by_name["stale_schema_plug"]["consecutive_missing_columns"] == 3
     assert by_name["stale_schema_plug"]["lifecycle_status"] == "BROKEN_SCHEMA"
     assert audit["summary"]["add_new_filter_gate"] == "FIX_OR_PRUNE_FIRST"
+
+
+def test_screener_coupled_plugin_marks_not_applicable_not_broken_schema(tmp_path: Path) -> None:
+    approved = tmp_path / "approved"
+    _write_plugin(
+        approved,
+        "coupled_plug",
+        """
+TRACK = "long_term"
+RANK_PRESET = "quality"
+SCOPE = "screener_coupled"
+TARGET_SCREENERS = ("coupled_screener",)
+SIGNATURE_COLUMNS = ("Unique Col",)
+
+def run(rows, top_n=5):
+    return {"track": TRACK, "preset": RANK_PRESET, "top": [{"ticker": r["ticker"], "score": 1.0} for r in rows[:top_n]]}
+""",
+    )
+    cache = TTLCache(db_path=tmp_path / "cache.db")
+    rows = [{"ticker": "INFY", "Durability Score": 85, "PE TTM": 22}]
+    for _ in range(4):
+        out = loader.run_matching_approved_plugins(
+            rows,
+            track="long_term",
+            approved_dir=approved,
+            cache=cache,
+            source_screeners=["quality_growth"],
+        )
+        assert out["used"][0]["status"] == "not_applicable"
+
+    stats = loader.load_tool_usage_stats(cache=cache, approved_dir=approved)
+    assert stats["coupled_plug"]["not_applicable_count"] == 4
+    assert stats["coupled_plug"]["missing_columns_count"] == 0
+    assert stats["coupled_plug"]["consecutive_missing_columns"] == 0
+
+    audit = tool_lifecycle.evaluate_tool_lifecycle(
+        approved_dir=approved,
+        staging_dir=tmp_path / "staging",
+        backlog_path=tmp_path / "backlog.json",
+        cache=cache,
+        journal_db=tmp_path / "journal.db",
+    )
+    by_name = {t["name"]: t for t in audit["tools"]}
+    assert by_name["coupled_plug"]["lifecycle_status"] == "PROBATION"
+    assert audit["summary"]["add_new_filter_gate"] == "OPEN"
+
+
+def test_tool_promoter_retire_archives_safely_and_rejects_bad_names(tmp_path: Path) -> None:
+    import tool_promoter
+
+    approved = tmp_path / "approved"
+    retired = tmp_path / "retired"
+    _write_plugin(approved, "old_filter", _PLUGIN_SIMPLE)
+
+    assert tool_promoter.retire_approved_tool("../evil", approved_dir=approved, retired_dir=retired)["retired"] is False
+    assert tool_promoter.retire_approved_tool("missing_one", approved_dir=approved, retired_dir=retired)["retired"] is False
+
+    res = tool_promoter.retire_approved_tool(
+        "old_filter",
+        reason="Unbacked hypothesis",
+        approved_dir=approved,
+        retired_dir=retired,
+    )
+    assert res["retired"] is True
+    assert not (approved / "old_filter").exists()
+    assert (retired / "old_filter" / "tool.py").is_file()
+    reason_md = (retired / "old_filter" / "RETIRED_REASON.md").read_text(encoding="utf-8")
+    assert "Unbacked hypothesis" in reason_md
+    assert "old_filter" in tool_promoter.list_retired_tools(retired_dir=retired)
+    # Re-retiring duplicate fails cleanly
+    assert tool_promoter.retire_approved_tool("old_filter", approved_dir=approved, retired_dir=retired)["retired"] is False
+

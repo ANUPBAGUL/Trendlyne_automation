@@ -17,6 +17,8 @@ DEFAULT_FILTERS: dict[str, float | int] = {
 }
 RANK_PRESET = "value_reset"
 TRACK = "long_term"
+SCOPE = "screener_coupled"
+TARGET_SCREENERS: tuple[str, ...] = ("self_pe_reset_compounders",)
 SIGNATURE_COLUMNS: tuple[str, ...] = (
     "PE 3Yr Average",
     "PE 5Yr Average",

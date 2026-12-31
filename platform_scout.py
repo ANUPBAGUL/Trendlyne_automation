@@ -44,7 +44,7 @@ from screener_builder import (
     load_param_catalog,
     validate_spec_params,
 )
-from tool_promoter import APPROVED_DIR, STAGING_DIR, validate_staged_tool
+from tool_promoter import APPROVED_DIR, RETIRED_DIR, STAGING_DIR, validate_staged_tool
 from tl_tools.core.db import open_db
 
 SCOUT_MEMOS_DIR = config.DATA_DIR / "scout_memos"
@@ -385,7 +385,7 @@ def select_fresh_hypotheses(
     backlog = _load_backlog(backlog_path)
 
     taken: set[str] = set()
-    for d in (st_dir, ap_dir):
+    for d in (st_dir, ap_dir, RETIRED_DIR):
         if d.is_dir():
             taken.update(p.name for p in d.iterdir() if p.is_dir() and not p.name.startswith("__"))
     if s_dir.is_dir():
@@ -792,7 +792,7 @@ def run_scout(
     dynamic_specs: list[tuple[SmartScreenerSpec, dict[str, Any]]] = []
     if not offline and ranked_frameworks and (dynamic or len(fresh) == 0):
         taken: set[str] = set(backlog.keys())
-        for d in (staging_dir or STAGING_DIR, approved_dir or APPROVED_DIR):
+        for d in (staging_dir or STAGING_DIR, approved_dir or APPROVED_DIR, RETIRED_DIR):
             if d.is_dir():
                 taken.update(p.name for p in d.iterdir() if p.is_dir() and not p.name.startswith("__"))
         s_dir = specs_dir or SPECS_DIR

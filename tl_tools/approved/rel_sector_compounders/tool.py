@@ -17,6 +17,8 @@ DEFAULT_FILTERS: dict[str, float | int] = {
 }
 RANK_PRESET = "sector_relative"
 TRACK = "long_term"
+SCOPE = "screener_coupled"
+TARGET_SCREENERS: tuple[str, ...] = ("rel_sector_compounders",)
 SIGNATURE_COLUMNS: tuple[str, ...] = (
     "Industry PE TTM",
     "Industry Return on Equity ROE",

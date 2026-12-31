@@ -14,10 +14,12 @@ import argparse
 import ast
 import os
 import py_compile
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +27,8 @@ import config
 
 STAGING_DIR = config.BASE_DIR / "tl_tools" / "staging"
 APPROVED_DIR = config.BASE_DIR / "tl_tools" / "approved"
+RETIRED_DIR = config.BASE_DIR / "tl_tools" / "retired"
+_VALID_TOOL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 
 BLOCKED_IMPORTS = {
     "subprocess",
@@ -445,13 +449,91 @@ def list_staged_tools(staging_dir: Path | None = None) -> list[str]:
     return sorted(p.name for p in base.iterdir() if p.is_dir() and not p.name.startswith("__"))
 
 
+def list_retired_tools(retired_dir: Path | None = None) -> list[str]:
+    base = retired_dir or RETIRED_DIR
+    if not base.is_dir():
+        return []
+    return sorted(p.name for p in base.iterdir() if p.is_dir() and not p.name.startswith("__"))
+
+
+def retire_approved_tool(
+    tool_name: str,
+    *,
+    reason: str = "",
+    approved_dir: Path | None = None,
+    retired_dir: Path | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Reversibly archive an approved plugin into tl_tools/retired/<name>/ with RETIRED_REASON.md."""
+    name = str(tool_name or "").strip()
+    if not _VALID_TOOL_NAME_RE.match(name):
+        return {"retired": False, "reason": f"invalid_tool_name: {name!r}"}
+    a_dir = approved_dir or APPROVED_DIR
+    r_dir = retired_dir or RETIRED_DIR
+    src = a_dir / name
+    dest = r_dir / name
+    if not src.is_dir():
+        return {"retired": False, "reason": f"not_found: {src}"}
+    if src.is_symlink():
+        return {"retired": False, "reason": f"refused_symlink: {src}"}
+    if dest.exists():
+        return {"retired": False, "reason": f"already_retired: {dest}"}
+    clean_reason = str(reason or "").strip() or "Archived via tool_promoter.py --retire"
+    if dry_run:
+        return {"retired": False, "reason": "dry_run", "destination": str(dest)}
+
+    r_dir.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(src), str(dest))
+    ts = datetime.now().isoformat(timespec="seconds")
+    note = (
+        f"# Retired: {name}\n\n"
+        f"- **Retired At**: `{ts}`\n"
+        f"- **Reason**: {clean_reason}\n"
+        f"- **Original Path**: `tl_tools/approved/{name}/`\n\n"
+        f"## Re-Activation\n\n"
+        f"To restore after backing with a saved Trendlyne screener or new evidence, move this folder\n"
+        f"back to `tl_tools/staging/{name}/` and run:\n\n"
+        f"```powershell\npython tool_promoter.py --promote {name}\n```\n"
+    )
+    (dest / "RETIRED_REASON.md").write_text(note, encoding="utf-8")
+    return {"retired": True, "destination": str(dest), "reason": clean_reason}
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Safe promoter for tl_tools/staging -> tl_tools/approved")
+    parser = argparse.ArgumentParser(description="Safe promoter & archiver for tl_tools/staging <-> approved <-> retired")
     parser.add_argument("--list", action="store_true", help="List staged tool bundles")
+    parser.add_argument("--list-retired", action="store_true", help="List retired tool bundles")
     parser.add_argument("--check", default=None, help="Run AST + compile + pytest checks on a staged tool")
     parser.add_argument("--promote", default=None, help="Validate and promote a staged tool (asks y/n)")
-    parser.add_argument("--dry-run", action="store_true", help="Preview promotion without copying")
+    parser.add_argument("--retire", default=None, help="Archive an approved tool into tl_tools/retired/ (asks y/n unless --yes)")
+    parser.add_argument("--reason", default="", help="Reason recorded in RETIRED_REASON.md when using --retire")
+    parser.add_argument("--yes", action="store_true", help="Skip interactive confirmation prompt")
+    parser.add_argument("--dry-run", action="store_true", help="Preview promotion/retirement without moving files")
     args = parser.parse_args()
+
+    if args.list_retired:
+        retired_list = list_retired_tools()
+        print("Retired tools:" if retired_list else "No retired tools found.")
+        for name in retired_list:
+            print(f"  - {name}")
+        return 0
+
+    if args.retire:
+        if args.dry_run:
+            out = retire_approved_tool(args.retire, reason=args.reason, dry_run=True)
+            print(f"[DRY_RUN] {out}")
+            return 0 if out.get("destination") else 1
+        if not args.yes:
+            ans = input(f"Retire '{args.retire}' from tl_tools/approved/ to tl_tools/retired/? (y/n): ").strip().lower()
+            if ans not in ("y", "yes"):
+                print("Retirement cancelled.")
+                return 0
+        out = retire_approved_tool(args.retire, reason=args.reason)
+        if out.get("retired"):
+            print(f"[RETIRED] -> {out.get('destination')}")
+        else:
+            print(f"[ERROR] {out.get('reason')}")
+        return 0 if out.get("retired") else 1
 
     if args.list:
         tools_list = list_staged_tools()

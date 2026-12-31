@@ -7,6 +7,10 @@ Menu: - ocf_compounders_5y(rows, top_n) [0pg]: 5Y positive OCF compounders with 
 - **Recommended Page Size**: `50`
 - **Description**: 5 consecutive years positive operating cash flow with 3Y OCF growth & dividend
 
+Hypothesis: Businesses converting earnings to rising operating cash flow with modest dividend discipline outperform Nifty 500 on a 12M LTCG basis with lower drawdowns.
+Target Blind Spot: Earnings-quality and cash-conversion blind spot across non-BFSI compounders and value screens.
+Kill Criterion: Retire if n >= 30 matured outcomes show mean_excess_pct <= 0.0% OR ic <= 0.0, or if 0 non-circular runs occur in 60 days.
+
 ## Trendlyne Custom Screener Query (paste into Create New Screener)
 
 Create URL: https://trendlyne.com/fundamentals/screener/create-screener/1/

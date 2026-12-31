@@ -16,6 +16,8 @@ DEFAULT_FILTERS: dict[str, float | int] = {
 }
 RANK_PRESET = "ocf_quality"
 TRACK = "long_term"
+SCOPE = "overlay"
+TARGET_SCREENERS: tuple[str, ...] = ()
 SIGNATURE_COLUMNS: tuple[str, ...] = (
     "Cash from Operating Activity Annual",
     "Cash from Operating Act Ann",

@@ -7,6 +7,10 @@ Menu: - self_pe_reset_compounders(rows, top_n) [0pg]: ROE/OCF compounders below 
 - **Recommended Page Size**: `50`
 - **Description**: Quality compounders trading below own 3Y, 5Y & 10Y avg PE with OCF growth
 
+Hypothesis: High-ROE, cash-generating compounders trading below their own 3Y/5Y/10Y median valuation deliver asymmetric 12M mean-reversion upside net of LTCG.
+Target Blind Spot: Absolute low-PE filters that miss quality franchises temporarily de-rated relative to their own history.
+Kill Criterion: Retire if n >= 30 matured screener outcomes show mean_excess_pct <= 0.0% OR ic <= 0.0, or if the backing screener 904265 stops exporting PE 3Y/5Y/10Y average columns.
+
 ## Trendlyne Custom Screener Query (paste into Create New Screener)
 
 Create URL: https://trendlyne.com/fundamentals/screener/create-screener/1/
