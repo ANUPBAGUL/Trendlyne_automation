@@ -386,3 +386,60 @@ def test_extract_screener_rotation_hint_rotates_daily(tmp_path: Path):
 
     cache.set("meta:last_primary_screener", "backup_value", ttl_sec=3600)
     assert graph._extract_screener_rotation_hint(avail, cache) == ("backup_value", "quality_growth")
+
+
+def test_researcher_records_screener_key_not_upstox_isin(tmp_path: Path, monkeypatch):
+    from contextlib import contextmanager
+    from tl_tools.approved import nse_announcements, stock_section, upstox_data
+    from tl_tools.core.cache import TTLCache
+
+    @contextmanager
+    def _dummy_page():
+        yield object()
+
+    cache = TTLCache(db_path=tmp_path / "rot_shadow.db")
+    monkeypatch.setitem(config.SCREENERS, "quality_growth", "https://trendlyne.com/screener/primary/")
+    monkeypatch.setattr(graph.tools, "open_trendlyne_page", _dummy_page)
+    monkeypatch.setattr(
+        graph.tools,
+        "_capture_snapshot_on_page",
+        lambda _page, ticker, stock_name=None: {
+            "ticker": ticker,
+            "stock_name": stock_name or ticker,
+            "url": f"https://trendlyne.com/equity/1/{ticker}/",
+            "technicals_summary": "Day RSI: 55.0 | Day MACD: 1.2",
+        },
+    )
+    monkeypatch.setattr(upstox_data, "get_upstox_token", lambda: "fake-token")
+    monkeypatch.setattr(upstox_data, "resolve_instrument_key", lambda _t, isin=None: "NSE_EQ|INE050A01025")
+    monkeypatch.setattr(
+        upstox_data,
+        "fetch_daily_candles",
+        lambda _key, days=365, cache=None: (
+            [{"date": f"2026-11-{d:02d}", "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0 + d * 0.1, "volume": 10000.0} for d in range(1, 26)],
+            "ok",
+        ),
+    )
+    monkeypatch.setattr(nse_announcements, "fetch_stock_announcements", lambda *_a, **_kw: {"status": "empty", "filings": []})
+    monkeypatch.setattr(stock_section, "fetch_stock_section", lambda _u, _s, cache=None: {"status": "empty", "cache_hit": True})
+
+    conn = sqlite3.connect(str(tmp_path / "rnode.db"), check_same_thread=False)
+    try:
+        app = graph.build_graph(
+            checkpointer=SqliteSaver(conn),
+            screener_fn=lambda _u, _f, screener_key="scan": [
+                {"ticker": "AAA", "stock_name": "Alpha Ltd", "Durability Score": 90, "Valuation Score": 60, "Momentum Score": 70},
+            ],
+            snapshot_fn=None,
+            cache_store=cache,
+            journal_store=ResearchJournal(db_path=tmp_path / "j.db"),
+            commander_chain=_FakeChain([graph.CommanderDecision(selected_screener="quality_growth", rank_preset="long_term")]),
+            analyst_chain=_FakeChain([graph.AnalystBatch(evaluations=[])]),
+            critic_chain=_FakeChain([graph.CriticBatch(assessments=[])]),
+        )
+        run_cfg = {"configurable": {"thread_id": "v3_rot_shadow"}}
+        app.invoke({"user_goal": "Test rotation persistence", "dry_run": True}, config=run_cfg)
+        assert cache.get("meta:last_primary_screener") == "quality_growth"
+    finally:
+        conn.close()
+

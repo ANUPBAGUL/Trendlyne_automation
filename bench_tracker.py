@@ -50,8 +50,11 @@ from tl_tools.core.journal import DEFAULT_JOURNAL_DB
 from tl_tools.core.pit import open_pit_store_if_exists
 from tl_tools.core.rules import is_cyclical_company
 from tl_tools.core.scoring import compute_partial_exit_plan
+from tl_tools.core.thesis import LEGAL_TRANSITIONS
 from tl_tools.core.thesis import STATUSES as THESIS_STATUSES
 from tl_tools.core.thesis import ThesisStore, ensure_position_fills_schema
+
+_NON_EVAL_THESIS_STATUSES = {"DRAFT", "ARCHIVED", "EXIT", "THESIS_BROKEN", "TIME_STOP", "ROTATE"}
 from tl_tools.core.thesis_tracker import compute_position_pnl, evaluate_thesis_state, rules_for
 
 DEFAULT_BENCH_CAP = 40
@@ -1384,11 +1387,11 @@ class BenchTracker:
                 """
                 UPDATE tracked_positions
                 SET thesis_id = CASE WHEN (thesis_id IS NULL OR thesis_id = '') THEN ? ELSE thesis_id END,
-                    thesis_status = CASE WHEN (thesis_status IS NULL OR thesis_status = '') THEN ? ELSE thesis_status END,
+                    thesis_status = CASE WHEN (thesis_id IS NULL OR thesis_id = '' OR thesis_id = ?) THEN ? ELSE thesis_status END,
                     updated_at = ?
                 WHERE ticker = ?
                 """,
-                (thesis["thesis_id"], str(thesis.get("status") or "ACTIVE"), datetime.now().isoformat(timespec="seconds"), tk),
+                (thesis["thesis_id"], thesis["thesis_id"], str(thesis.get("status") or "ACTIVE").upper(), datetime.now().isoformat(timespec="seconds"), tk),
             )
             conn.commit()
         return {
@@ -1935,145 +1938,158 @@ class BenchTracker:
                     if linked_thesis is None:
                         linked_thesis = _thesis_store_rc.get_active_thesis(tk)
                     if linked_thesis is not None:
-                        # flow context (PIT local by default; injected provider for tests/overrides)
-                        if callable(flow_provider):
-                            try:
-                                flow_raw = flow_provider(tk, as_of=eval_date_str)
-                            except TypeError:
-                                flow_raw = flow_provider(tk)
-                        else:
-                            flow_raw = flows.flow_snapshot_from_history(
-                                _pit_store_rc, tk, as_of=eval_date_str,
-                                lookback_days=int(getattr(config, "FLOW_LOOKBACK_DAYS", 30) or 30),
-                            )
-                        if isinstance(flow_raw, dict):
-                            flow_snap = flow_raw
-                            flow_state_v = str(flow_raw.get("state") or flow_raw.get("flow_state") or "UNKNOWN").upper()
-                        else:
-                            flow_state_v = str(flow_raw or "UNKNOWN").upper()
-                            flow_snap = {"state": flow_state_v}
-                        if callable(events_provider):
-                            try:
-                                ev_list = events_provider(tk, linked_thesis)
-                            except TypeError:
-                                ev_list = events_provider(tk)
-                        else:
-                            ev_list = []
-                            try:
-                                from tl_tools.core.events import EventStore
-                                _since = str(linked_thesis.get("knowledge_time") or linked_thesis.get("valid_time") or "")[:10]
-                                _ev_store = EventStore(self.db_path)
-                                try:
-                                    ev_list = _ev_store.events_for_ticker_since(tk, since=_since or None, limit=50)
-                                except Exception:
-                                    ev_list = _ev_store.list_events(ticker=tk, since=_since or None, limit=50)
-                            except Exception:
-                                ev_list = []
-                        ev_list = [e for e in (ev_list or []) if isinstance(e, dict)]
-                        if callable(corp_action_provider):
-                            try:
-                                corp_ctx = corp_action_provider(tk, dict(pos), candles, eval_date_str)
-                            except TypeError:
-                                corp_ctx = corp_action_provider(tk)
-                        else:
-                            corp_ctx = _local_corp_action_ctx(tk, pos, candles, ev_list, eval_date_str)
-                        pnl_res = compute_position_pnl(
-                            pos, candles=candles, ltp=res.get("last_ltp"),
-                            benchmark_ltp=bench_ltp, corp_action_ctx=corp_ctx,
-                        )
-                        executed_keys: list[str] = []
-                        executed_details: list[str] = []
-                        _tid_exec = str((linked_thesis or {}).get("thesis_id") or "")
-                        if _tid_exec:
-                            with self._connect() as _c_exec:
-                                _tr_rows = _c_exec.execute(
-                                    "SELECT rule_key, detail_key FROM position_events WHERE ticker = ? AND thesis_id = ? AND event_type = 'USER_TRIM'",
-                                    (tk, _tid_exec),
-                                ).fetchall()
-                            executed_keys = sorted({str(r[0]) for r in _tr_rows if r[0]})
-                            executed_details = sorted({str(r[1]) for r in _tr_rows if r[1]})
-                        pos_for_eval = {
-                            **dict(pos),
-                            "executed_rule_keys": executed_keys,
-                            "executed_detail_keys": executed_details,
-                        }
-                        evidence_env = {
-                            "as_of": eval_date_str,
-                            "close": res.get("last_ltp"),
-                            "ltp": res.get("last_ltp"),
-                            "candles": candles,
-                            "dma_20": res.get("dma_20"),
-                            "dma_50": res.get("dma_50"),
-                            "dma_200": res.get("dma_200"),
-                            "rsi_14": res.get("rsi_14"),
-                            "atr_pct": None,
-                            "peak_since_entry": res.get("peak_since_entry"),
-                            "return_since_entry_pct": pnl_res.get("pnl_pct"),
-                            "fundamentals_as_of": str(pos.get("last_fundamental_audit_date") or ""),
-                            "flow_state": flow_state_v,
-                            "flow": flow_snap,
-                            "kpi_observations": [],
-                            "catalyst_events": [],
-                            "news_reaction": {},
-                            "sector_headwind": bool(mctx.get("sector_headwind")) if isinstance(mctx, dict) else False,
-                            "sector_crowding": bool(mctx.get("sector_crowding")) if isinstance(mctx, dict) else False,
-                            "rotation_candidates": list(mctx.get("rotation_candidates") or []) if isinstance(mctx, dict) else [],
-                            "rotation_trigger": mctx.get("rotation_trigger") if isinstance(mctx, dict) else None,
-                            "corp_action_suspect": str(res.get("data_status") or "") == "CHECK_CORP_ACTION" or "CORP_ACTION_ADJUST_NEEDED" in (pos.get("thesis_flags") or []),
-                            "benchmark_ltp": bench_ltp,
-                            "flags": list(pos.get("thesis_flags") or []),
-                            "executed_rule_keys": executed_keys,
-                            "executed_detail_keys": executed_details,
-                        }
-                        if callable(thesis_evaluator):
-                            thesis_eval = thesis_evaluator(
-                                linked_thesis, pos_for_eval, evidence_env, ev_list, mctx, now_ist,
-                                flow_state=flow_state_v, corp_action_ctx=corp_ctx,
-                            )
-                        else:
-                            thesis_eval = evaluate_thesis_state(
-                                linked_thesis, pos_for_eval, evidence_env, ev_list, mctx, now_ist,
-                                flow_state=flow_state_v, corp_action_ctx=corp_ctx,
-                            )
-                        if not isinstance(thesis_eval, dict):
+                        _auth_th_status = str(linked_thesis.get("status") or "").strip().upper()
+                        if _auth_th_status in _NON_EVAL_THESIS_STATUSES:
+                            # Never evaluate or auto-transition DRAFT / terminal theses.
+                            # Re-sync denormalized tracked_positions fields below.
+                            linked_thesis = {**linked_thesis, "status": _auth_th_status}
                             thesis_eval = None
-                        if thesis_eval is not None:
-                            _old_th_status = str(pos.get("thesis_status") or linked_thesis.get("status") or "").upper()
-                            _ev_status = str(thesis_eval.get("status") or _old_th_status).upper()
-                            _primary = thesis_eval.get("primary_action") if isinstance(thesis_eval.get("primary_action"), dict) else {}
-                            if _ev_status and _ev_status != _old_th_status and _ev_status in THESIS_STATUSES:
+                        else:
+                            # flow context (PIT local by default; injected provider for tests/overrides)
+                            if callable(flow_provider):
                                 try:
-                                    _thesis_store_rc.set_status(
-                                        linked_thesis["thesis_id"], _ev_status,
-                                        reason_code=str(_primary.get("rule_key") or "thesis_tracker"),
-                                        reason_detail=str(_primary.get("detail") or "")[:240],
-                                        price=res.get("last_ltp"),
-                                        evidence_event_ids=list(_primary.get("event_ids") or []),
-                                        at=event_iso,
-                                    )
-                                except Exception as exc:
-                                    errors.append({"ticker": tk, "error": f"thesis_status: {type(exc).__name__}: {exc}"})
-                                    _ev_status = _old_th_status
-                            if thesis_eval.get("kpi_updates"):
+                                    flow_raw = flow_provider(tk, as_of=eval_date_str)
+                                except TypeError:
+                                    flow_raw = flow_provider(tk)
+                            else:
+                                flow_raw = flows.flow_snapshot_from_history(
+                                    _pit_store_rc, tk, as_of=eval_date_str,
+                                    lookback_days=int(getattr(config, "FLOW_LOOKBACK_DAYS", 30) or 30),
+                                )
+                            if isinstance(flow_raw, dict):
+                                flow_snap = flow_raw
+                                flow_state_v = str(flow_raw.get("state") or flow_raw.get("flow_state") or "UNKNOWN").upper()
+                            else:
+                                flow_state_v = str(flow_raw or "UNKNOWN").upper()
+                                flow_snap = {"state": flow_state_v}
+                            if callable(events_provider):
                                 try:
-                                    _kpis = [dict(k) for k in (linked_thesis.get("kpis") or []) if isinstance(k, dict)]
-                                    _kchg = False
-                                    for _ku in thesis_eval.get("kpi_updates") or []:
-                                        if not isinstance(_ku, dict):
-                                            continue
-                                        for _k in _kpis:
-                                            if _k.get("key") == _ku.get("key") and str(_k.get("status") or "PENDING").upper() != str(_ku.get("to") or "").upper():
-                                                _k["status"] = str(_ku.get("to") or "")
-                                                _kchg = True
-                                    if _kchg:
-                                        _thesis_store_rc.update_thesis(linked_thesis["thesis_id"], {"kpis": _kpis}, reason="kpi_update")
-                                except Exception as exc:
-                                    errors.append({"ticker": tk, "error": f"thesis_kpi: {type(exc).__name__}: {exc}"})
-                            merged_flags = list(dict.fromkeys([
-                                *(str(f) for f in (thesis_eval.get("flags") or [])),
-                                *(str(f) for f in (pnl_res.get("flags") or [])),
-                            ]))
-                            thesis_eval = {**thesis_eval, "status": _ev_status, "flags": merged_flags}
+                                    ev_list = events_provider(tk, linked_thesis)
+                                except TypeError:
+                                    ev_list = events_provider(tk)
+                            else:
+                                ev_list = []
+                                try:
+                                    from tl_tools.core.events import EventStore
+                                    _since = str(linked_thesis.get("knowledge_time") or linked_thesis.get("valid_time") or "")[:10]
+                                    _ev_store = EventStore(self.db_path)
+                                    try:
+                                        ev_list = _ev_store.events_for_ticker_since(tk, since=_since or None, limit=50)
+                                    except Exception:
+                                        ev_list = _ev_store.list_events(ticker=tk, since=_since or None, limit=50)
+                                except Exception:
+                                    ev_list = []
+                            ev_list = [e for e in (ev_list or []) if isinstance(e, dict)]
+                            if callable(corp_action_provider):
+                                try:
+                                    corp_ctx = corp_action_provider(tk, dict(pos), candles, eval_date_str)
+                                except TypeError:
+                                    corp_ctx = corp_action_provider(tk)
+                            else:
+                                corp_ctx = _local_corp_action_ctx(tk, pos, candles, ev_list, eval_date_str)
+                            pnl_res = compute_position_pnl(
+                                pos, candles=candles, ltp=res.get("last_ltp"),
+                                benchmark_ltp=bench_ltp, corp_action_ctx=corp_ctx,
+                            )
+                            executed_keys: list[str] = []
+                            executed_details: list[str] = []
+                            _tid_exec = str((linked_thesis or {}).get("thesis_id") or "")
+                            if _tid_exec:
+                                with self._connect() as _c_exec:
+                                    _tr_rows = _c_exec.execute(
+                                        "SELECT rule_key, detail_key FROM position_events WHERE ticker = ? AND thesis_id = ? AND event_type = 'USER_TRIM'",
+                                        (tk, _tid_exec),
+                                    ).fetchall()
+                                executed_keys = sorted({str(r[0]) for r in _tr_rows if r[0]})
+                                executed_details = sorted({str(r[1]) for r in _tr_rows if r[1]})
+                            pos_for_eval = {
+                                **dict(pos),
+                                "thesis_status": _auth_th_status,
+                                "executed_rule_keys": executed_keys,
+                                "executed_detail_keys": executed_details,
+                            }
+                            evidence_env = {
+                                "as_of": eval_date_str,
+                                "close": res.get("last_ltp"),
+                                "ltp": res.get("last_ltp"),
+                                "candles": candles,
+                                "dma_20": res.get("dma_20"),
+                                "dma_50": res.get("dma_50"),
+                                "dma_200": res.get("dma_200"),
+                                "rsi_14": res.get("rsi_14"),
+                                "atr_pct": None,
+                                "peak_since_entry": res.get("peak_since_entry"),
+                                "return_since_entry_pct": pnl_res.get("pnl_pct"),
+                                "fundamentals_as_of": str(pos.get("last_fundamental_audit_date") or ""),
+                                "flow_state": flow_state_v,
+                                "flow": flow_snap,
+                                "kpi_observations": [],
+                                "catalyst_events": [],
+                                "news_reaction": {},
+                                "sector_headwind": bool(mctx.get("sector_headwind")) if isinstance(mctx, dict) else False,
+                                "sector_crowding": bool(mctx.get("sector_crowding")) if isinstance(mctx, dict) else False,
+                                "rotation_candidates": list(mctx.get("rotation_candidates") or []) if isinstance(mctx, dict) else [],
+                                "rotation_trigger": mctx.get("rotation_trigger") if isinstance(mctx, dict) else None,
+                                "corp_action_suspect": str(res.get("data_status") or "") == "CHECK_CORP_ACTION" or "CORP_ACTION_ADJUST_NEEDED" in (pos.get("thesis_flags") or []),
+                                "benchmark_ltp": bench_ltp,
+                                "flags": list(pos.get("thesis_flags") or []),
+                                "executed_rule_keys": executed_keys,
+                                "executed_detail_keys": executed_details,
+                            }
+                            if callable(thesis_evaluator):
+                                thesis_eval = thesis_evaluator(
+                                    linked_thesis, pos_for_eval, evidence_env, ev_list, mctx, now_ist,
+                                    flow_state=flow_state_v, corp_action_ctx=corp_ctx,
+                                )
+                            else:
+                                thesis_eval = evaluate_thesis_state(
+                                    linked_thesis, pos_for_eval, evidence_env, ev_list, mctx, now_ist,
+                                    flow_state=flow_state_v, corp_action_ctx=corp_ctx,
+                                )
+                            if not isinstance(thesis_eval, dict):
+                                thesis_eval = None
+                            if thesis_eval is not None:
+                                _old_th_status = _auth_th_status
+                                _ev_status = str(thesis_eval.get("status") or _old_th_status).upper()
+                                _primary = thesis_eval.get("primary_action") if isinstance(thesis_eval.get("primary_action"), dict) else {}
+                                _ev_warnings = list(thesis_eval.get("warnings") or [])
+                                if _ev_status and _ev_status != _old_th_status and _ev_status in THESIS_STATUSES:
+                                    if _ev_status not in LEGAL_TRANSITIONS.get(_old_th_status, set()):
+                                        _ev_warnings.append(f"Skipped illegal thesis transition {_old_th_status} -> {_ev_status}")
+                                        _ev_status = _old_th_status
+                                    else:
+                                        try:
+                                            _thesis_store_rc.set_status(
+                                                linked_thesis["thesis_id"], _ev_status,
+                                                reason_code=str(_primary.get("rule_key") or "thesis_tracker"),
+                                                reason_detail=str(_primary.get("detail") or "")[:240],
+                                                price=res.get("last_ltp"),
+                                                evidence_event_ids=list(_primary.get("event_ids") or []),
+                                                at=event_iso,
+                                            )
+                                        except Exception as exc:
+                                            errors.append({"ticker": tk, "error": f"thesis_status: {type(exc).__name__}: {exc}"})
+                                            _ev_status = _old_th_status
+                                if thesis_eval.get("kpi_updates"):
+                                    try:
+                                        _kpis = [dict(k) for k in (linked_thesis.get("kpis") or []) if isinstance(k, dict)]
+                                        _kchg = False
+                                        for _ku in thesis_eval.get("kpi_updates") or []:
+                                            if not isinstance(_ku, dict):
+                                                continue
+                                            for _k in _kpis:
+                                                if _k.get("key") == _ku.get("key") and str(_k.get("status") or "PENDING").upper() != str(_ku.get("to") or "").upper():
+                                                    _k["status"] = str(_ku.get("to") or "")
+                                                    _kchg = True
+                                        if _kchg:
+                                            _thesis_store_rc.update_thesis(linked_thesis["thesis_id"], {"kpis": _kpis}, reason="kpi_update")
+                                    except Exception as exc:
+                                        errors.append({"ticker": tk, "error": f"thesis_kpi: {type(exc).__name__}: {exc}"})
+                                merged_flags = list(dict.fromkeys([
+                                    *(str(f) for f in (thesis_eval.get("flags") or [])),
+                                    *(str(f) for f in (pnl_res.get("flags") or [])),
+                                ]))
+                                thesis_eval = {**thesis_eval, "status": _ev_status, "flags": merged_flags, "warnings": _ev_warnings}
                 if not pnl_res:
                     pnl_res = compute_position_pnl(pos, ltp=res.get("last_ltp"), benchmark_ltp=bench_ltp)
             except Exception as exc:
@@ -2084,11 +2100,19 @@ class BenchTracker:
             if res.get("transitioned") and res.get("alert_eligible"):
                 cooldown = (today + timedelta(days=_COOLDOWN_CALENDAR_DAYS)).isoformat()
             _th_id = str(linked_thesis.get("thesis_id") if linked_thesis else (pos.get("thesis_id") or ""))
-            _th_status = str(thesis_eval.get("status") if thesis_eval else (pos.get("thesis_status") or (linked_thesis.get("status") if linked_thesis else "") or ""))
-            _th_pending = str(thesis_eval.get("pending_status") or "") if thesis_eval else str(pos.get("thesis_status_pending") or "")
-            _th_streak = int(thesis_eval.get("streak") or 0) if thesis_eval else int(pos.get("thesis_status_streak") or 0)
-            _th_last_eval = eval_date_str if thesis_eval else str(pos.get("thesis_last_eval_date") or "")
-            _th_flags = list(thesis_eval.get("flags") or []) if thesis_eval else list(pos.get("thesis_flags") or [])
+            _auth_sync_status = str(linked_thesis.get("status") or "").strip().upper() if linked_thesis else ""
+            if linked_thesis and _auth_sync_status in _NON_EVAL_THESIS_STATUSES:
+                _th_status = _auth_sync_status
+                _th_pending = ""
+                _th_streak = 0
+                _th_last_eval = str(pos.get("thesis_last_eval_date") or "")
+                _th_flags = list(pos.get("thesis_flags") or [])
+            else:
+                _th_status = str(thesis_eval.get("status") if thesis_eval else (_auth_sync_status or pos.get("thesis_status") or ""))
+                _th_pending = str(thesis_eval.get("pending_status") or "") if thesis_eval else str(pos.get("thesis_status_pending") or "")
+                _th_streak = int(thesis_eval.get("streak") or 0) if thesis_eval else int(pos.get("thesis_status_streak") or 0)
+                _th_last_eval = eval_date_str if thesis_eval else str(pos.get("thesis_last_eval_date") or "")
+                _th_flags = list(thesis_eval.get("flags") or []) if thesis_eval else list(pos.get("thesis_flags") or [])
             _unreal_out = (
                 pnl_res.get("unrealized_pnl_inr")
                 if isinstance(pnl_res, dict) and pnl_res.get("unrealized_pnl_inr") is not None
@@ -2151,7 +2175,7 @@ class BenchTracker:
                 )
                 if linked_thesis and thesis_eval is not None:
                     _primary_ev = thesis_eval.get("primary_action") if isinstance(thesis_eval.get("primary_action"), dict) else {}
-                    _old_th = str(pos.get("thesis_status") or linked_thesis.get("status") or "").upper()
+                    _old_th = str(linked_thesis.get("status") or pos.get("thesis_status") or "").upper()
                     _ev_to = str(thesis_eval.get("status") or _old_th).upper()
                     _rule_key_ev = str(_primary_ev.get("rule_key") or "")
                     _detail_key_ev = str(_primary_ev.get("detail_key") or "")

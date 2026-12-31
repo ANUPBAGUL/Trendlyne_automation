@@ -288,16 +288,65 @@ def events_from_market_bundle(bundle: dict[str, Any], ticker: str, stock_name: s
     return out[:10]
 
 
+_CORP_SUFFIX_RE = re.compile(
+    r"\b(ltd|limited|india|industries|industry|corp|corporation|co|company|inc|plc)\b",
+    re.I,
+)
+
+
+def _norm_company(raw: Any) -> str:
+    s = re.sub(r"[^a-z0-9]+", " ", str(raw or "").lower())
+    s = _CORP_SUFFIX_RE.sub(" ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
 def _match_stock_text(item: Any, ticker: str, stock_name: str) -> bool:
-    tk = str(ticker or "").strip().upper()
-    nm = str(stock_name or "").strip().lower()
+    tk_u = str(ticker or "").strip().upper()
+    tk_l = tk_u.lower()
+    nm_clean = _norm_company(stock_name)
+    tk_pat = re.compile(rf"\b{re.escape(tk_l)}\b") if len(tk_l) >= 2 else None
+    paren_tk_pat = re.compile(rf"\({re.escape(tk_u)}\)", re.I) if tk_u else None
+
     if isinstance(item, str):
         low = item.lower()
-        return bool((tk and tk.lower() in low) or (nm and len(nm) >= 4 and nm[:12] in low))
+        if tk_pat and tk_pat.search(low):
+            return True
+        if nm_clean and len(nm_clean) >= 6:
+            return bool(re.search(rf"\b{re.escape(nm_clean)}\b", _norm_company(item)))
+        return False
     if not isinstance(item, dict):
         return False
-    cand = " ".join(str(item.get(k) or "") for k in ("ticker", "symbol", "stock", "company", "name", "headline", "title", "text")).lower()
-    return bool((tk and tk.lower() in cand) or (nm and len(nm) >= 4 and nm[:12] in cand))
+
+    # Structured ticker/symbol fields match strictly
+    sym_vals = [str(item.get(k) or "").strip() for k in ("ticker", "symbol")]
+    sym_vals = [v for v in sym_vals if v]
+    if sym_vals:
+        if any(v.upper() == tk_u for v in sym_vals if tk_u):
+            return True
+        # If explicit ticker/symbol exists and disagrees, do not fuzzy-match other fields.
+        return False
+
+    # Structured company/stock/name fields match exact normalized ticker, (TICKER), or normalized name
+    name_vals = [str(item.get(k) or "").strip() for k in ("stock", "company", "name")]
+    name_vals = [v for v in name_vals if v]
+    if name_vals:
+        for v in name_vals:
+            v_clean = _norm_company(v)
+            if tk_u and (v.upper() == tk_u or v_clean == tk_l or (paren_tk_pat and paren_tk_pat.search(v))):
+                return True
+            if nm_clean and len(nm_clean) >= 4 and v_clean == nm_clean:
+                return True
+        return False
+
+    # Only fall back to free-text headline/title/text when no structured identity exists
+    blob = " ".join(str(item.get(k) or "").strip() for k in ("headline", "title", "text")).strip()
+    if not blob:
+        return False
+    if tk_pat and tk_pat.search(blob.lower()):
+        return True
+    if nm_clean and len(nm_clean) >= 6:
+        return bool(re.search(rf"\b{re.escape(nm_clean)}\b", _norm_company(blob)))
+    return False
 
 
 def events_from_trendlyne_alpha(context: dict[str, Any], ticker: str, stock_name: str = "", *, as_of: str = "", knowledge_time: str | None = None) -> list[dict[str, Any]]:
@@ -313,7 +362,7 @@ def events_from_trendlyne_alpha(context: dict[str, Any], ticker: str, stock_name
             items = raw_alerts.get(bucket)
             if isinstance(items, list):
                 for it in items:
-                    if not _match_stock_text(it, tk, stock_name) and bucket != "risks":
+                    if not _match_stock_text(it, tk, stock_name):
                         continue
                     title = it if isinstance(it, str) else str(it.get("headline") or it.get("title") or it.get("detail") or it.get("text") or "")
                     if not title.strip():

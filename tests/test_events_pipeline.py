@@ -126,3 +126,66 @@ def test_persist_events_from_state_no_network(tmp_path: Path):
     # idempotent second call
     res2 = events.persist_events_from_state(state, db_path=tmp_path / "journal.db", knowledge_time="2026-12-29T10:30:00")
     assert res2["created"] == 0
+
+
+def test_discover_alerts_never_leak_across_tickers_or_substrings():
+    alpha_ctx = {
+        "discover_alerts": {
+            "risks": [
+                {
+                    "stock": "Vedanta Oil and Gas Ltd. - 544782",
+                    "headline": "Resignation of Chief Financial Officer",
+                    "date": "2026-12-28",
+                },
+                {
+                    "stock": "ACCLAIM Ltd",
+                    "headline": "Regulatory penalty",
+                    "date": "2026-12-28",
+                },
+                {
+                    "stock": "Reliance Power Ltd",
+                    "headline": "Debt default notice",
+                    "date": "2026-12-28",
+                },
+                {
+                    "symbol": "OTHER",
+                    "stock": "CCL",
+                    "headline": "Mismatched symbol alert",
+                    "date": "2026-12-28",
+                },
+                {
+                    "stock": "CCL Products (India) Ltd (CCL)",
+                    "headline": "Actual CCL risk alert",
+                    "date": "2026-12-28",
+                },
+            ],
+            "catalysts": [
+                {
+                    "stock": "Olectra Greentech Ltd",
+                    "headline": "Order win",
+                    "date": "2026-12-28",
+                },
+            ],
+        },
+        "broker_actions": [
+            {"symbol": "OTHER", "broker": "X", "action": "Downgrade for CCL"},
+        ],
+    }
+
+    for tk, nm in (("HINDZINC", "Hindustan Zinc Ltd"), ("PGHL", "Procter & Gamble Health Ltd"), ("VRLLOG", "VRL Logistics Ltd")):
+        assert events.events_from_trendlyne_alpha(alpha_ctx, tk, nm, as_of="2026-12-30") == []
+
+    assert events.events_from_trendlyne_alpha(alpha_ctx, "RELIANCE", "Reliance Industries Ltd", as_of="2026-12-30") == []
+
+    ccl_evs = events.events_from_trendlyne_alpha(alpha_ctx, "CCL", "CCL Products (India) Ltd", as_of="2026-12-30")
+    assert [e["title"] for e in ccl_evs] == ["Actual CCL risk alert"]
+    assert ccl_evs[0]["polarity"] == "negative"
+
+    olectra_evs = events.events_from_trendlyne_alpha(alpha_ctx, "OLECTRA", "Olectra Greentech Ltd", as_of="2026-12-30")
+    assert [e["title"] for e in olectra_evs] == ["Order win"]
+    assert olectra_evs[0]["source"] == "discover_alert"
+
+    # Free-text string fallback still matches by word boundary only
+    assert events._match_stock_text("CCL announces buyback", "CCL", "CCL Products (India) Ltd") is True
+    assert events._match_stock_text("ACCLAIM announces buyback", "CCL", "CCL Products (India) Ltd") is False
+

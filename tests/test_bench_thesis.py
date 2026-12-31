@@ -688,3 +688,77 @@ def test_theses_ui_static_guards():
     assert "trim_pct" in js and "confirm: true" in js
     assert ".innerHTML" not in js
     assert "renderBenchView" in js and "renderDossierView" in js
+
+
+def test_run_check_skips_draft_thesis_and_resyncs_stale_status(tmp_path: Path):
+    db = tmp_path / "journal.db"
+    bt = _seed_bench_position(db, "CCL")
+    tstore = ThesisStore(db)
+    draft = tstore.create_thesis({**_thesis_payload("CCL"), "status": "DRAFT"})
+    assert draft["status"] == "DRAFT"
+
+    # Simulate stale denormalized ACTIVE status + streak=1 from earlier drift
+    with bt._connect() as conn:
+        conn.execute(
+            """
+            UPDATE tracked_positions
+            SET thesis_id = ?, thesis_status = 'ACTIVE', thesis_status_pending = 'WATCH', thesis_status_streak = 1
+            WHERE ticker = 'CCL'
+            """,
+            (draft["thesis_id"],),
+        )
+        conn.commit()
+
+    called = {"count": 0}
+
+    def _boom_evaluator(*args, **kwargs):
+        called["count"] += 1
+        return {"status": "WATCH", "pending_status": "", "streak": 0, "flags": []}
+
+    candles = _make_candles([100.0 + i * 0.1 for i in range(60)])
+    out = bt.run_check(
+        candle_fetcher=lambda key: (candles, "ok"),
+        resolver=lambda tk: f"NSE_EQ|{tk}",
+        regime_stance="NEUTRAL",
+        as_of=date.fromisoformat(candles[-1]["date"]),
+        thesis_evaluator=_boom_evaluator,
+    )
+    assert out["errors"] == []
+    assert called["count"] == 0
+    assert tstore.get_thesis(draft["thesis_id"])["status"] == "DRAFT"
+    pos = next(p for p in bt.list_positions() if p["ticker"] == "CCL")
+    assert pos["thesis_status"] == "DRAFT"
+    assert pos["thesis_status_pending"] == ""
+    assert pos["thesis_status_streak"] == 0
+
+
+def test_run_check_guards_illegal_thesis_transition_without_error(tmp_path: Path):
+    db = tmp_path / "journal.db"
+    bt = _seed_bench_position(db, "AAA")
+    tstore = ThesisStore(db)
+    active = tstore.create_thesis({**_thesis_payload("AAA"), "status": "ACTIVE"})
+    tstore.set_status(active["thesis_id"], "ON_TRACK", reason_code="init", at="2026-12-20T16:00:00")
+    with bt._connect() as conn:
+        conn.execute(
+            "UPDATE tracked_positions SET thesis_id = ?, thesis_status = 'ON_TRACK' WHERE ticker = 'AAA'",
+            (active["thesis_id"],),
+        )
+        conn.commit()
+
+    # ON_TRACK -> ACTIVE is not in LEGAL_TRANSITIONS
+    def _illegal_evaluator(*args, **kwargs):
+        return {"status": "ACTIVE", "pending_status": "", "streak": 0, "flags": [], "warnings": []}
+
+    candles = _make_candles([100.0 + i * 0.1 for i in range(60)])
+    out = bt.run_check(
+        candle_fetcher=lambda key: (candles, "ok"),
+        resolver=lambda tk: f"NSE_EQ|{tk}",
+        regime_stance="NEUTRAL",
+        as_of=date.fromisoformat(candles[-1]["date"]),
+        thesis_evaluator=_illegal_evaluator,
+    )
+    assert out["errors"] == []
+    assert tstore.get_thesis(active["thesis_id"])["status"] == "ON_TRACK"
+    pos = next(p for p in bt.list_positions() if p["ticker"] == "AAA")
+    assert pos["thesis_status"] == "ON_TRACK"
+

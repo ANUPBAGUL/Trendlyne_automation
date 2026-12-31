@@ -3386,7 +3386,9 @@ def build_graph(
             if int(state.get("attempt", 1)) == 1 and (cache_store is not None or screener_fn is None):
                 try:
                     c_store_rot = cache_store if cache_store is not None else TTLCache()
-                    c_store_rot.set("meta:last_primary_screener", key, ttl_sec=7 * 24 * 3600)
+                    rot_key = str(state.get("selected_screener") or "").strip()
+                    if rot_key and rot_key in config.SCREENERS:
+                        c_store_rot.set("meta:last_primary_screener", rot_key, ttl_sec=7 * 24 * 3600)
                 except Exception:
                     pass
 
