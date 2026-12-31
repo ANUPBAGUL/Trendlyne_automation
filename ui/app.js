@@ -1098,6 +1098,39 @@ async function renderBenchView() {
   ]));
   const benchErr = renderErrorBanner(data.errors, "Bench Error");
   if (benchErr) host.appendChild(benchErr);
+
+  const psBench = data.proven_signals || null;
+  if (psBench && (psBench.total || 0) > 0) {
+    const psc = psBench.counts || {};
+    const topMlv = (psBench.top_mom_lv || []).slice(0, 6);
+    const psKids = [
+      el("div", { class: "between" }, [
+        el("strong", { text: "Proven Research Signals (Cached EOD)" }),
+        el("span", { class: "badge", text: `${psBench.covered || 0}/${psBench.total || 0} cached · ${psBench.ranked_count || 0} ranked` }),
+      ]),
+      el("div", { class: "grid-4", style: "margin-top:8px;" }, [
+        makeStat("PB 52WH 10–20%", String(psc.pb_52wh_10_20 || 0), `${psc.pb_rsi_oversold || 0} with RSI<42 · >200DMA`),
+        makeStat("MOM+LowVol 12M Top 15", String(psc.mom_lv_top15 || 0), "50/50 risk-adj mom + low vol"),
+        makeStat("RAM High (≥0.8)", String(psc.ram_high || 0), "6M/12M risk-adj momentum"),
+        makeStat("Dip ≥ 10% (52WH)", String(psc.dip_10_pct || 0), "pullback off 52W high"),
+      ]),
+    ];
+    if (topMlv.length) {
+      psKids.push(el("div", { class: "badges-row", style: "margin-top:8px;" }, [
+        el("span", { class: "muted", style: "font-size:11.5px;align-self:center;", text: "Top MOM+LV:" }),
+        ...topMlv.map((item) => el("button", {
+          class: "badge sky",
+          style: "cursor:pointer;border:none;",
+          text: `#${item.rank} ${item.ticker} (${item.mom_lv_score >= 0 ? "+" : ""}${Number(item.mom_lv_score).toFixed(2)})`,
+          onclick: () => { state.activeTicker = item.ticker; switchView("dossier"); },
+        })),
+      ]));
+    }
+    if (psBench.evidence_note) {
+      psKids.push(el("div", { class: "muted", style: "font-size:11px;margin-top:6px;", text: psBench.evidence_note }));
+    }
+    host.appendChild(el("div", { class: "card", style: "margin-top:12px;" }, psKids));
+  }
   if ((data.issue_count || 0) > 0 || (data.custom_triggers_fired || 0) > 0) {
     const notes = [];
     if (data.issue_count > 0) notes.push(`${data.issue_count} ticker(s) have non-OK data status (unmapped NSE symbol or BSE-only numeric code).`);
@@ -1425,7 +1458,16 @@ async function renderBenchView() {
       : null;
     const rowErr = p.data_status && p.data_status !== "OK";
     const thesisFlags = (p.thesis_flags || []).slice(0, 3);
+    const rowPs = p.proven_signals || null;
+    const psBadges = [];
+    if (rowPs) {
+      if (rowPs.pb_52wh_10_20) psBadges.push(el("span", { class: "badge green", style: "font-size:10px;", text: rowPs.pb_rsi_oversold ? "PB_10_20*" : "PB_10_20" }));
+      if (rowPs.in_mom_lv_top15 && rowPs.mom_lv_rank != null) psBadges.push(el("span", { class: "badge sky", style: "font-size:10px;", text: `MLV#${rowPs.mom_lv_rank}` }));
+      if (rowPs.ram_high) psBadges.push(el("span", { class: "badge", style: "font-size:10px;", text: "RAM≥0.8" }));
+      if (rowPs.dip_10_pct && !rowPs.pb_52wh_10_20) psBadges.push(el("span", { class: "badge amber", style: "font-size:10px;", text: "DIP≥10%" }));
+    }
     const flagsBox = el("div", { class: "badges-row", style: "margin:0;" }, [
+      ...psBadges,
       p.thesis_status ? el("span", { class: `badge ${badgeClassForThesisStatus(p.thesis_status)}`, style: "font-size:10px;", text: `TH:${p.thesis_status}` }) : null,
       ...thesisFlags.map((f) => el("span", { class: "badge amber", style: "font-size:10px;", text: f })),
       ...(p.flags || []).slice(0, 3).map((f) => el("span", { class: "badge amber", style: "font-size:10px;", text: f })),
@@ -1450,7 +1492,10 @@ async function renderBenchView() {
         el("div", { class: "mono nowrap", text: p.last_ltp != null ? `₹${Number(p.last_ltp).toFixed(1)}` : "—" }),
         p.last_eod_date ? el("div", { class: "muted nowrap", style: "font-size:10.5px;", text: String(p.last_eod_date).slice(0, 10) }) : null,
       ]),
-      el("td", { class: "mono", text: p.rsi_14 != null ? Number(p.rsi_14).toFixed(1) : "—" }),
+      el("td", {}, [
+        el("div", { class: "mono", text: p.rsi_14 != null ? Number(p.rsi_14).toFixed(1) : "—" }),
+        rowPs && rowPs.drawdown_52w_pct != null ? el("div", { class: "muted nowrap", style: "font-size:10px;", text: `52W ${Number(rowPs.drawdown_52w_pct).toFixed(1)}%` }) : null,
+      ]),
       el("td", { class: "mono", text: retCall }),
       el("td", {}, flagsBox),
       el("td", { class: "mono nowrap", text: `${p.thesis_weight_pct != null ? `${p.thesis_weight_pct}%` : "—"} · ${p.track_mode || "paper"}` }),
@@ -2741,6 +2786,31 @@ async function renderMarketView() {
         el("span", { class: "muted", style: "font-size:11.5px;align-self:center;", text: "Allowed Screeners:" }),
         ...rpb.allowed_screeners.map((k) => el("span", { class: `badge ${k === rpb.preferred_screener ? "sky" : ""}`, text: k === rpb.preferred_screener ? `${k} (preferred)` : k })),
       ]),
+    ]));
+  }
+
+  const mps = data.proven_signals || null;
+  if (mps && (mps.nifty50_dip || mps.nifty500_dip)) {
+    const dipRows = [mps.nifty50_dip, mps.nifty500_dip].filter(Boolean);
+    const tierBadgeCls = (tier) => (tier === "STRONG_DIP" || tier === "DIP_ZONE") ? "green" : (tier === "NORMAL_PULLBACK" ? "sky" : "");
+    host.appendChild(el("div", { class: "card stack", style: "margin-top:14px;gap:8px;" }, [
+      el("div", { class: "between" }, [
+        el("span", { style: "font-weight:700;font-size:13.5px;", text: "Market Dip Signal (≥10% / ≥15% off 52W High)" }),
+        el("span", { class: `badge ${dipRows.some((x) => x.dip_active) ? "green" : ""}`, text: dipRows.some((x) => x.dip_active) ? "DIP ZONE ACTIVE" : "NO 10%+ DIP" }),
+      ]),
+      el("div", { class: "grid-2", style: "gap:10px;" }, dipRows.map((d) => {
+        const ddTxt = d.drawdown_52w_pct != null ? `${Number(d.drawdown_52w_pct).toFixed(2)}%` : "n/a";
+        const dmaTxt = d.vs_sma200_pct != null ? `${Number(d.vs_sma200_pct) >= 0 ? "+" : ""}${Number(d.vs_sma200_pct).toFixed(2)}%` : "n/a";
+        return el("div", { class: "card stack", style: "padding:10px;gap:4px;" }, [
+          el("div", { class: "between" }, [
+            el("strong", { text: d.label || "Index" }),
+            el("span", { class: `badge ${tierBadgeCls(d.signal_tier)}`, text: d.signal_tier || "UNKNOWN" }),
+          ]),
+          el("div", { class: "mono", style: "font-size:13px;", text: `Drawdown vs 52WH: ${ddTxt} · vs 200-DMA: ${dmaTxt}` }),
+          el("div", { class: "muted mono", style: "font-size:11.5px;", text: `Close ${d.close ?? "—"} / 52WH ${d.high_52w ?? "—"} · ${d.bars || 0} bars · as of ${d.as_of || "?"}` }),
+        ]);
+      })),
+      el("div", { class: "muted", style: "font-size:11px;", text: mps.evidence_note || "" }),
     ]));
   }
 

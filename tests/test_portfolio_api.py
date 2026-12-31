@@ -351,7 +351,7 @@ def test_portfolio_ui_cache_and_controls_static():
     root = Path(__file__).resolve().parents[1]
     html = (root / "ui" / "index.html").read_text(encoding="utf-8")
     js = (root / "ui" / "app.js").read_text(encoding="utf-8")
-    assert "v=20261231b" in html
+    assert "v=20261231c" in html
     assert "fmtInr" in js and "fmtPctSigned" in js
     assert "Paper Portfolio" in js
     assert "portfolio_analytics" in js

@@ -2689,6 +2689,10 @@ def api_get_bench(state: str = Query(default=""), include_archived: bool = Query
             "positions": [], "counts": {}, "thesis_counts": {}, "total_active": 0,
             "cap": bench_tracker.DEFAULT_BENCH_CAP, "issue_count": 0,
             "custom_triggers_fired": 0, "last_check_at": "",
+            "proven_signals": {
+                "counts": {"pb_52wh_10_20": 0, "pb_rsi_oversold": 0, "mom_lv_top15": 0, "ram_high": 0, "dip_10_pct": 0},
+                "covered": 0, "ranked_count": 0, "total": 0, "top_mom_lv": [], "evidence_note": "",
+            },
             "errors": list(overview.get("errors") or []),
             "portfolio_analytics": {k: v for k, v in overview.items() if k != "positions"},
         })
@@ -2744,6 +2748,51 @@ def api_get_bench(state: str = Query(default=""), include_archived: bool = Query
     for e in overview.get("errors") or []:
         if e not in errors:
             errors.append(str(e))
+    proven_summary: dict[str, Any] = {
+        "counts": {"pb_52wh_10_20": 0, "pb_rsi_oversold": 0, "mom_lv_top15": 0, "ram_high": 0, "dip_10_pct": 0},
+        "covered": 0,
+        "ranked_count": 0,
+        "total": len(all_active),
+        "top_mom_lv": [],
+        "evidence_note": "",
+    }
+    try:
+        from tl_tools.approved import upstox_data
+        from tl_tools.core import proven_signals
+
+        nse_map = upstox_data.load_nse_instrument_map()
+        nse_isin_map, bse_isin_map = bench_tracker._load_csv_isin_maps()
+        bars_by_tk: dict[str, list[dict[str, Any]]] = {}
+        active_tks = [str(p.get("ticker") or "").strip().upper() for p in all_active if p.get("ticker")]
+        for tk in active_tks:
+            is_bse_num = tk.isdigit()
+            if is_bse_num:
+                bse_isin = bse_isin_map.get(tk)
+                inst_key = f"BSE_EQ|{bse_isin}" if bse_isin else None
+            else:
+                inst_key = upstox_data.resolve_instrument_key(tk, isin=nse_isin_map.get(tk), instrument_map=nse_map)
+            if not inst_key:
+                continue
+            bars, _ = proven_signals.load_latest_cached_candles(CACHE_DB, inst_key, min_bars=1)
+            if bars:
+                bars_by_tk[tk] = bars
+        ps_res = proven_signals.compute_bench_proven_signals(bars_by_tk, top_k=15)
+        by_tk = ps_res.get("by_ticker") or {}
+        for r in rows:
+            tk_u = str(r.get("ticker") or "").strip().upper()
+            if tk_u in by_tk:
+                r["proven_signals"] = by_tk[tk_u]
+        proven_summary = {
+            "counts": ps_res.get("counts") or {},
+            "covered": ps_res.get("covered", 0),
+            "ranked_count": ps_res.get("ranked_count", 0),
+            "total": len(all_active),
+            "top_mom_lv": (ps_res.get("ranked_mom_lv") or [])[:8],
+            "evidence_note": ps_res.get("evidence_note") or "",
+        }
+    except Exception as exc:
+        logger.warning("Failed computing bench proven signals: %s", exc)
+        errors.append(f"proven_signals: {exc}")
     analytics = {k: v for k, v in overview.items() if k != "positions"}
     return _safe_json(
         {
@@ -2755,6 +2804,7 @@ def api_get_bench(state: str = Query(default=""), include_archived: bool = Query
             "issue_count": issue_count,
             "custom_triggers_fired": custom_fired_count,
             "last_check_at": last_check_at,
+            "proven_signals": proven_summary,
             "errors": errors,
             "portfolio_analytics": analytics,
         }
@@ -3057,9 +3107,27 @@ def api_get_market(ticker: str = Query(default="")):
     gi, gi_meta = _read_cache_entry_with_meta("trendlyne_alpha:group_insider")
     esb, esb_meta = _read_cache_entry_with_meta("trendlyne_alpha:equi_sector_breadth")
 
+    market_proven_signals: dict[str, Any] = {}
+    try:
+        from tl_tools.approved import upstox_data
+        from tl_tools.core import proven_signals
+
+        n50_bars, n50_ck = proven_signals.load_latest_cached_candles(CACHE_DB, upstox_data.NIFTY50_KEY, min_bars=1)
+        n500_bars, n500_ck = proven_signals.load_latest_cached_candles(CACHE_DB, upstox_data.NIFTY500_KEY, min_bars=1)
+        market_proven_signals = {
+            "nifty50_dip": proven_signals.compute_market_dip_signal(n50_bars, label="NIFTY 50"),
+            "nifty500_dip": proven_signals.compute_market_dip_signal(n500_bars, label="NIFTY 500"),
+            "cache_keys": {"nifty50": n50_ck, "nifty500": n500_ck},
+            "evidence_note": proven_signals.MARKET_DIP_EVIDENCE_NOTE,
+        }
+    except Exception as exc:
+        logger.warning("Failed computing market proven signals: %s", exc)
+        errors.append(f"proven_signals: {exc}")
+
     return _safe_json({
         "regime": regime,
         "regime_playbook": regime_playbook,
+        "proven_signals": market_proven_signals,
         "market_pulse": enriched_pulse or pulse,
         "internals_source": internals_source,
         "global_macro": macro,
