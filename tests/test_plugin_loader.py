@@ -143,3 +143,33 @@ def test_graph_executes_approved_plugins_and_ignores_hallucinated_names(tmp_path
     md = graph.format_markdown_report(final)
     assert "## Approved Tools Executed" in md
     assert "**plugin_a**" in md
+
+
+def test_loader_normalizes_whitespace_and_case_for_signature_columns(tmp_path: Path):
+    approved = tmp_path / "approved"
+    _write_plugin(
+        approved,
+        "spaced_plugin",
+        """
+TRACK = "long_term"
+RANK_PRESET = "quality"
+SIGNATURE_COLUMNS = ("ROCE Ann %", "Cash from Operating Activity Annual")
+REQUIRED_COLUMNS = ("ROCE Ann %",)
+
+def run(rows, top_n=5):
+    return {"track": TRACK, "preset": RANK_PRESET, "top": [{"ticker": r["ticker"], "score": 1.0} for r in rows[:top_n]]}
+""",
+    )
+    rows = [{"ticker": "AAA", "roce  ann  %": 22.5, "Cash from  Operating Activity Annual": 120.0}]
+    out = loader.run_matching_approved_plugins(rows, approved_dir=approved, cache=TTLCache(db_path=tmp_path / "c.db"))
+    assert out["used"][0]["status"] == "ok"
+    assert out["used"][0]["top_tickers"] == ["AAA"]
+
+    missing_out = loader.run_matching_approved_plugins(
+        [{"ticker": "AAA", "PE TTM": 15.0}],
+        approved_dir=approved,
+        cache=TTLCache(db_path=tmp_path / "c2.db"),
+    )
+    assert missing_out["used"][0]["status"] == "missing_columns"
+    assert missing_out["used"][0]["missing_columns"] == ["ROCE Ann %"]
+

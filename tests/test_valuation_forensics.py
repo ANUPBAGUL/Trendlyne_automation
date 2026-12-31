@@ -476,3 +476,41 @@ def test_journal_persists_valuation_and_forensics_json(tmp_path):
     assert saved_v["verdict"] == v["verdict"]
     assert saved_f["status"] == f["status"]
     assert saved_f["flags"] == f["flags"]
+
+
+def test_forensics_cfo_conversion_and_bfsi_exemption():
+    # Strong cash conversion (CFO / PAT = 1.07x)
+    strong = valuation.compute_forensics(_bundle(metrics={**_bundle()["metrics"], "Cash from Operating Activity Annual": 350.0}))
+    assert strong["cfo_to_pat"] == 1.07
+    assert strong["checks"]["accruals"] == "PASS"
+    assert any("CFO/PAT 1.07x" in p for p in strong["positive_checks"])
+
+    # Weak cash conversion (CFO / PAT = 0.31x)
+    weak = valuation.compute_forensics(_bundle(metrics={**_bundle()["metrics"], "Cash from Operating Activity Annual": 100.0}))
+    assert weak["cfo_to_pat"] == 0.31
+    assert any(fl["code"] == "FORENSIC_LOW_CFO_CONVERSION" and fl["severity"] == "warning" for fl in weak["flags"])
+    assert weak["checks"]["accruals"] == "WARN"
+
+    # Negative CFO vs positive PAT (critical when < -0.5 * PAT)
+    neg_crit = valuation.compute_forensics(_bundle(metrics={**_bundle()["metrics"], "Cash from Operating Activity Annual": -200.0}))
+    assert any(fl["code"] == "FORENSIC_CFO_NEGATIVE_VS_PAT" and fl["severity"] == "critical" for fl in neg_crit["flags"])
+    assert neg_crit["has_critical"] is True
+
+    # Negative CFO without annual PAT -> warning only
+    no_pat_bundle = _bundle(
+        metrics={**_bundle()["metrics"], "Cash from Operating Activity Annual": -50.0},
+        financials={**_bundle()["financials"], "annual_pat_cr": None},
+        snapshot={**_bundle()["snapshot"], "financials_yoy": {**_bundle()["financials"], "annual_pat_cr": None}},
+    )
+    neg_no_pat = valuation.compute_forensics(no_pat_bundle)
+    assert any(fl["code"] == "FORENSIC_NEGATIVE_CFO" and fl["severity"] == "warning" for fl in neg_no_pat["flags"])
+
+    # BFSI is exempt from CFO accrual flags
+    bank_bundle = _bundle(
+        metrics={**_bundle()["metrics"], "Sector": "Banking", "Industry": "Private Sector Bank", "Cash from Operating Activity Annual": -5000.0},
+        is_bfsi=True,
+    )
+    bank_f = valuation.compute_forensics(bank_bundle)
+    assert not any(fl["code"].startswith("FORENSIC_CFO") or fl["code"] == "FORENSIC_NEGATIVE_CFO" for fl in bank_f["flags"])
+    assert bank_f["cfo_to_pat"] is None
+

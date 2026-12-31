@@ -364,17 +364,20 @@ def run_matching_approved_plugins(
             continue
         sig_cols = meta.get("signature_columns") or ()
         req_cols = meta.get("required_columns") or ()
-        missing_required = [
-            col
-            for col in req_cols
-            if not any(r.get(col) not in (None, "", "-", "--") for r in rows)
-        ]
+
+        def _norm_col(col_name: Any) -> str:
+            return " ".join(str(col_name).split()).lower()
+
+        norm_rows = [{_norm_col(k): v for k, v in r.items()} for r in rows]
+
+        def _col_present(col_name: str) -> bool:
+            nk = _norm_col(col_name)
+            return any(nr.get(nk) not in (None, "", "-", "--") for nr in norm_rows)
+
+        missing_required = [col for col in req_cols if not _col_present(col)]
         has_sig = True
         if sig_cols:
-            has_sig = any(
-                any(r.get(col) not in (None, "", "-", "--") for col in sig_cols)
-                for r in rows
-            )
+            has_sig = any(_col_present(col) for col in sig_cols)
         if not has_sig or missing_required:
             _record_usage(cache, meta["name"], 0, status="missing_columns")
             used.append(

@@ -264,6 +264,8 @@ def compute_forensics(bundle: dict[str, Any]) -> dict[str, Any]:
     ind_pat_g = x["industry_pat_growth_pct"]
     ann_pat = x["annual_pat_cr"]
     q_pat = x["quarterly_pat_cr"]
+    ocf_cr = x.get("ocf_cr")
+    cfo_to_pat: float | None = None
 
     core_available = [v for v in (piot, debt, pledge, sloan, altman, roe, roce, ann_pat_g if ann_pat_g is not None else q_pat_g, ann_rev_g if ann_rev_g is not None else q_rev_g) if v is not None]
     coverage = round(100.0 * len(core_available) / 9.0, 1)
@@ -307,6 +309,18 @@ def compute_forensics(bundle: dict[str, Any]) -> dict[str, Any]:
             _add_flag("FORENSIC_NEGATIVE_ACCRUAL_INFO", "info", f"Sloan ratio {sloan:.2f} (<-0.25 high cash vs PAT; verify no one-off WC liquidation)")
         else:
             positives.append(f"Sloan ratio {sloan:.2f} (low accruals)")
+    if ocf_cr is not None and not is_bfsi:
+        if ann_pat is not None and ann_pat > 0:
+            cfo_to_pat = round(ocf_cr / ann_pat, 2)
+            if ocf_cr < 0:
+                sev = "critical" if ocf_cr < -0.5 * ann_pat else "warning"
+                _add_flag("FORENSIC_CFO_NEGATIVE_VS_PAT", sev, f"CFO ₹{ocf_cr:.1f} Cr vs PAT ₹{ann_pat:.1f} Cr (negative cash vs profit)")
+            elif cfo_to_pat < 0.5:
+                _add_flag("FORENSIC_LOW_CFO_CONVERSION", "warning", f"CFO/PAT {cfo_to_pat:.2f}x (<0.50x weak cash conversion)")
+            elif cfo_to_pat >= 0.8:
+                positives.append(f"CFO/PAT {cfo_to_pat:.2f}x (strong cash conversion)")
+        elif ocf_cr <= 0:
+            _add_flag("FORENSIC_NEGATIVE_CFO", "warning", f"Operating cash flow ₹{ocf_cr:.1f} Cr (<=0; verify working capital/capex)")
     if altman is not None and not is_bfsi:
         if altman < 1.1:
             _add_flag("FORENSIC_ALTMAN_DISTRESS", "critical", f"Altman Z {altman:.2f} (<1.1 distress zone)")
@@ -352,7 +366,7 @@ def compute_forensics(bundle: dict[str, Any]) -> dict[str, Any]:
     checks = {
         "profitability": "WARN" if any(f["code"].startswith(("FORENSIC_NEGATIVE_PROFIT", "FORENSIC_ROE_")) for f in flags) else ("PASS" if roe is not None else "UNKNOWN"),
         "leverage": "WARN" if any(f["code"] == "FORENSIC_HIGH_LEVERAGE" for f in flags) else ("PASS" if debt is not None and not is_bfsi else "UNKNOWN"),
-        "accruals": "WARN" if any(f["code"] == "FORENSIC_ACCRUAL_RISK" for f in flags) else ("PASS" if sloan is not None and not is_bfsi else "UNKNOWN"),
+        "accruals": "WARN" if any(f["code"] in ("FORENSIC_ACCRUAL_RISK", "FORENSIC_CFO_NEGATIVE_VS_PAT", "FORENSIC_LOW_CFO_CONVERSION", "FORENSIC_NEGATIVE_CFO") for f in flags) else ("PASS" if (sloan is not None or ocf_cr is not None) and not is_bfsi else "UNKNOWN"),
         "distress": "WARN" if any(f["code"] == "FORENSIC_ALTMAN_DISTRESS" for f in flags) else ("PASS" if altman is not None and not is_bfsi else "UNKNOWN"),
         "earnings_quality": "WARN" if any(f["code"] in ("FORENSIC_PIOTROSKI_WEAK", "FORENSIC_REVENUE_PROFIT_DIVERGENCE", "FORENSIC_EARNINGS_DECELERATION") for f in flags) else ("PASS" if (piot is not None and (ann_pat_g is not None or q_pat_g is not None)) else "UNKNOWN"),
         "governance": "WARN" if any(f["code"] == "FORENSIC_HIGH_PROMOTER_PLEDGE" for f in flags) else ("PASS" if pledge is not None else "UNKNOWN"),
@@ -367,6 +381,7 @@ def compute_forensics(bundle: dict[str, Any]) -> dict[str, Any]:
         "positive_checks": positives,
         "missing": list(dict.fromkeys(missing)),
         "has_critical": has_critical,
+        "cfo_to_pat": cfo_to_pat,
         "summary": summary,
         "existing_red_flags_count": len(x.get("red_flags") or []),
     }
