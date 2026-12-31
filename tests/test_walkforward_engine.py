@@ -211,3 +211,52 @@ def test_walkforward_portfolio_limits_and_in_sample_exclusion():
     assert res2["in_sample_excluded"] >= 1
     assert res2["oos_start_date"] > "2026-01-01"
     assert all(t["signal_date"] >= res2["oos_start_date"] for t in res2["trades"])
+
+
+def test_walkforward_oos_metrics_exclude_in_sample_idle_cash():
+    """With in_sample_fraction > 0, NAV and benchmark metrics must start at oos_start_date."""
+    # 120-day history: first ~60 days are excluded in-sample while benchmark rallies strongly
+    d0 = date(2025, 1, 1)
+    bench = [
+        {"date": (d0 + timedelta(days=i)).isoformat(), "open": 100.0 + i, "high": 101.0 + i, "low": 99.0 + i, "close": 100.0 + i, "volume": 0}
+        for i in range(120)
+    ]
+    candles = {"T00": _make_candles(daily_ret_pct=0.0, days=120, start="2025-01-01")}
+    # Force T00 to match benchmark's exact daily gain so excess CAGR should be ~0 (minus small fees), NOT deeply negative!
+    candles["T00"] = [
+        {"date": b["date"], "open": b["open"], "high": b["high"], "low": b["low"], "close": b["close"], "volume": 1_000_000}
+        for b in bench
+    ]
+    sigs = [
+        {"date": (d0 + timedelta(days=i)).isoformat(), "ticker": "T00", "sector": "IT", "score": 8.0}
+        for i in (0, 20, 40, 60, 80)
+    ]
+    res = walkforward.run_walk_forward(
+        sigs,
+        candles,
+        bench,
+        adv_by_ticker={"T00": 500.0},
+        horizon_bars=15,
+        in_sample_fraction=0.5,
+        min_trades=1,
+        universe_meta={"is_point_in_time": True, "includes_delisted": True},
+    )
+    assert res["oos_start_date"] == (d0 + timedelta(days=60)).isoformat()
+    # Must NOT include the 60 excluded in-sample idle-cash days (periods < 70, NOT ~119!)
+    assert res["metrics"]["periods"] < 70
+    assert res["metrics"]["years"] < 0.20
+
+
+def test_annual_volatility_pct_is_percentage_units():
+    from tl_tools.core import validation
+
+    # Alternating +1% / -1% daily returns -> annualized vol ~ 15.9% (NOT 0.16)
+    pts = []
+    px = 100.0
+    d0 = date(2026, 1, 1)
+    for i in range(40):
+        px *= 1.01 if i % 2 == 0 else 0.99
+        pts.append(((d0 + timedelta(days=i)).isoformat(), px))
+    m = validation.compute_portfolio_metrics(pts)
+    assert m["status"] == "OK"
+    assert 10.0 <= m["annual_volatility_pct"] <= 25.0

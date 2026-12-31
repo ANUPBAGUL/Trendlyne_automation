@@ -317,8 +317,14 @@ def run_walk_forward(
         max(1.0, (100.0 - float(lim["min_cash_pct"])) / max(1, int(lim["max_positions"]))),
     )
     max_adv_frac = float(lim.get("max_adv_participation_pct", 5.0)) / 100.0
-    # Ensure calendar covers all candidate entry/exit dates
+    # Ensure calendar covers all candidate entry/exit dates; when in-sample signals
+    # were excluded, start the NAV/benchmark evaluation window at oos_start so the
+    # portfolio does not sit in 0% idle cash during the excluded warm-up period.
     all_dates = sorted(set(calendar) | set(candidates_by_entry.keys()) | {c["exit_date"] for cs in candidates_by_entry.values() for c in cs})
+    if in_sample_excluded > 0:
+        oos_dates = [d for d in all_dates if d >= oos_start]
+        if oos_dates:
+            all_dates = oos_dates
     nav_points: list[tuple[str, float]] = []
 
     for date in all_dates:

@@ -459,7 +459,7 @@ def _series_metrics(points: list[tuple[str, float]], periods_per_year: float, rf
     return {
         "status": "OK",
         "cagr_pct": round(cagr, 2) if cagr is not None else None,
-        "annual_volatility_pct": round(ann_vol, 2) if ann_vol is not None else None,
+        "annual_volatility_pct": round(ann_vol * 100.0, 2) if ann_vol is not None else None,
         "sharpe_ratio": round(sharpe, 2) if sharpe is not None else None,
         "sortino_ratio": round(sortino, 2) if sortino is not None else None,
         "calmar_ratio": round(calmar, 2) if calmar is not None else None,
