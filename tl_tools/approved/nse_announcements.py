@@ -67,7 +67,7 @@ _CATEGORY_RULES: tuple[tuple[str, int, re.Pattern[str]], ...] = (
             r"auditor\s+resign|resignation\s+of\s+(?:statutory\s+)?auditor|forensic|"
             r"default|downgrade|credit\s+rating.*negative|sebi\s+order|penalty|show\s+cause|"
             r"insolvency|nclt|fraud|qualified\s+opinion|pledge\s+invok|raid|search\s+and\s+seizure|"
-            r"cessation\s+of\s+(?:cfo|ceo|md)",
+            r"cessation\s+of\s+(?:cfo|ceo|md)|off[\s-]?hire|plant\s+shutdown|force\s+majeure",
             re.I,
         ),
     ),
@@ -93,7 +93,7 @@ _CATEGORY_RULES: tuple[tuple[str, int, re.Pattern[str]], ...] = (
             r"acquisition|merger|amalgamation|demerger|capex|capacity\s+expansion|"
             r"buyback|dividend|bonus\s+issue|stock\s+split|preferential|qip|fund\s+rais|"
             r"joint\s+venture|strategic\s+partnership|usfda|regulatory\s+approval|product\s+launch|"
-            r"reorganization|subsidiary.*merger",
+            r"reorganization|subsidiary.*merger|on[\s-]?hire",
             re.I,
         ),
     ),

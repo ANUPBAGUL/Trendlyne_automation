@@ -185,3 +185,81 @@ def test_verifier_benign_aliases_vs_strict_blocking_and_starter_tranche():
     assert scoring.apply_quant_layer({"ticker": "TEST"}, cw_fk, horizon="long_term")["accumulation_hint"] == ""
 
     assert "CALIBRATION RULE:" in inspect.getsource(graph)
+
+
+def test_multibagger_reads_forensics_flags_sloan_bands_bfsi_and_offhire_filings():
+    from tl_tools.approved import nse_announcements
+
+    # 1. SEAMECLTD-like: Sloan 0.17 warning in forensics["flags"] caps HIGH_CONVICTION_SEED -> WATCH_COMPOUNDER
+    base_metrics = {
+        "Market Cap": 3427.8,
+        "ROE Ann %": 19.3,
+        "ROCE Ann %": 18.7,
+        "Rev Growth Ann YoY %": 46.6,
+        "PAT YoY Gr FY%": 180.5,
+        "Debt/Equity": 0.25,
+        "Prom Pledge Qtr%": 0.0,
+        "PE TTM": 10.24,
+        "Piotroski Score": 8.0,
+        "Altman Zscore": 5.7,
+    }
+    seamec_b = {
+        "ticker": "SEAMECLTD",
+        "metrics": {**base_metrics, "Sloan Ratio": 0.17},
+        "snapshot": {"upstox_tech": {"ltp": 1343.5, "avg_tv_cr_20d": 3.6}},
+        "valuation": {"status": "OK", "verdict": "FAIRLY_VALUED", "expected_upside_pct": 5.0},
+        "red_flags": [],
+    }
+    f_warn = valuation.compute_forensics(seamec_b)
+    assert f_warn["has_critical"] is False
+    acc_w = [fl for fl in f_warn["flags"] if fl["code"] == "FORENSIC_ACCRUAL_RISK"]
+    assert len(acc_w) == 1 and acc_w[0]["severity"] == "warning"
+    assert "verify OCF/capex" in acc_w[0]["detail"]
+
+    mb_warn = scoring.assess_multibagger_profile({**seamec_b, "forensics": f_warn})
+    assert mb_warn["tier"] == "WATCH_COMPOUNDER"
+    assert "accrual_warning" in mb_warn["failed_criteria"]
+
+    # Critical forensic flag inside forensics["flags"] blocks even if has_critical omitted
+    mb_crit = scoring.assess_multibagger_profile(
+        {
+            **seamec_b,
+            "forensics": {"status": "OK", "flags": [{"code": "FORENSIC_ACCRUAL_RISK", "severity": "critical"}]},
+        }
+    )
+    assert mb_crit["candidate"] is False
+    assert "HARD_BLOCKER" in mb_crit["failed_criteria"]
+
+    # 2. Sloan bands match Trendlyne standard: 0.22 -> warning, 0.30 -> critical, -0.23 -> clean, -0.30 -> info only
+    for val_s, exp_sev in ((0.22, "warning"), (0.30, "critical")):
+        ff = valuation.compute_forensics({**seamec_b, "metrics": {**base_metrics, "Sloan Ratio": val_s}})
+        fl = [x for x in ff["flags"] if x["code"] == "FORENSIC_ACCRUAL_RISK"]
+        assert fl and fl[0]["severity"] == exp_sev
+
+    f_neg_ok = valuation.compute_forensics({**seamec_b, "metrics": {**base_metrics, "Sloan Ratio": -0.23}})
+    assert not any(x["code"] == "FORENSIC_ACCRUAL_RISK" for x in f_neg_ok["flags"])
+    assert any("Sloan ratio -0.23" in p for p in f_neg_ok["positive_checks"])
+
+    f_neg_ext = valuation.compute_forensics({**seamec_b, "metrics": {**base_metrics, "Sloan Ratio": -0.30}})
+    assert not any(x["code"] == "FORENSIC_ACCRUAL_RISK" for x in f_neg_ext["flags"])
+    assert any(x["code"] == "FORENSIC_NEGATIVE_ACCRUAL_INFO" and x["severity"] == "info" for x in f_neg_ext["flags"])
+    assert f_neg_ext["has_critical"] is False
+
+    # 3. BFSI exempt from Sloan Ratio & Altman Z
+    bank_f = valuation.compute_forensics(
+        {
+            "metrics": {**base_metrics, "Sector": "Financial Services", "Industry": "Private Sector Banks", "Sloan Ratio": 0.45, "Altman Zscore": 0.5},
+            "red_flags": [],
+        }
+    )
+    bank_codes = {x["code"] for x in bank_f["flags"]}
+    assert "FORENSIC_ACCRUAL_RISK" not in bank_codes
+    assert "FORENSIC_ALTMAN_DISTRESS" not in bank_codes
+    assert bank_f["checks"]["accruals"] == "UNKNOWN"
+    assert bank_f["checks"]["distress"] == "UNKNOWN"
+
+    # 4. Operational shipping/plant filings classified accurately
+    assert nse_announcements._classify_filing("Offhire Of Our Vessel SEAMEC DIAMOND")[0] == "RISK"
+    assert nse_announcements._classify_filing("Plant shutdown due to maintenance")[0] == "RISK"
+    assert nse_announcements._classify_filing("Force majeure notice issued")[0] == "RISK"
+    assert nse_announcements._classify_filing("Onhire Of Vessel SEAMEC AGASTYA")[0] == "CATALYST"

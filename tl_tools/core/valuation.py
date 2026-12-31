@@ -297,14 +297,17 @@ def compute_forensics(bundle: dict[str, Any]) -> dict[str, Any]:
             _add_flag("FORENSIC_HIGH_PROMOTER_PLEDGE", "warning", f"Promoter pledge {pledge:.1f}% (>=10%)")
         elif pledge <= 0.0:
             positives.append("Promoter pledge 0.0%")
-    if sloan is not None:
-        if sloan > 0.20:
-            _add_flag("FORENSIC_ACCRUAL_RISK", "critical", f"Sloan ratio {sloan:.2f} (>0.20 high accruals)")
+    if sloan is not None and not is_bfsi:
+        ocf_caveat = " (verify OCF/capex before ruling out growth capex)" if x.get("ocf_cr") is None else ""
+        if sloan > 0.25:
+            _add_flag("FORENSIC_ACCRUAL_RISK", "critical", f"Sloan ratio {sloan:.2f} (>0.25 high positive accruals){ocf_caveat}")
         elif sloan > 0.10:
-            _add_flag("FORENSIC_ACCRUAL_RISK", "warning", f"Sloan ratio {sloan:.2f} (>0.10 accruals)")
-        elif sloan <= 0.10:
+            _add_flag("FORENSIC_ACCRUAL_RISK", "warning", f"Sloan ratio {sloan:.2f} (>0.10 accruals){ocf_caveat}")
+        elif sloan < -0.25:
+            _add_flag("FORENSIC_NEGATIVE_ACCRUAL_INFO", "info", f"Sloan ratio {sloan:.2f} (<-0.25 high cash vs PAT; verify no one-off WC liquidation)")
+        else:
             positives.append(f"Sloan ratio {sloan:.2f} (low accruals)")
-    if altman is not None:
+    if altman is not None and not is_bfsi:
         if altman < 1.1:
             _add_flag("FORENSIC_ALTMAN_DISTRESS", "critical", f"Altman Z {altman:.2f} (<1.1 distress zone)")
         elif altman < 1.8:
@@ -349,8 +352,8 @@ def compute_forensics(bundle: dict[str, Any]) -> dict[str, Any]:
     checks = {
         "profitability": "WARN" if any(f["code"].startswith(("FORENSIC_NEGATIVE_PROFIT", "FORENSIC_ROE_")) for f in flags) else ("PASS" if roe is not None else "UNKNOWN"),
         "leverage": "WARN" if any(f["code"] == "FORENSIC_HIGH_LEVERAGE" for f in flags) else ("PASS" if debt is not None and not is_bfsi else "UNKNOWN"),
-        "accruals": "WARN" if any(f["code"] == "FORENSIC_ACCRUAL_RISK" for f in flags) else ("PASS" if sloan is not None else "UNKNOWN"),
-        "distress": "WARN" if any(f["code"] == "FORENSIC_ALTMAN_DISTRESS" for f in flags) else ("PASS" if altman is not None else "UNKNOWN"),
+        "accruals": "WARN" if any(f["code"] == "FORENSIC_ACCRUAL_RISK" for f in flags) else ("PASS" if sloan is not None and not is_bfsi else "UNKNOWN"),
+        "distress": "WARN" if any(f["code"] == "FORENSIC_ALTMAN_DISTRESS" for f in flags) else ("PASS" if altman is not None and not is_bfsi else "UNKNOWN"),
         "earnings_quality": "WARN" if any(f["code"] in ("FORENSIC_PIOTROSKI_WEAK", "FORENSIC_REVENUE_PROFIT_DIVERGENCE", "FORENSIC_EARNINGS_DECELERATION") for f in flags) else ("PASS" if (piot is not None and (ann_pat_g is not None or q_pat_g is not None)) else "UNKNOWN"),
         "governance": "WARN" if any(f["code"] == "FORENSIC_HIGH_PROMOTER_PLEDGE" for f in flags) else ("PASS" if pledge is not None else "UNKNOWN"),
     }

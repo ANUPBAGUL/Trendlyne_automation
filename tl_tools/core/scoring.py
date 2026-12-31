@@ -624,13 +624,22 @@ def assess_multibagger_profile(bundle: dict[str, Any]) -> dict[str, Any]:
     failed: list[str] = []
     missing: list[str] = []
 
-    # Hard blockers first (no penny/operator/accrual traps)
+    # Inspect BOTH red_flags and forensics["flags"] so accrual/forensic warnings are never missed
+    for_flags = [f for f in (forensics.get("flags") or []) if isinstance(f, dict)]
+    for_crit_codes = {str(f.get("code") or "") for f in for_flags if str(f.get("severity") or "").lower() == "critical"}
+    for_warn_codes = {str(f.get("code") or "") for f in for_flags if str(f.get("severity") or "").lower() == "warning"}
+    has_accrual_warning = "FORENSIC_ACCRUAL_RISK" in for_warn_codes
+
+    # Hard blockers first (no penny/operator/critical accrual traps)
     has_hard_block = bool(
         forensics.get("has_critical")
+        or bool(for_crit_codes)
         or (flag_codes & {"LOW_LIQUIDITY", "ASM_GSM_SURVEILLANCE", "CORP_ACTION_SUSPECT", "FORENSIC_ACCRUAL_RISK", "GOVERNANCE_RISK"})
     )
     if has_hard_block:
         failed.append("HARD_BLOCKER")
+    elif has_accrual_warning:
+        failed.append("accrual_warning")
 
     if mcap is None:
         missing.append("market_cap")
