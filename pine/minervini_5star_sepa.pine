@@ -96,9 +96,7 @@ star4Rs = not na(rs1m) and not na(rs3m) and rs1m > 0 and rs3m > 0
 
 techStars = (star1Trend ? 1 : 0) + (star2Vcp ? 1 : 0) + (star3Pivot ? 1 : 0) + (star4Rs ? 1 : 0)
 
-tMinus1Coiling = (star1Trend and tightBase and not na(dryupRatio) and dryupRatio <= volDryupMult
-     and baseFloorIntact and not na(pctVsPivot) and pctVsPivot >= -6.0 and pctVsPivot <= 0.0
-     and close >= sma50 * 0.98)
+tMinus1Coiling = star1Trend and tightBase and not na(dryupRatio) and dryupRatio <= volDryupMult and baseFloorIntact and not na(pctVsPivot) and pctVsPivot >= -6.0 and pctVsPivot <= 0.0 and close >= sma50 * 0.98
 
 confirmedBreakout = barstate.isconfirmed and star3Pivot and techStars >= 3 and not extended
 
