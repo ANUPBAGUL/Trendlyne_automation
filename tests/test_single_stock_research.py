@@ -152,3 +152,12 @@ def test_single_stock_research_guard_parity_and_deterministic_sizing(tmp_path: P
     assert {"ASM_GSM_SURVEILLANCE", "BINARY_EVENT_NEAR", "SECTOR_HEADWIND"}.issubset(codes)
     assert res["sizing"]["size_tier_cap"] == "STARTER"
     assert "Deterministic Sizing" in res["markdown"]
+    # Setup indicator stays read-only & surfaces Stage-0 vetoes + TradingView link
+    si = res.get("setup_indicator") or {}
+    assert si.get("indicator") in ("minervini_vcp_breakout", "quality_pullback")
+    assert si.get("state") == "BLOCKED"
+    assert "ASM_GSM_SURVEILLANCE" in (si.get("vetoes") or [])
+    assert si.get("tradingview_url") == "https://in.tradingview.com/chart/?symbol=NSE:METALCO"
+    assert "## Setup Indicator & Chart" in res["markdown"]
+    assert "https://in.tradingview.com/chart/?symbol=NSE:METALCO" in res["markdown"]
+

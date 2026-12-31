@@ -38,6 +38,7 @@ from tl_tools.core.rules import (
     compute_news_reaction_flag,
 )
 from tl_tools.core.scoring import apply_quant_layer, compute_quant_score
+from tl_tools.core.setup_indicators import build_tradingview_url, evaluate_setup_indicator
 from tl_tools.core.verifier import verify_batch
 from tl_tools.core import valuation as valuation_mod
 
@@ -189,6 +190,32 @@ def _format_single_report_md(result: dict[str, Any]) -> str:
         if forensic.get("missing"):
             fbits.append(f"missing: {', '.join(str(x) for x in forensic['missing'][:5])}")
         lines.append("- **Forensics**: " + " | ".join(fbits))
+    si = result.get("setup_indicator") or {}
+    if si:
+        lines.extend(["", "## Setup Indicator & Chart"])
+        cf = si.get("continuous_factors") or {}
+        ram_txt = f"{cf['risk_adj_mom_score']:.2f}" if isinstance(cf.get("risk_adj_mom_score"), (int, float)) else "n/a"
+        stop_txt = f"₹{si['stop_ref']:.2f}" if isinstance(si.get("stop_ref"), (int, float)) else "n/a"
+        flags_txt = []
+        if si.get("t_minus_1_coiling"):
+            flags_txt.append("T-1 COILING")
+        if si.get("extended"):
+            flags_txt.append("EXTENDED")
+        extra = f" | Flags: `{', '.join(flags_txt)}`" if flags_txt else ""
+        lines.append(
+            f"- **`{si.get('indicator', '?')}`**: **`{si.get('stars', 0)}/{si.get('max_stars', 5)}★`** "
+            f"| State: **`{si.get('state', '?')}`** | Archetype: `{si.get('archetype', '?')}` "
+            f"| Risk-Adj Mom: `{ram_txt}` | Stop Ref: `{stop_txt}`{extra}"
+        )
+        if si.get("vetoes"):
+            lines.append(f"- **Stage-0 Vetoes**: `{', '.join(str(v) for v in si['vetoes'])}`")
+        for rp in (si.get("reasons_pass") or [])[:5]:
+            lines.append(f"- PASS: {rp}")
+        for rf in (si.get("reasons_fail") or [])[:5]:
+            lines.append(f"- FAIL: {rf}")
+        tv_url = str(si.get("tradingview_url") or build_tradingview_url(str(result.get("ticker") or "")))
+        if tv_url:
+            lines.append(f"- **TradingView Chart**: [{tv_url}]({tv_url})")
     warnings = result.get("warnings") or []
     if warnings:
         lines.extend(["", "## Warnings & Data Gaps"])
@@ -296,6 +323,8 @@ def research_single_stock(
 
     # 4. Read-only Upstox V3 daily candles vs NIFTY 50
     upstox_tech: dict[str, Any] = {}
+    s_candles: list[dict[str, Any]] = []
+    n_candles: list[dict[str, Any]] = []
     try:
         if upstox_fn is not None:
             s_candles, s_st = upstox_fn(sym)
@@ -498,6 +527,35 @@ def research_single_stock(
             "expected_upside_pct": None, "warnings": [f"valuation error:{type(exc).__name__}"],
         }
         warnings.append(f"Valuation skipped ({type(exc).__name__}).")
+
+    # 7b. Strictly read-only setup indicator & TradingView link (0 LLM tokens, 0 extra calls)
+    setup_indicator: dict[str, Any] = {}
+    if s_candles:
+        try:
+            q_preview = compute_quant_score(bundle)
+            b_score = q_preview.get("business_score") if isinstance(q_preview, dict) else None
+            rf_codes = {str(f.get("code") or "") for f in red_flags if isinstance(f, dict)}
+            pat_g = (bundle.get("valuation") or {}).get("metrics", {}).get("pat_growth_annual_pct") if isinstance(bundle.get("valuation"), dict) else None
+            fin_pat_g = fin_flat.get("annual_pat_yoy_pct") or fin_flat.get("pat_yoy_pct")
+            eff_pat_g = pat_g if pat_g is not None else fin_pat_g
+            earn_accel = (float(eff_pat_g) > 10.0) if isinstance(eff_pat_g, (int, float)) else None
+            setup_indicator = evaluate_setup_indicator(
+                sym,
+                s_candles,
+                nifty_candles=n_candles or None,
+                metrics=metrics,
+                snapshot=snapshot,
+                forensics=bundle.get("forensics"),
+                business_score=float(b_score) if isinstance(b_score, (int, float)) else None,
+                regime_stance=str(active_regime.get("stance") or "NEUTRAL"),
+                sleeve=hz if hz in (getattr(config, "SLEEVE_RULES", {}) or {}) else "long_term",
+                sector_headwind=True if "SECTOR_HEADWIND" in rf_codes else (False if sec_rot else None),
+                earnings_accelerating=earn_accel,
+                surveillance=("ASM_GSM_SURVEILLANCE" in rf_codes or bool(surveillance)),
+                binary_event_near=("BINARY_EVENT_NEAR" in rf_codes),
+            )
+        except Exception as exc:
+            warnings.append(f"Setup indicator skipped ({type(exc).__name__}).")
 
     # 7. Analyst LLM + Critic LLM + Zero-Token Verifier
     evaluation: dict[str, Any] = {}
@@ -727,6 +785,7 @@ def research_single_stock(
         "evaluation": evaluation,
         "valuation": bundle.get("valuation") or {},
         "forensics": bundle.get("forensics") or {},
+        "setup_indicator": setup_indicator,
         "verification": verification,
         "llm_usage": llm_usage,
         "bench_audit_updated": False,

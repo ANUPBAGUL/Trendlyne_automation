@@ -1432,6 +1432,16 @@ async function renderBenchView() {
       rowErr ? el("span", { class: "badge rose", style: "font-size:10px;", text: p.data_status }) : null,
       trigWarn ? el("span", { class: "badge amber", style: "font-size:10px;", text: trigTxt }) : (trigTxt !== "-" ? el("span", { class: "badge", style: "font-size:10px;", text: trigTxt }) : null),
     ]);
+    const tkStr = String(p.ticker || "").trim().toUpperCase();
+    const tvLink = tkStr ? el("a", {
+      class: "ghost-btn",
+      style: "padding:4px 8px;font-size:11px;text-decoration:none;display:inline-flex;align-items:center;",
+      href: `https://in.tradingview.com/chart/?symbol=${/^\d+$/.test(tkStr) ? "BSE" : "NSE"}:${encodeURIComponent(tkStr)}`,
+      target: "_blank",
+      rel: "noopener noreferrer",
+      title: "Open in TradingView chart",
+      text: "Chart ↗",
+    }) : null;
     tb.appendChild(el("tr", { class: rowErr ? "row-error" : "" }, [
       el("td", {}, el("button", { class: "ticker-link", style: "font-size:12.5px;", text: p.ticker, onclick: () => { state.activeTicker = p.ticker; switchView("dossier"); } })),
       el("td", {}, el("span", { class: `badge ${badgeClassForBenchState(p.bench_state)}`, text: p.bench_state })),
@@ -1452,7 +1462,7 @@ async function renderBenchView() {
         el("div", { class: "mono", text: `${fmtInr(p.unrealized_pnl_inr)} / ${fmtInr(p.realized_pnl_inr)}` }),
         (p.analytics_flags || []).length ? el("div", { class: "muted", style: "font-size:10px;", text: (p.analytics_flags || []).slice(0, 2).join(", ") }) : null,
       ]),
-      el("td", {}, el("div", { class: "row", style: "gap:4px;" }, [resBtn, buyBtn, sellBtn, trimBtn, ackBtn, auditBtn, noteBtn, hzSel, archBtn, histBtn].filter(Boolean))),
+      el("td", {}, el("div", { class: "row", style: "gap:4px;" }, [tvLink, resBtn, buyBtn, sellBtn, trimBtn, ackBtn, auditBtn, noteBtn, hzSel, archBtn, histBtn].filter(Boolean))),
     ]));
   }
   host.appendChild(el("div", { class: "table-wrap", style: "margin-top:14px;" }, el("table", {}, [
