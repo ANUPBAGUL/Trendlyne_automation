@@ -71,6 +71,11 @@ bRet3m = not na(benchClose[63]) and benchClose[63] > 0 ? ((benchClose - benchClo
 rs1m = not na(ret1m) and not na(bRet1m) ? ret1m - bRet1m : na
 rs3m = not na(ret3m) and not na(bRet3m) ? ret3m - bRet3m : na
 
+// Classic 12M-1M Dual Momentum (informational factor — skips last 21 bars)
+ret12m1m = not na(close[245]) and close[245] > 0 and not na(close[21]) ? ((close[21] - close[245]) / close[245]) * 100.0 : na
+bRet12m1m = not na(benchClose[245]) and benchClose[245] > 0 and not na(benchClose[21]) ? ((benchClose[21] - benchClose[245]) / benchClose[245]) * 100.0 : na
+dualMom12_1 = not na(ret12m1m) and not na(bRet12m1m) and ret12m1m > 0 and ret12m1m > bRet12m1m
+
 // Risk-adjusted 6M/12M momentum (informational; matches NSE Momentum 50 style)
 logRet = close[1] > 0 and close > 0 ? math.log(close / close[1]) : na
 vol6m  = ta.stdev(logRet, 126) * math.sqrt(252.0) * 100.0
@@ -122,7 +127,7 @@ alertcondition(barstate.isconfirmed and tMinus1Coiling and not tMinus1Coiling[1]
 // ---------------------------------------------------------------------------
 // Compact Star Dashboard (Top-Right, Dark Solid Backing for Readability)
 // ---------------------------------------------------------------------------
-var table dash = table.new(position.top_right, 2, 10, border_width=1, frame_color=color.new(color.gray, 30), border_color=color.new(color.gray, 60))
+var table dash = table.new(position.top_right, 2, 11, border_width=1, frame_color=color.new(color.gray, 30), border_color=color.new(color.gray, 60))
 
 if barstate.islast and showTable
     cellBg = color.new(color.rgb(18, 22, 28), 8)
@@ -160,3 +165,7 @@ if barstate.islast and showTable
     stopPct = not na(swingStopRef) and close > 0 ? ((swingStopRef - close) / close) * 100.0 : na
     table.cell(dash, 0, 9, "Stop Ref (-7% cap)", bgcolor=cellBg, text_color=color.silver, text_size=size.small)
     table.cell(dash, 1, 9, na(swingStopRef) ? "n/a" : str.tostring(swingStopRef, "#.##") + " (" + fmtSigned(stopPct, "%") + ")", bgcolor=cellBg, text_color=color.orange, text_size=size.small)
+
+    dmCol = na(ret12m1m) or na(bRet12m1m) ? color.silver : (dualMom12_1 ? color.lime : color.red)
+    table.cell(dash, 0, 10, "Dual Mom 12-1", bgcolor=cellBg, text_color=color.silver, text_size=size.small)
+    table.cell(dash, 1, 10, na(ret12m1m) or na(bRet12m1m) ? "n/a" : (dualMom12_1 ? "PASS " : "FAIL ") + "(" + fmtSigned(ret12m1m, "%") + ")", bgcolor=cellBg, text_color=dmCol, text_size=size.small)

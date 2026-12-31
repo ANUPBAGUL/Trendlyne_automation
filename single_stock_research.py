@@ -195,6 +195,8 @@ def _format_single_report_md(result: dict[str, Any]) -> str:
         lines.extend(["", "## Setup Indicator & Chart"])
         cf = si.get("continuous_factors") or {}
         ram_txt = f"{cf['risk_adj_mom_score']:.2f}" if isinstance(cf.get("risk_adj_mom_score"), (int, float)) else "n/a"
+        dm_val = cf.get("dual_mom_12_1_pass")
+        dm_txt = f"{'PASS' if dm_val else 'FAIL'} ({cf['ret_12m_1m_pct']:+.1f}%)" if (dm_val is not None and isinstance(cf.get("ret_12m_1m_pct"), (int, float))) else "n/a"
         stop_txt = f"₹{si['stop_ref']:.2f}" if isinstance(si.get("stop_ref"), (int, float)) else "n/a"
         flags_txt = []
         if si.get("t_minus_1_coiling"):
@@ -205,7 +207,7 @@ def _format_single_report_md(result: dict[str, Any]) -> str:
         lines.append(
             f"- **`{si.get('indicator', '?')}`**: **`{si.get('stars', 0)}/{si.get('max_stars', 5)}★`** "
             f"| State: **`{si.get('state', '?')}`** | Archetype: `{si.get('archetype', '?')}` "
-            f"| Risk-Adj Mom: `{ram_txt}` | Stop Ref: `{stop_txt}`{extra}"
+            f"| Risk-Adj Mom: `{ram_txt}` | Mom 12-1: `{dm_txt}` | Stop Ref: `{stop_txt}`{extra}"
         )
         if si.get("vetoes"):
             lines.append(f"- **Stage-0 Vetoes**: `{', '.join(str(v) for v in si['vetoes'])}`")

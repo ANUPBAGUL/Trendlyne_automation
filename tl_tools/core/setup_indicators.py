@@ -265,6 +265,12 @@ def compute_continuous_factors(
 
     rs_nifty_1m: float | None = None
     rs_nifty_3m: float | None = None
+    ret_12m_1m: float | None = None
+    nifty_ret_12m_1m: float | None = None
+    rs_12m_1m: float | None = None
+    dual_mom_12_1_pass: bool | None = None
+    if n >= NSE_1Y_BARS + 1 and closes[-NSE_1Y_BARS - 1] > 0:
+        ret_12m_1m = ((closes[-22] - closes[-NSE_1Y_BARS - 1]) / closes[-NSE_1Y_BARS - 1]) * 100.0
     nb = _sanitize_candles(nifty_candles, drop_partial_intraday=drop_partial_intraday, now_ist=now_ist)
     if nb:
         n_closes = [float(b["close"]) for b in nb]
@@ -274,6 +280,11 @@ def compute_continuous_factors(
             rs_nifty_1m = ret_1m - n_ret_1m
         if ret_3m is not None and n_ret_3m is not None:
             rs_nifty_3m = ret_3m - n_ret_3m
+        if len(n_closes) >= NSE_1Y_BARS + 1 and n_closes[-NSE_1Y_BARS - 1] > 0:
+            nifty_ret_12m_1m = ((n_closes[-22] - n_closes[-NSE_1Y_BARS - 1]) / n_closes[-NSE_1Y_BARS - 1]) * 100.0
+    if ret_12m_1m is not None and nifty_ret_12m_1m is not None:
+        rs_12m_1m = ret_12m_1m - nifty_ret_12m_1m
+        dual_mom_12_1_pass = bool(ret_12m_1m > 0 and ret_12m_1m > nifty_ret_12m_1m)
 
     bar_range = float(last_bar["high"]) - float(last_bar["low"])
     close_pos_in_bar = ((close - float(last_bar["low"])) / bar_range) if bar_range > 0 else 0.5
@@ -345,6 +356,10 @@ def compute_continuous_factors(
         "risk_adj_mom_score": _round_opt(risk_adj_score, 3),
         "rs_nifty_1m_pct": _round_opt(rs_nifty_1m),
         "rs_nifty_3m_pct": _round_opt(rs_nifty_3m),
+        "ret_12m_1m_pct": _round_opt(ret_12m_1m),
+        "nifty_ret_12m_1m_pct": _round_opt(nifty_ret_12m_1m),
+        "rs_12m_1m_pct": _round_opt(rs_12m_1m),
+        "dual_mom_12_1_pass": dual_mom_12_1_pass,
         "close_pos_in_bar": _round_opt(close_pos_in_bar, 3),
         "reclaimed_dma": reclaimed_dma,
         "t_minus_1_coiling": t_minus_1_coiling,

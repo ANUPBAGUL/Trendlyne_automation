@@ -328,3 +328,31 @@ def test_edge_cases_intraday_drop_routing_sector_headwind_and_bad_bars():
     assert ill_res["state"] == "BLOCKED"
     assert any("LOW_LIQUIDITY" in v for v in ill_res["vetoes"])
 
+
+def test_dual_mom_12_1_factor_pass_fail_and_missing_history():
+    # Rising stock beats flat NIFTY on 12M-1M (skipping last 21 bars)
+    up_bars = _make_bars([100.0 + i * 0.4 for i in range(260)], volumes=[1_000_000.0] * 260)
+    flat_n = _flat_nifty_bars(260)
+    f_pass = si.compute_continuous_factors(up_bars, nifty_candles=flat_n, drop_partial_intraday=False)
+    assert f_pass["ret_12m_1m_pct"] is not None and f_pass["ret_12m_1m_pct"] > 50.0
+    assert f_pass["rs_12m_1m_pct"] is not None and f_pass["rs_12m_1m_pct"] > 0.0
+    assert f_pass["dual_mom_12_1_pass"] is True
+
+    # Declining stock fails absolute check
+    dn_bars = _make_bars([200.0 - i * 0.3 for i in range(260)], volumes=[1_000_000.0] * 260)
+    f_dn = si.compute_continuous_factors(dn_bars, nifty_candles=flat_n, drop_partial_intraday=False)
+    assert f_dn["ret_12m_1m_pct"] is not None and f_dn["ret_12m_1m_pct"] < 0.0
+    assert f_dn["dual_mom_12_1_pass"] is False
+
+    # Rising stock that lags a faster-rising benchmark fails relative check
+    hot_n = _make_bars([20000.0 + i * 200.0 for i in range(260)], volumes=[10_000_000.0] * 260)
+    f_lag = si.compute_continuous_factors(up_bars, nifty_candles=hot_n, drop_partial_intraday=False)
+    assert f_lag["ret_12m_1m_pct"] > 0.0 and f_lag["rs_12m_1m_pct"] < 0.0
+    assert f_lag["dual_mom_12_1_pass"] is False
+
+    # Short history leaves 12M-1M cleanly as None
+    f_short = si.compute_continuous_factors(up_bars[:180], nifty_candles=flat_n[:180], drop_partial_intraday=False)
+    assert f_short["ret_12m_1m_pct"] is None
+    assert f_short["dual_mom_12_1_pass"] is None
+
+
