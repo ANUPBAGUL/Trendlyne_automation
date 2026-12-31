@@ -505,6 +505,11 @@ def test_forensics_cfo_conversion_and_bfsi_exemption():
     neg_no_pat = valuation.compute_forensics(no_pat_bundle)
     assert any(fl["code"] == "FORENSIC_NEGATIVE_CFO" and fl["severity"] == "warning" for fl in neg_no_pat["flags"])
 
+    # Trendlyne live CSV abbreviates CFO header as 'Cash from Operating Act  Ann '
+    abbr = valuation.compute_forensics(_bundle(metrics={**_bundle()["metrics"], "Cash from Operating Act  Ann ": 350.0}))
+    assert abbr["cfo_to_pat"] == 1.07
+    assert abbr["checks"]["accruals"] == "PASS"
+
     # BFSI is exempt from CFO accrual flags
     bank_bundle = _bundle(
         metrics={**_bundle()["metrics"], "Sector": "Banking", "Industry": "Private Sector Bank", "Cash from Operating Activity Annual": -5000.0},

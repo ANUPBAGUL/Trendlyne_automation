@@ -185,7 +185,14 @@ def extract_fundamental_inputs(bundle: dict[str, Any]) -> dict[str, Any]:
     val_score = _pick(m, "Valuation Score", "Trendlyne Valuation Score")
     dur_score = _pick(m, "Durability Score", "Trendlyne Durability Score")
     ind_pat_g = _pick(m, "Industry Net Profit Growth Qtr YoY %", "Industry PAT YoY Growth %")
-    ocf = _pick(m, "Cash from Operating Activity Annual", "CFO Annual", "Operating Cash Flow Annual")
+    ocf = _pick(
+        m,
+        "Cash from Operating Activity Annual",
+        "Cash from Operating Act Ann",
+        "Cash from Operating Act. Ann.",
+        "CFO Annual",
+        "Operating Cash Flow Annual",
+    )
     capex = _pick(m, "Capex Annual", "Capital Expenditure Annual")
 
     return {

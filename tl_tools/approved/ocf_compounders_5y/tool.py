@@ -18,6 +18,8 @@ RANK_PRESET = "ocf_quality"
 TRACK = "long_term"
 SIGNATURE_COLUMNS: tuple[str, ...] = (
     "Cash from Operating Activity Annual",
+    "Cash from Operating Act Ann",
+    "Cash from Operating Act. Ann.",
     "CFO Annual",
     "Operating Cash Flow 3Yr Growth %",
     "Dividend yield 1yr %",
@@ -41,7 +43,13 @@ def _passes(row: dict[str, Any]) -> bool:
     mcap = _num(row.get("Market Cap") or row.get("Market Capitalization"))
     if mcap is not None and mcap < DEFAULT_FILTERS["min_market_cap"]:
         return False
-    ocf = _num(row.get("Cash from Operating Activity Annual") or row.get("CFO Annual"))
+    norm_row = {" ".join(str(k).split()).lower(): v for k, v in row.items()}
+    ocf = _num(
+        norm_row.get("cash from operating activity annual")
+        or norm_row.get("cash from operating act ann")
+        or norm_row.get("cash from operating act. ann.")
+        or norm_row.get("cfo annual")
+    )
     if ocf is not None and ocf <= 0:
         return False
     ocf_3y = _num(row.get("Operating Cash Flow 3Yr Growth %"))
