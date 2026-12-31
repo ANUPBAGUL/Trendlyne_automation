@@ -13,42 +13,62 @@
   "semantic_rules": [
     {
       "id": "valuation_score_polarity",
-      "applies_to": ["analyst", "critic", "verifier"],
+      "applies_to": [
+        "analyst",
+        "critic",
+        "verifier"
+      ],
       "severity": "critical",
       "sector_scope": "all",
       "prompt_rule": "Trendlyne Valuation Score is 0-100 where HIGHER=CHEAPER (>=60 cheap, 40-59 mid, <=35 EXPENSIVE vs market); never call <40 'cheap' (say 'below own historical PE' only if verified)."
     },
     {
       "id": "durability_momentum_polarity",
-      "applies_to": ["analyst", "critic", "verifier"],
+      "applies_to": [
+        "analyst",
+        "critic",
+        "verifier"
+      ],
       "severity": "high",
       "sector_scope": "all",
       "prompt_rule": "Durability and Momentum scores are 0-100 where HIGHER=STRONGER."
     },
     {
       "id": "bfsi_ratio_exclusions",
-      "applies_to": ["analyst", "critic", "verifier"],
+      "applies_to": [
+        "analyst",
+        "critic",
+        "verifier"
+      ],
       "severity": "critical",
       "sector_scope": "bfsi_only",
       "prompt_rule": "For Banks/NBFCs/Insurers, never judge quality using D/E, Sloan Ratio, Altman Z-Score, EV/EBITDA, or CFO/PAT; use GNPA, NNPA, ROA, NIM, CASA, or CAR."
     },
     {
       "id": "pe_pbv_buy_zone_meaning",
-      "applies_to": ["analyst", "critic"],
+      "applies_to": [
+        "analyst",
+        "critic"
+      ],
       "severity": "medium",
       "sector_scope": "all",
       "prompt_rule": "PE/PBV Buy Zone means cheap vs own history, not automatically vs peers or market."
     },
     {
       "id": "noise_filters",
-      "applies_to": ["critic", "verifier"],
+      "applies_to": [
+        "critic",
+        "verifier"
+      ],
       "severity": "medium",
       "sector_scope": "all",
       "prompt_rule": "Strip arbitrage funds from monthly MF buying, skip intraday round-trip bulk/block flips, and check recency on insider/SAST trades."
     },
     {
       "id": "gsm_asm_null_trap",
-      "applies_to": ["screener_builder"],
+      "applies_to": [
+        "screener_builder"
+      ],
       "severity": "critical",
       "sector_scope": "all",
       "prompt_rule": "Never filter GSM/ASM stage with '= 0' in Trendlyne queries; clean stocks store NULL."
@@ -556,6 +576,30 @@
       "ttl_seconds": 0,
       "question_it_answers": "Notify on price, DMA, volume, or corporate trigger breaches.",
       "local_twin": "bench_tracker.py + Upstox trigger_rule_json"
+    },
+    "piotroski_quality_12m": {
+      "category": "screener",
+      "url_template": "https://trendlyne.com/fundamentals/stock-screener/906900/bt-piotroski-quality-12m/",
+      "plan_tier": "basic",
+      "source_of_truth": "versioned_spec",
+      "sync_direction": "bidirectional_spec",
+      "lifecycle_state": "PROMOTED_SYNCED",
+      "page_cost": 1,
+      "ttl_seconds": 0,
+      "question_it_answers": "Which liquid quality stocks pass Piotroski>=7, ROCE>=15, CFO>0, and LT D/E<=0.6 (12M LTCG ROBUST_CANDIDATE)?",
+      "local_twin": "backtest_lab 602411 + forensic checks"
+    },
+    "coffee_can_12m": {
+      "category": "screener",
+      "url_template": "https://trendlyne.com/fundamentals/stock-screener/906899/bt-coffee-can-12m/",
+      "plan_tier": "basic",
+      "source_of_truth": "versioned_spec",
+      "sync_direction": "bidirectional_spec",
+      "lifecycle_state": "PROMOTED_SYNCED",
+      "page_cost": 1,
+      "ttl_seconds": 0,
+      "question_it_answers": "Which consistent compounders pass ROCE>=15, Rev/PAT YoY>=10, and LT D/E<=0.5 (12M LTCG ROBUST_CANDIDATE)?",
+      "local_twin": "backtest_lab 602410 + forensic checks"
     }
   }
 }

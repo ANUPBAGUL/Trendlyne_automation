@@ -47,6 +47,8 @@ SCREENERS: dict[str, str] = {
     "ocf_compounders_5y": "https://trendlyne.com/fundamentals/stock-screener/904266/ai-ocf-compounders-5y/",
     "rising_delivery": "https://trendlyne.com/fundamentals/stock-screener/82566/rising-delivery-percentage-compared-to-previous-day-and-month-strong-volumes/",
     "pre_results_growth": "https://trendlyne.com/fundamentals/stock-screener/479184/potential-outperformers-upcoming-results-from-high-revenue-and-net-profit-growth/",
+    "piotroski_quality_12m": "https://trendlyne.com/fundamentals/stock-screener/906900/bt-piotroski-quality-12m/",
+    "coffee_can_12m": "https://trendlyne.com/fundamentals/stock-screener/906899/bt-coffee-can-12m/",
 }
 
 # Compact screener descriptions so the Orchestrator picks accurately by market regime & mood
@@ -128,6 +130,20 @@ SCREENER_PROFILES: dict[str, dict[str, object]] = {
         "preset": "momentum",
         "summary": "Upcoming results from prior high Rev & PAT YoY growth (binary gap risk)",
     },
+    "piotroski_quality_12m": {
+        "track": "long_term",
+        "regime_fit": ("RISK_ON", "NEUTRAL", "RISK_OFF"),
+        "breakout_risk": False,
+        "preset": "quality",
+        "summary": "Piotroski>=7, ROCE>=15, CFO>0, D/E<=0.6",
+    },
+    "coffee_can_12m": {
+        "track": "long_term",
+        "regime_fit": ("RISK_ON", "NEUTRAL", "RISK_OFF"),
+        "breakout_risk": False,
+        "preset": "quality",
+        "summary": "ROCE>=15, Rev/PAT YoY>=10, D/E<=0.5",
+    },
 }
 
 # Target watchlist names (split actionable setups from wait-for-entry radar)
@@ -206,10 +222,24 @@ SCREENER_FILTERS: dict[str, dict[str, float | int | None]] = {
         "max_pe": None,
         "min_market_cap": 100.0,
     },
+    "piotroski_quality_12m": {
+        "min_dvm_durability": None,
+        "min_valuation_score": None,
+        "max_pe": None,
+        "min_market_cap": 500.0,
+    },
+    "coffee_can_12m": {
+        "min_dvm_durability": None,
+        "min_valuation_score": None,
+        "max_pe": None,
+        "min_market_cap": 500.0,
+    },
 }
 
 # Explicit strategy identity separation (core LTCG compounders vs opt-in tactical screens)
 CORE_LONG_TERM_SCREENERS: tuple[str, ...] = (
+    "piotroski_quality_12m",
+    "coffee_can_12m",
     "quality_growth",
     "ocf_compounders_5y",
     "rel_sector_compounders",

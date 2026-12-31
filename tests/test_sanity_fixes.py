@@ -37,4 +37,4 @@ def test_ui_config_screeners_exposes_all_profiles():
     payload = ui_server.api_config_screeners()
     assert set(payload["screeners"].keys()) == set(config.SCREENERS.keys())
     assert set(payload["profiles"].keys()) == set(config.SCREENERS.keys())
-    assert len(payload["screeners"]) == 11
+    assert len(payload["screeners"]) == 13
