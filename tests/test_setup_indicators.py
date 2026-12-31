@@ -238,3 +238,93 @@ def test_quality_pullback_ltcg_ready_and_insufficient_history():
     assert short["eligible"] is False
     assert short["state"] == "BLOCKED"
     assert any("INSUFFICIENT_HISTORY" in v for v in short["vetoes"])
+
+
+def test_edge_cases_intraday_drop_routing_sector_headwind_and_bad_bars():
+    from datetime import datetime, timedelta, timezone
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    bars = _stage2_vcp_bars(breakout=True)
+    nifty = _flat_nifty_bars(len(bars))
+
+    # 1. drop_partial_intraday=True drops today's incomplete bar during market hours (11:00 IST)
+    today_dt = date.fromisoformat(bars[-1]["date"])
+    during_mkt = datetime(today_dt.year, today_dt.month, today_dt.day, 11, 0, tzinfo=ist)
+    # Only drop on weekdays; if synthetic date lands on weekend, pick next Monday
+    if during_mkt.weekday() >= 5:
+        during_mkt += timedelta(days=(7 - during_mkt.weekday()))
+        bars[-1]["date"] = during_mkt.date().isoformat()
+    f_dropped = si.compute_continuous_factors(bars, drop_partial_intraday=True, now_ist=during_mkt)
+    f_kept = si.compute_continuous_factors(bars, drop_partial_intraday=False, now_ist=during_mkt)
+    assert f_dropped["bars_count"] == f_kept["bars_count"] - 1
+
+    # 2. Malformed / zero-price / None / negative-volume bars sanitized safely
+    dirty = [None, {"date": "", "close": 100}, {"date": "2025-01-01", "close": -5}, {"date": "2025-01-02", "close": float("nan")}]
+    dirty += bars[-5:]
+    dirty[-1] = {**dirty[-1], "volume": -100.0, "high": 0.0, "low": 0.0, "open": None}
+    fd = si.compute_continuous_factors(dirty, drop_partial_intraday=False)
+    assert fd["bars_count"] == 5
+    assert fd["close"] == bars[-1]["close"]
+
+    # 3. Empty/single-bar input returns safe empty metrics
+    assert si.compute_continuous_factors([])["close"] is None
+    assert si.compute_continuous_factors(bars[:1])["bars_count"] == 1
+
+    # 4. Cyclical routing & CATALYST_PEAD archetype priority
+    cyc = si.evaluate_setup_indicator(
+        "METALCO",
+        bars,
+        nifty_candles=nifty,
+        metrics={"Sector": "Metals & Mining", "Industry": "Steel"},
+        regime_stance="RISK_ON",
+        sector_headwind=True,
+        earnings_accelerating=True,
+        drop_partial_intraday=False,
+    )
+    assert cyc["archetype"] == "CYCLICAL_OR_TURNAROUND"
+    assert cyc["indicator"] == "minervini_vcp_breakout"
+    assert any("sector headwind" in r for r in cyc["reasons_fail"])
+
+    cat = si.evaluate_setup_indicator(
+        "CATCO",
+        bars,
+        nifty_candles=nifty,
+        has_catalyst=True,
+        business_score=80.0,
+        regime_stance="RISK_ON",
+        sector_headwind=False,
+        earnings_accelerating=True,
+        drop_partial_intraday=False,
+    )
+    assert cat["archetype"] == "CATALYST_PEAD"
+    # High-star breakout in RISK_ON upgrades catalyst stock to breakout indicator
+    assert cat["indicator"] == "minervini_vcp_breakout"
+
+    # 5. NEUTRAL chop downgrades READY breakout -> FORMING
+    neut = si.evaluate_setup_indicator(
+        "NEUTCO",
+        bars,
+        nifty_candles=nifty,
+        regime_stance="NEUTRAL",
+        sector_headwind=False,
+        earnings_accelerating=True,
+        drop_partial_intraday=False,
+    )
+    assert neut["indicator"] == "minervini_vcp_breakout"
+    assert neut["state"] == "FORMING"
+    assert "NEUTRAL chop" in neut["route_note"]
+
+    # 6. LOW_LIQUIDITY veto triggers on swing_1w (< Rs 10 Cr/d)
+    illiquid = [{**b, "volume": 1000.0} for b in bars]
+    ill_res = si.evaluate_setup_indicator(
+        "THINCO",
+        illiquid,
+        nifty_candles=nifty,
+        sleeve="swing_1w",
+        regime_stance="RISK_ON",
+        drop_partial_intraday=False,
+    )
+    assert ill_res["eligible"] is False
+    assert ill_res["state"] == "BLOCKED"
+    assert any("LOW_LIQUIDITY" in v for v in ill_res["vetoes"])
+
